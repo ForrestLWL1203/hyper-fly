@@ -73,7 +73,7 @@ def _timing(hl, compact):
     return timing
 
 
-def _quotes(hl, execution, compact):
+def _quotes(hl, execution, compact, *, current_only=False):
     timing = _timing(hl, compact)
     book = hl.get("book") if not _status(hl, "book") else None
     ctx = hl.get("context", {})
@@ -108,6 +108,8 @@ def _quotes(hl, execution, compact):
         sides = (book.get("bids", {}), book.get("asks", {}))
         top = "/".join(_usd(side.get("top5_quote")) for side in sides)
         depth = f"前5档买卖额{top} USD"
+        if current_only:
+            return [*lines, depth + " 点差" + _fmt(book.get("spread_bps"), 2, unit="bp")]
         if not compact:
             changes = _series((side.get("top5_change_10s_pct") for side in sides), 0)
             depth += f" 挂单10s变化{changes}"
@@ -176,11 +178,11 @@ def _flow(hl, compact):
     return result
 
 
-def _costs(hl, now, compact):
+def _costs(hl, now, compact, *, hourly=False):
     ctx = hl.get("context", {})
     oi = _status(hl, "oi") or _fmt(ctx.get("oi"), 0, unit=" BTC")
     if not _status(hl, "oi"):
-        periods = ("5m",) if compact else ("5m", "1h")
+        periods = ("1h",) if hourly else ("5m",) if compact else ("5m", "1h")
         moves = _series(ctx.get(f"oi_change_{p}_pct") for p in periods)
         oi += f" {'/'.join(periods)}变化{moves}"
     funding = _status(hl, "funding") or _rate(ctx.get("funding"))
@@ -195,18 +197,24 @@ def _costs(hl, now, compact):
     return f"OI {oi} 预估资金费率{funding} 公开结算{settled}"
 
 
-def _trends(hl, compact):
+def _trends(hl, compact, *, hourly_at=None):
     candles = hl.get("candles", {})
     windows = candles.get("windows", {})
     periods = ("5m", "1h") if compact else ("5m", "15m", "1h", "4h", "12h")
+    if hourly_at is not None:
+        periods = ("1h", "4h", "12h")
     moves = []
+    atr_values = []
     for p in periods:
         bar = windows.get(p, {}).get("closed") or {}
+        if hourly_at is not None:
+            bar = _latest_bar(windows, p, hourly_at)
         change = bar.get("change_pct") if bar.get("coverage") == "complete" else None
         moves.append(change)
+        atr_values.append(windows.get(p, {}).get("atr14_pct") if bar or hourly_at is None else None)
     line = f"收盘{'/'.join(periods)}={_series(moves)}"
     if not compact:
-        atr = _series((windows.get(p, {}).get("atr14_pct") for p in periods[2:]), signed=False)
+        atr = _series(atr_values[-3:], signed=False)
         paths = hl.get("rolling_paths", {})
         rolling = _series(paths.get(p, {}).get("change_pct") for p in ("1h", "4h"))
         line += f" ATR14占比1h/4h/12h={atr} 滚动1h/4h={rolling}"
@@ -226,10 +234,10 @@ def _latest_bar(windows, name, now):
     return {}
 
 
-def _noise(hl, now):
+def _noise(hl, now, *, strategy=False):
     windows = hl.get("candles", {}).get("windows", {})
-    periods = ("1m", "5m", "15m", "1h")
-    if type(now) is not int or "atr14" not in windows.get("1m", {}):
+    periods = ("5m", "15m", "1h") if strategy else ("1m", "5m", "15m", "1h")
+    if type(now) is not int or "atr14" not in windows.get(periods[0], {}):
         return []
     values = []
     for period in periods:
@@ -237,7 +245,7 @@ def _noise(hl, now):
         if _latest_bar(windows, period, now):
             value = _number(windows[period].get("atr14"))
         values.append(_fmt(value if value is not None and value >= 0 else None, 2))
-    return ["已收ATR14美元 1m/5m/15m/1h=" + "/".join(values)]
+    return ["已收ATR14美元 " + "/".join(periods) + "=" + "/".join(values)]
 
 
 def _volumes(pair, now):
@@ -254,14 +262,14 @@ def _volumes(pair, now):
     return f"截至整分近/前15m量{_fmt(recent, 3)}/{_fmt(prior, 3)}BTC 倍数{_fmt(ratio, 3)}"
 
 
-def _structure(hl, now):
+def _structure(hl, now, *, volume_only=False):
     windows = hl.get("candles", {}).get("windows", {})
     pair = windows.get("15m", {}).get("rolling_volume")
     # Keep the rendering of historical, already frozen projections unchanged.
     if pair is None or type(now) is not int:
         return []
     short = ["已收量价"]
-    for name in ("5m", "15m"):
+    for name in (() if volume_only else ("5m", "15m")):
         bar = _latest_bar(windows, name, now)
         if not bar:
             short.append(name + "缺")
@@ -378,13 +386,64 @@ def _reference(hl, bn, comparison):
     return " ".join(["Binance", *parts, comparison_line]) if parts else comparison_line
 
 
-def market_lines(snapshot: dict, *, compact=False) -> list[str]:
+def _hourly_path(hl, now):
+    """A single green bar cannot distinguish a rebound from a sustained move."""
+    windows = hl.get("candles", {}).get("windows", {})
+    paths = []
+    for name in ("1h", "4h"):
+        bar = _latest_bar(windows, name, now)
+        if not bar:
+            continue
+        closes = windows[name].get("recent_closes")
+        if isinstance(closes, list) and len(closes) >= 2:
+            prices = [_number(px) for px in closes[-4:]]
+            if all(px is not None and px > 0 for px in prices) and prices[-1] == _number(bar.get("close")):
+                paths.append(name + "=" + "→".join(_fmt(px) for px in prices))
+    return ["小时路径 已收由旧到新 " + " ".join(paths)] if paths else []
+
+
+def _focused_market(snapshot, hl, bn, focus):
+    now = snapshot["as_of_ms"]
+    quotes = _quotes(hl, snapshot.get("execution", {}), False, current_only=True)
+    structure = _structure(hl, now, volume_only=focus == "entry")
+    flows = (hl.get("flow") or {}).get("seconds", {})
+    fresh = not _status(hl, "trade") and _age(hl, "trade") is not None
+    hour = flows.get("3600", {})
+    lines = [
+        quotes[0],
+        _trends(hl, False, hourly_at=now),
+        *structure[1:],
+        *_hourly_path(hl, now),
+        _costs(hl, now, False, hourly=True),
+    ]
+    if fresh and hour.get("full_history") is True and _prints(hour):
+        lines.append("滚动" + _pressure(hour, "1h"))
+    # On a flat account, keep liquidity and volatility for sizing, limit
+    # prices and the protective stop, without short directional votes.
+    lines += [
+        "执行与风控",
+        *quotes[1:],
+        *_noise(hl, now, strategy=True),
+        *structure[:1],
+    ]
+    if focus == "manage":
+        lines.append(" ".join(
+            _pressure(flows.get(k, {}), label) for k, label in (("900", "15m"), ("300", "5m"))
+        ) if fresh else "成交缺")
+    comparison = snapshot.get("comparison", {})
+    lines.append(_comparison(hl, bn, comparison))
+    return lines
+
+
+def market_lines(snapshot: dict, *, compact=False, focus=None) -> list[str]:
     """The source supplies freshness and alignment under its own replay policy."""
     if snapshot.get("source") == "cached_observation":
         return ["行情仅有旧缓存 HL不可执行 Binance未知"]
     venues = snapshot.get("venues", {})
     hl, bn = venues.get("hl", {}), venues.get("binance", {})
     with localcontext(CONTEXT):
+        if focus is not None:
+            return _focused_market(snapshot, hl, bn, focus)
         return [
             *_quotes(hl, snapshot.get("execution", {}), compact),
             _flow(hl, compact),

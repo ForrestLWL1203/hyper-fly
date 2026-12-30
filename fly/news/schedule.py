@@ -7,6 +7,7 @@ failure can change the coverage report, never delete a previously known date.
 
 import asyncio
 from contextlib import contextmanager
+from datetime import datetime
 import fcntl
 from functools import lru_cache
 import json
@@ -18,10 +19,12 @@ from tempfile import NamedTemporaryFile
 import time
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
+from zoneinfo import ZoneInfo
 
 from .calendar import S, event_id, utc_ms
 from .model import DAY, encode, link, number, require, string
 from .sources import http
+from .sources.fed import REVISED_FED_DAYS
 from .sources.schedule import official_rows
 
 
@@ -104,6 +107,8 @@ def _validated(path, identity):
         require(type(edition["refresh"]) is bool, "INVALID_REFRESH")
         if edition["covered_until_ms"] is not None:
             require(number(edition["covered_until_ms"]) >= now, "INVALID_COVERAGE")
+        if "annual_ms" in edition:
+            require(number(edition["annual_ms"]) <= now and edition["covered_until_ms"], "INVALID_SEED")
         require(isinstance(edition["errors"], list), "INVALID_ERRORS")
         for error in edition["errors"]:
             require(re.fullmatch(r"[A-Z0-9_-]+", string(error, "error", 96)), "INVALID_ERROR")
@@ -115,10 +120,28 @@ def _validated(path, identity):
     return tuple(editions)
 
 
+def _unresolved(latest, now, horizon):
+    """An amendment can invalidate a bundled clock or introduce an extra meeting."""
+    for event in latest.values():
+        if event["status"] != "SCHEDULED":
+            continue
+        at = event["scheduled_ms"]
+        if at is None:
+            zone = ZoneInfo(event["timezone"])
+            start, end = (datetime.fromtimestamp(t // 1000, zone).date() for t in (now, horizon))
+            if start.isoformat() <= event["local_time"] <= end.isoformat():
+                return True
+        elif event["topic"] == "FOMC" and now <= at <= horizon:
+            if "POWELL:" + event["period"] not in latest:
+                return True
+    return False
+
+
 def _view(editions, now):
     latest = {}
     version = 0
     checked = refresh = covered = change = None
+    annual_until = 0
     errors = []
     for edition in editions:
         at = edition["known_ms"]
@@ -127,8 +150,19 @@ def _view(editions, now):
             break
         if edition["refresh"]:
             refresh = at
-        errors = edition["errors"]
-        if not errors or edition["events"]:
+        if "annual_ms" in edition:
+            annual_until = edition["covered_until_ms"]
+            # Retire only automatic meeting placeholders superseded by the
+            # amendment. Never hide a clock, a manual edit or a later notice.
+            for date in REVISED_FED_DAYS:
+                key = "FOMC:" + date
+                old = latest.get(key)
+                if (old and old["source"] == "fed" and old["status"] == "SCHEDULED"
+                        and old["local_time"] == date):
+                    del latest[key]
+        if edition["refresh"] or refresh is None:
+            errors = edition["errors"]
+        if not edition["errors"] or edition["events"]:
             checked = at
         if edition["covered_until_ms"] is not None:
             covered = edition["covered_until_ms"]
@@ -139,12 +173,21 @@ def _view(editions, now):
             revision = latest.get(key, {}).get("revision", 0) + 1
             latest[key] = dict(event, known_ms=at, revision=revision)
     due = refresh + DAY if refresh is not None else None
-    missing = bool(errors) or covered is None or covered < now + 30 * DAY
+    horizon = now + 30 * DAY
+    stale = bool(errors) or (due is not None and now >= due)
+    if annual_until:
+        # A successful rolling update checks only 31 days. Keep the longer
+        # verified fallback available if the next day's requests fail.
+        covered = max(covered or 0, annual_until)
+    missing = covered is None or covered < horizon or (stale and annual_until < horizon)
+    if annual_until >= horizon:
+        missing = _unresolved(latest, now, horizon)
     return dict(
         events=list(latest.values()),
         revision=version,
         checked_ms=checked,
-        coverage_missing=missing or (due is not None and now >= due),
+        coverage_missing=missing,
+        cached=not missing and annual_until >= horizon and (refresh is None or stale),
         covered_until_ms=covered,
         errors=list(errors),
         last_refresh_ms=refresh,
@@ -202,7 +245,7 @@ def _weaker(prior, event):
     )
 
 
-def _commit(path, events, now, covered, *, refresh=False, errors=(), seed=False):
+def _commit(path, events, now, covered, *, refresh=False, errors=(), seed=False, annual_ms=None):
     now = number(now)
     if covered is not None:
         require(number(covered) >= now, "INVALID_COVERAGE")
@@ -211,6 +254,11 @@ def _commit(path, events, now, covered, *, refresh=False, errors=(), seed=False)
         previous = _view(editions, now)
         if seed and path.exists():
             return previous
+        if annual_ms is not None:
+            if previous["next_change_ms"] is not None or any(
+                item.get("annual_ms", -1) >= annual_ms for item in editions
+            ):
+                return previous
         require(previous["next_change_ms"] is None, "CALENDAR_CLOCK_REVERSED")
         if refresh and (previous["next_due_ms"] or 0) > now:
             return previous
@@ -219,6 +267,22 @@ def _commit(path, events, now, covered, *, refresh=False, errors=(), seed=False)
         for event in events:
             key = event["event_id"]
             prior = by_id.get(key)
+            if annual_ms is not None:
+                if event["topic"] == "POWELL":
+                    meeting = by_id.get("FOMC:" + event["period"])
+                    if meeting and (
+                        meeting["status"] != "SCHEDULED"
+                        or meeting["local_time"][:10] != event["period"]
+                    ):
+                        continue
+                # Fill gaps only. A particular date's explicit time, a manual
+                # edit, a withdrawal or a change of day always wins.
+                if prior and not (
+                    prior["source"] == "fed"
+                    and prior["status"] == "SCHEDULED"
+                    and prior["local_time"] == event["local_time"][:10]
+                ):
+                    continue
             if prior:
                 if all(prior[k] == event[k] for k in event):
                     continue
@@ -234,6 +298,8 @@ def _commit(path, events, now, covered, *, refresh=False, errors=(), seed=False)
                 errors=list(errors),
                 events=list(changes.values()),
             )
+            if annual_ms is not None:
+                edition["annual_ms"] = annual_ms
             editions = (*editions, edition)
             _save(path, editions)
         return _view(editions, now)
@@ -248,12 +314,19 @@ def import_calendar(path, rows, *, known_ms, covered_until_ms=None):
 
 
 def bootstrap_calendar(path, *, as_of_ms):
-    """Initialize an absent file only while the bundled, verified seed is relevant."""
+    """Append an annual release once at installation, never backfill previous decisions."""
     path = Path(path)
     now = number(as_of_ms)
     try:
+        seed = json.loads(_SEED.read_text(encoding="utf-8"))
+        annual = seed.get("annual")
+        if annual and annual["known_ms"] <= now < annual["covered_until_ms"]:
+            events = [_event(row, _owner(row)) for row in annual["events"]]
+            require(events and all(e["scheduled_ms"] is not None for e in events), "INVALID_SEED")
+            return _commit(
+                path, events, now, annual["covered_until_ms"], annual_ms=annual["known_ms"]
+            )
         if not path.exists():
-            seed = json.loads(_SEED.read_text(encoding="utf-8"))
             if seed["known_ms"] <= now < seed["covered_until_ms"]:
                 events = [_event(row, _owner(row)) for row in seed["events"]]
                 _commit(

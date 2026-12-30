@@ -13,6 +13,11 @@ _DAY_MS = 86_400_000
 # decimal() accepts up to 19 whole digits and 38 fractional places. Even
 # summing 2**63 calls needs at most 76 places, including the smallest charges.
 _COSTS = Context(prec=80)
+# These are provider response errors before a decision reaches the gate.
+# A stale ticket or a failed local binding (WRONG_ID) is never retried.
+REPLY_ID_ERRORS = frozenset({
+    "REPLY_NOT_OBJECT", "REPLY_ID_MISSING", "REPLY_ID_INVALID", "REPLY_ID_MISMATCH",
+})
 _RETRYABLE = frozenset(
     {
         "EMPTY",
@@ -131,7 +136,13 @@ class Limits:
         """First failure is attempt zero. Never retry a rejected order or stale decision."""
         integer(now)
         integer(attempt)
-        if attempt >= self.max_retries or not isinstance(reason, str) or reason not in _RETRYABLE:
+        if attempt >= self.max_retries or not isinstance(reason, str):
+            return None
+        if reason in REPLY_ID_ERRORS:
+            # Allow one new snapshot, never reuse the mismatched answer.
+            if attempt:
+                return None
+        elif reason not in _RETRYABLE:
             return None
         when = now + (self.retry_ms << attempt)
         return when if when < 2**63 else None

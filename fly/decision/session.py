@@ -13,7 +13,7 @@ from fly import diagnostics, engine, execution_plan
 from fly.market.core import Market
 from fly.market.model import canonical, digest
 from fly.market.paper import PaperFeed, _Decision, _Round, _observe, watch_hits
-from fly.market.reviews import Watch, priority
+from fly.market.reviews import MARKET_SHOCKS, STRATEGY_WATCH_METRICS, Watch, priority
 from fly.model import Event, check, integer
 from fly.precision import CONTEXT
 from fly.report import summary
@@ -194,8 +194,9 @@ class Session:
     def _restore_state(self, cp):
         check(cp["version"] == 1 and cp["sources"] == self.sources, "SESSION_INPUT_CHANGED")
         check(cp["now"] == self.state.now, "SESSION_TIME_MISMATCH")
-        self.scheduler = WakeScheduler.from_dict(cp["scheduler"])
-        self.watch = Watch.from_dict(cp["watch"])
+        metrics = STRATEGY_WATCH_METRICS if self.state.config.strategy else None
+        self.scheduler = WakeScheduler.from_dict(cp["scheduler"], allowed_metrics=metrics)
+        self.watch = Watch.from_dict(cp["watch"], allowed_metrics=metrics)
         self.recorder.restore(cp["recorder"])
         self.recorder.texts = Texts(self.recorder.texts.system, cp["style"])
         self.limits = Limits.from_dict(cp["limits"])
@@ -312,8 +313,12 @@ class Session:
         for event in request["observations"]:
             reason = event["reason"]
             if reason == "watch":
+                if self.state.config.strategy and event["metric"] not in STRATEGY_WATCH_METRICS:
+                    continue
                 key = (reason, event["venue"], event["metric"], event["operator"], event["threshold"])
-            elif reason in ("mid_10s_bps", "mid_1m_bps", "binance_shock"):
+            elif reason in MARKET_SHOCKS:
+                if self.state.config.strategy:
+                    continue
                 key = (reason, event["venue"], str(event["observed"]).startswith("-"))
             elif reason == "REDUCE_RESULT":
                 key = (reason, event["plan_id"])
@@ -500,7 +505,7 @@ class Session:
             if not (
                 external
                 or conditions
-                or priority(hits) != "context"
+                or priority(hits, state=self.state) != "context"
                 or now == self.scheduler.next_due_ms
                 or now == self._response_due()
                 or any(t[0] == now for t in self.state.timers.values())

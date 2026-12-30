@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from fly.market.model import canonical, digest
+from fly.market.reviews import MARKET_SHOCKS
 from fly.model import check, integer
 from fly.news.snapshot import snapshot as news_snapshot
 from fly.precision import CONTEXT, decimal
@@ -39,6 +40,7 @@ TRIGGERS = {
     "mid_10s_bps": "10秒中价异动",
     "mid_1m_bps": "1分钟中价异动",
     "binance_shock": "中价急变",
+    "POSITION_RISK": "持仓风险急升",
     "SCHEDULED": "预约到期",
     "STARTUP": "实验启动",
     "RETRY": "重取最新快照",
@@ -312,6 +314,10 @@ def freeze(
                 "RANGE_SIZE": "总量不足以按最小单位分档",
                 "RANGE_TOO_LARGE": "展开超出消息容量",
                 "ORDER_CAPACITY": "委托总量超出处理容量，减少档数",
+                "REPLY_NOT_OBJECT": "只回单个JSON对象",
+                "REPLY_ID_MISSING": "漏填id，复制本轮id",
+                "REPLY_ID_INVALID": "id格式错误，复制本轮id",
+                "REPLY_ID_MISMATCH": "id不符，复制本轮id",
             }.get(reason, reason)
             label = "回复" if action == "REPLY" else action
             view["changes"].append(f"{label}提交前被拒({why})" + (f"×{count}" if count > 1 else ""))
@@ -338,6 +344,10 @@ def freeze(
         refs = order_refs(state)
         reasons = _trigger(request, refs, now)
         owner = state.plan.plan_id if state.plan else None
+        focus = None
+        if state.config.strategy in STRATEGIES:
+            managing = bool(state.account.qty or state.plan or state.live())
+            focus = "manage" if managing else "entry"
         if not owner or not opening or opening["plan_id"] != owner:
             opening = None
         data = {
@@ -365,17 +375,19 @@ def freeze(
             "opening": opening,
             "held": bool(state.account.qty),
             "alo": "Trade" not in state.gaps,
-            "market": market_lines(market),
+            "market": market_lines(market, focus=focus),
             "news": news_lines(events),
             # Keep the historical decision.1 fingerprint reproducible. Decision
-            # messages always use the full market projection above.
-            "market_short": market_lines(market, compact=True),
+            # messages always use the selected market projection above.
+            "market_short": [] if focus else market_lines(market, compact=True),
             "news_short": news_lines(events, compact=True),
             "system": _strategy_system(state.config.strategy)
             if state.config.strategy
             else texts.system,
             "style": texts.style,
         }
+        if focus:
+            data["market_focus"] = focus
         if calendar_view is not None and events is None:
             # In calendar-only sessions an empty window consumes no prompt tokens.
             data["news"] = []
@@ -384,9 +396,8 @@ def freeze(
             check(calendar_view["as_of_ms"] == now, "CALENDAR_CUT_MISMATCH")
             data["calendar"] = calendar_view
         if state.execution_version == 2:
-            if request and any(
-                e["reason"] in ("mid_10s_bps", "mid_1m_bps", "binance_shock")
-                for e in request.get("observations", ())
+            if not focus and request and any(
+                e["reason"] in MARKET_SHOCKS for e in request.get("observations", ())
             ):
                 data["shock"] = True
             data["schema"] = protocol.SCHEMA

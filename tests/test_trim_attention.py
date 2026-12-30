@@ -153,8 +153,10 @@ class TrimAttentionTests(TestCase):
         p.advance(351)
         self.assertFalse(p.db.state.account.qty)
         self.assertEqual(p.db.state.rounds[-1]["reason"], "STOP")
-        # The separate market shock wake must still be allowed.
+        # The stop owns this exit. Neither an unfilled trim nor the price drop
+        # itself should request a separate decision.
         for _, entry in p.db.decision_log():
             if "wake" in entry:
                 self.assertNotIn("TRIM_RESULT", entry["wake"]["reasons"])
+                self.assertNotIn("mid_10s_bps", entry["wake"]["reasons"])
         p.finish(400)

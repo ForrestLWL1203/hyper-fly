@@ -7,6 +7,10 @@ from html.parser import HTMLParser
 
 from .rss import EASTERN, MONTHS, items, local_time, plain_text
 
+# The 2026-11-12 amendment (monetary20261112a) reserved October for strategy
+# and moved December's decision to November. Explicit releases still count.
+REVISED_FED_DAYS = {"2027-10-27", "2027-12-08"}
+
 
 def parse_meetings(raw: bytes, year: int) -> list[dict]:
     """Date-only fallback from the year list. Never invent a conference or its time."""
@@ -42,7 +46,7 @@ def parse_meetings(raw: bytes, year: int) -> list[dict]:
         month = None
     if not rows:
         raise ValueError("MISSING_FED_MEETINGS")
-    return rows
+    return [row for row in rows if row["period"] not in REVISED_FED_DAYS]
 
 
 class _Calendar(HTMLParser):
@@ -99,6 +103,8 @@ def parse_calendar(raw: bytes, year: int, month: int) -> list[dict]:
         topic = {"Press Conference": "POWELL", "Minutes": "MINUTES"}.get(match[1], "FOMC")
         # The meeting description may mention a two-day range. Only the release column counts.
         day = date(year, month, int(days))
+        if match[1] == "Meeting" and day.isoformat() in REVISED_FED_DAYS:
+            continue
         rows.append(
             dict(
                 topic=topic,

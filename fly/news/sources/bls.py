@@ -63,7 +63,7 @@ def _events(raw):
         yield event
 
 
-def parse_ics(raw: bytes) -> list[dict]:
+def parse_ics(raw: bytes, *, mark_implicit=False) -> list[dict]:
     rows = {}
     for event in _events(raw):
         title = event.get("SUMMARY", "")
@@ -81,6 +81,8 @@ def parse_ics(raw: bytes) -> list[dict]:
             timezone=EASTERN,
             url="https://www.bls.gov/schedule/news_release/bls.ics",
         )
+        if mark_implicit and not _PERIOD.search(title):
+            row["implicit_period"] = True
         if event.get("UID"):
             row["uid"] = event["UID"]
         status = event.get("STATUS", "").upper()

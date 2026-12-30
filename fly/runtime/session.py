@@ -33,6 +33,24 @@ _CONTROL = dict(
 )
 _RESUME_WAIT_MS = 20_000
 
+# A malformed decision is rejected and recorded per request. Only service
+# failures should replace the dashboard's account-wide health indicator.
+_CALL_ALERTS = {
+    "REPLY_TIMEOUT": "API_TIMEOUT",
+    "TIMEOUT": "API_TIMEOUT",
+    "AUTH_ERROR": "AUTH_ERROR",
+    "MISSING_OR_INVALID_KEY": "MODEL_VERIFICATION_REQUIRED",
+    "MODEL_VERIFICATION_REQUIRED": "MODEL_VERIFICATION_REQUIRED",
+    "INSUFFICIENT_BALANCE": "INSUFFICIENT_BALANCE",
+    "RATE_LIMITED": "RATE_LIMIT",
+    "TRANSPORT_ERROR": "TRANSPORT_ERROR",
+    "API_ERROR": "MODEL_ERROR",
+    "HTTP_REDIRECT": "MODEL_ERROR",
+    "SERVER_ERROR": "MODEL_ERROR",
+    "WORKER_ERROR": "MODEL_ERROR",
+    "BUDGET_ERROR": "MODEL_ERROR",
+}
+
 
 @dataclass
 class _Group:
@@ -636,7 +654,7 @@ class LiveSession(Session):
             or facts
             or external
             or group.conditions
-            or priority(group.hits) != "context"
+            or priority(group.hits, state=self.state) != "context"
             or now == self.scheduler.next_due_ms
             or due
             or self._change
@@ -871,20 +889,12 @@ class LiveSession(Session):
         if self.worker.busy:
             self._cancel = d.command["command_id"]
         super()._finish(records, conditions)
-        # A risk veto is a valid model reply. Never pass arbitrary provider
-        # strings, payloads or exception text to the dashboard.
         if self.model != "mock" or self.supervised_model:
-            reason = d.reason
-            if reason == "REPLY_TIMEOUT" or reason == "TIMEOUT":
-                self.call_alert = dict(code="API_TIMEOUT")
-            elif d.fixture.get("status") == "CANDIDATE":
-                self.call_alert = None
-            elif reason and reason not in ("STALE_REQUEST", "INTERRUPTED", "STALE_DECISION"):
-                code = {
-                    "TRANSPORT_ERROR": "TRANSPORT_ERROR", "RATE_LIMITED": "RATE_LIMIT",
-                    "INSUFFICIENT_BALANCE": "INSUFFICIENT_BALANCE", "AUTH_ERROR": "AUTH_ERROR",
-                }.get(reason, "MODEL_ERROR")
-                self.call_alert = dict(code=code)
+            # A completed response proves connectivity even if the decision
+            # failed validation. Superseded work says nothing about recovery.
+            if d.reason not in ("STALE_REQUEST", "INTERRUPTED", "STALE_DECISION"):
+                code = _CALL_ALERTS.get(d.reason)
+                self.call_alert = dict(code=code) if code else None
         question = getattr(self.recorder, "review_gate", None)
         if question is not None:
             from fly.review.gate import vote

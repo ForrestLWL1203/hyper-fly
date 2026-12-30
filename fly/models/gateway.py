@@ -191,6 +191,23 @@ def _interpret(item, choice, usage, latency, secrets):
         result = decode(choice, item)
     except ValueError as error:
         code = str(error)
+        if code == "WRONG_ID" and usage is not None:
+            # The provider returned JSON for this HTTP call. Record only the
+            # shape of the failure, never guess, strip or replace a reply id.
+            try:
+                obj = load_json(choice["message"]["content"])
+                raw = canonical(obj)
+            except (RecursionError, ValueError):
+                return "INVALID_REPLY", None
+            if _sensitive(raw, secrets) or _UNSAFE.search(raw):
+                return "INVALID_REPLY", None
+            if not isinstance(obj, dict):
+                return "REPLY_NOT_OBJECT", None
+            if "id" not in obj:
+                return "REPLY_ID_MISSING", None
+            if not isinstance(obj["id"], str) or not re.fullmatch("[a-f0-9]{12}", obj["id"]):
+                return "REPLY_ID_INVALID", None
+            return "REPLY_ID_MISMATCH", None
         if (
             code in FORMAT_ERRORS
             and usage is not None

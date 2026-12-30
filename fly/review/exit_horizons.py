@@ -87,8 +87,11 @@ def _examples(matched):
     if not matched:
         return []
     rows = [r for horizons in matched.values() for r in horizons.values()]
-    low = min(rows, key=lambda r: Decimal(r["delta_usd"]))
-    high = max(rows, key=lambda r: Decimal(r["delta_usd"]))
+    # Preserve short observations on the chosen fills, but use them for
+    # selection only while the whole window lacks an hour or plan comparison.
+    primary = [r for r in rows if r["horizon"] in ("1h", "plan")] or rows
+    low = min(primary, key=lambda r: Decimal(r["delta_usd"]))
+    high = max(primary, key=lambda r: Decimal(r["delta_usd"]))
     selected = {}
     if Decimal(low["delta_usd"]) < 0:
         selected[low["fill_id"]] = low

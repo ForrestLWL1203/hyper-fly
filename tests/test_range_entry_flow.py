@@ -78,15 +78,17 @@ class RangeEntryFlowTests(TestCase):
         self.assertEqual(wake["reasons"], ["ENTRY_RESULT"])
         self.assertNotIn("entry", scheduler.to_dict())
 
-    def test_market_jump_preempts_receipts_but_does_not_weaken_reply_fencing(self):
+    def test_market_jump_does_not_preempt_inflight_target_receipts(self):
         self.ioc()
         self.feed(mark(130, "48600"), book(130, "48599", "48601"))
         self.pulse(131)
-        self.assertIn("mid_10s_bps", self.actor.log["wake"]["reasons"])
-        self.assertIn("ENTRY_RESULT", self.actor.log["wake"]["reasons"])
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertTrue(self.actor.scheduler.fill_review_pending)
         self.pulse(211)
-        self.assertEqual(self.actor.log["result"]["reason"], "STALE_REQUEST")
-        self.assertEqual(len(self.worker.cancelled), 1)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.assertTrue(all(o.status == "RESTING" for o in self.db.state.live()))
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertFalse(self.worker.cancelled)
 
     def test_stop_preempts_pending_entry_review(self):
         self.ioc()
@@ -104,9 +106,12 @@ class RangeEntryFlowTests(TestCase):
         self.worker.answer("OPEN", plan=dict(PLAN, take_profits=TP), execution="ALO",
                            limit_px="48000", rest_ttl_ms=90000)
         self.pulse(10, 111)
-        self.feed(mark(130, "48600"), book(130, "48599", "48601"))
+        # An unfilled order approached its limit and then moved away twice.
+        # This is still an order review even with price interrupts disabled.
+        self.feed(book(115), book(120, "48059", "48061"), book(130, "48060", "48062"))
         self.pulse(131)
         self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ALO_NEAR_MISS"])
         self.feed(trade(200, "first", "0.01", "48000"), book(200, "48001", "48002"))
         self.pulse(201)
         self.assertEqual(self.actor.log["result"]["reason"], "STALE_REQUEST")

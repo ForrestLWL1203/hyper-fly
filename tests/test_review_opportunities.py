@@ -147,6 +147,26 @@ class OpportunityTests(unittest.TestCase):
         for field, value in entry["notes"].items():
             self.assertEqual(case[field], value)
 
+    def test_entry_context_uses_sent_lines_across_market_formats(self):
+        quote = "HL 买卖99/101 标记100"
+        context = ["已收背景 1h振幅0.3%", "OI 900 BTC", "已收量价 5m缺 15m缺"]
+        trend = ["收盘1h/4h/12h=0.1/0.2/0.3%", context[0], "小时路径 1h=98/99/100"]
+        risk = ["执行与风控 5m/15m=0.1/0.2%", "前5档买卖额100/200 USD"]
+        for visible in (
+            [quote, "前5档买卖额100/200 USD", "60s成交1M USD", "收盘5m/15m/1h=缺", *context],
+            [quote, "成交缺", *context],
+            [quote, *trend, context[1], *risk, context[2]],
+            ["行情仅有旧缓存 HL不可执行 Binance未知"],
+        ):
+            with self.subTest(lines=visible):
+                tape = Tape()
+                lines = visible + ["Binance未对齐"]
+                lines.insert(2, "已收ATR14美元 1m/5m/15m/1h=缺")
+                row = wait(1, market=lines)
+                tape.tick(1, 100, row)
+                (case,) = tape.probe.finish([row])["cases"]
+                self.assertEqual(case["market"], visible)
+
     def test_as_of_deadline_excludes_late_packet_and_keeps_prior_preview(self):
         tape, row = Tape(), wait(10)
         tape.tick(10, 100, row)
@@ -242,3 +262,31 @@ class OpportunityTests(unittest.TestCase):
         report = tape.probe.finish(decisions)
         self.assertEqual(report["summary"]["observed_15m"], 5)
         self.assertEqual([case["issued_ms"] for case in report["cases"]], [3, 2, 4, 6])
+
+    def test_hourly_contrasts_outrank_short_spikes_and_keep_timing_evidence(self):
+        tape = Tape()
+        decisions = [wait(i) for i in range(1, 8)]
+        for row in decisions:
+            tape.tick(row["issued_ms"], 100, row)
+        for i, price in enumerate([110, 90, 100, 99, 102, 101, 98], 1):
+            tape.tick(QUARTER + i, price)
+        for i, price in enumerate([101, 99, 102, 97, 104, 100], 1):
+            tape.tick(HOUR + i, price)
+        report = tape.probe.finish(decisions)
+        self.assertEqual(report["summary"]["observed_1h"], 6)
+        self.assertEqual(report["summary"]["observed_15m"], 7)
+        cases = report["cases"]
+        self.assertEqual([c["issued_ms"] for c in cases], [5, 4, 6, 7])
+        self.assertEqual([c["after_1h_bps"] for c in cases], [400, -300, 0, None])
+        self.assertEqual([c["after_15m_bps"] for c in cases], [200, -100, 100, -200])
+
+    def test_flat_hour_is_evidence_even_when_both_short_directions_exist(self):
+        tape = Tape()
+        decisions = [wait(i) for i in range(1, 5)]
+        for row in decisions:
+            tape.tick(row["issued_ms"], 100, row)
+        for i, price in enumerate([100, 110, 90], 1):
+            tape.tick(QUARTER + i, price)
+        tape.tick(HOUR + 1, 100)
+        report = tape.probe.finish(decisions)
+        self.assertEqual([c["issued_ms"] for c in report["cases"]], [1, 4])

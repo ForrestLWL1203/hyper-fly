@@ -66,7 +66,7 @@ def _release(old, current):
 
 def _advice(phase):
     if phase == "ENDED":
-        return "解除不代表盘口稳定。按当前价量、主动成交、点差和深度重新判断，其他风控仍生效"
+        return "解除不代表盘口稳定。重新评估趋势与净收益空间，盘口用于执行和风控，其他风控仍生效"
     if phase == "IMMINENT":
         return "临近事件，持仓评估减仓、提前退出及撤增险挂单。空仓可等待。WAIT不撤单"
     if phase == "OBSERVING":
@@ -89,6 +89,7 @@ class CalendarAlerts:
         self._revision = saved.get("revision", 0)
         self._checked = saved.get("checked_ms")
         self._missing = path is not None
+        self._cached = False
         self._notice = None
         self._sent = dict(saved.get("sent", {}))
         self._shown = {e["event_id"]: dict(e) for e in saved.get("shown", ())}
@@ -112,6 +113,7 @@ class CalendarAlerts:
             revision=self._revision,
             checked_ms=self._checked,
             coverage_missing=self._missing,
+            **({"cached": True} if self._cached else {}),
         )
 
     @property
@@ -138,6 +140,7 @@ class CalendarAlerts:
                 e["event_id"]: {k: e[k] for k in _FIELDS} for e in data["events"] if e["known_ms"] <= now
             }
             self._missing = data["coverage_missing"]
+            self._cached = not self._missing and data.get("cached", False)
             # A broken/missing local file does not revoke a known schedule.
             if events or data["revision"] or not self._missing:
                 self._events = events
@@ -145,6 +148,7 @@ class CalendarAlerts:
                 self._checked = data["checked_ms"]
         except Exception as exc:
             self._missing = True
+            self._cached = False
             diagnostics.failure("CALENDAR_READ_FAILED", exc, time_ms=now)
 
         critical = []
@@ -243,6 +247,8 @@ class CalendarAlerts:
         parts.append(_advice(phase))
         if self._missing:
             parts.append("日历覆盖不全")
+        elif self._cached:
+            parts.append("按已存日程，最新变更未核实")
         return dict(
             result,
             lines=["经济日历提示 " + "。".join(parts) + "。"],

@@ -83,7 +83,7 @@ def _labor(pages, start, end, errors, watched):
     # also useful for releases marked postponed/canceled.
     extra, _ = pages["ICS"]
     try:
-        subscriptions = bls.parse_ics(extra) if extra else []
+        subscriptions = bls.parse_ics(extra, mark_implicit=True) if extra else []
     except _BAD_PAGE:
         subscriptions = []
     for topic in _LABOR:
@@ -105,6 +105,12 @@ def _labor(pages, start, end, errors, watched):
                 if withdrawal and not row.get("status"):
                     rows[index] = withdrawal
             rows.extend(withdrawn.values())
+            # The subscription can include a new year's releases before the
+            # table rolls over. A date alone can't identify a delayed report.
+            known = {r["period"] for r in rows}
+            rows.extend(
+                r for r in subscriber_rows if r["period"] not in known and not r.get("implicit_period")
+            )
         if not rows:
             errors.append(topic + "_" + (error or "INVALID"))
             continue
@@ -125,7 +131,7 @@ def _labor(pages, start, end, errors, watched):
             ):
                 if len(row.get("local_time") or "") == 10 and not row.get("status"):
                     errors.append(topic + "_TIME_UNKNOWN")
-                yield {k: v for k, v in row.items() if k not in ("sequence", "uid")}
+                yield {k: v for k, v in row.items() if k not in ("sequence", "uid", "implicit_period")}
 
 
 def _board(pages, start, end, months, errors):

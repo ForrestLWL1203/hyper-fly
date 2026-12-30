@@ -138,6 +138,31 @@ class ExitHorizonTests(TestCase):
         self.assertEqual(group["unavailable"], 1)
         self.assertIsNone(group["delta_usd"])
 
+    def test_exit_examples_favor_original_plan_and_hour_over_transient_reversals(self):
+        probe = ExitHorizons(NOON)
+        rows = [
+            point("early", delta="-10"),
+            point("hour", delta="3"),
+            point("hour", horizon="1h", delta="-1"),
+            point("plan", delta="-4"),
+            point("plan", horizon="plan", delta="2"),
+            point("late", delta="15"),
+        ]
+        probe.observe({"exit_observations": rows}, NOON)
+        summary, examples = probe.finish("a" * 64)
+        self.assertEqual(summary["by_horizon"]["15m"]["matched"], 4)
+        self.assertEqual([case["fill_id"] for case in examples], ["hour", "plan"])
+        data = brief()
+        data["stats"]["exit_horizons"] = summary
+        data["exit_cases"] = examples
+        hour, plan = body(render(data))["exit_cases"]
+        self.assertEqual((plan["basis_tf"], plan["horizon_min"]), ("4h", 120))
+        self.assertEqual(plan["opening_why"], "四小时突破")
+        self.assertEqual(plan["after"]["plan"]["delta_usd"], "2")
+        self.assertEqual(plan["after"]["15m"]["delta_usd"], "-4")
+        self.assertEqual(hour["after"]["1h"]["delta_usd"], "-1")
+        self.assertEqual(hour["after"]["15m"]["delta_usd"], "3")
+
     def test_prompt_keeps_both_signs_and_clips_large_untrusted_notes(self):
         probe = ExitHorizons(NOON)
         rows = [

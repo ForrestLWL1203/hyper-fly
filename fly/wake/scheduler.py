@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 
 from fly.market.model import canonical, digest
-from fly.market.reviews import priority
+from fly.market.reviews import MARKET_SHOCKS, priority
 from fly.model import check, identifier, integer, keys
 from fly.precision import decimal, positive
 from fly.replay import load_json
@@ -137,11 +137,12 @@ class WakeScheduler:
         )
 
     @classmethod
-    def from_dict(cls, data):
+    def from_dict(cls, data, *, allowed_metrics=None):
         keys(
             data,
             "version policy orders now cursor scheduled earliest conditions jump after_cancel external_seen",
-            "reference_only ioc entry",
+            # Accept and discard the retired strategy alert windows on restore.
+            "reference_only ioc entry shock position_window",
         )
         check(integer(data["version"]) == 1, "INVALID_WAKE_VERSION")
         result = cls(WakePolicy.parse(data["policy"]))
@@ -197,6 +198,14 @@ class WakeScheduler:
         for value in data["external_seen"]:
             check(isinstance(value, str) and len(value) == 64, "INVALID_EXTERNAL_DIGEST")
             result._external_seen.add(value)
+        if allowed_metrics is not None:
+            # Historical jump/quiet windows must never carry into a managed account.
+            result._jump, result._reference_only = None, False
+            # A pre-upgrade crossing may already be queued until the next slot.
+            result._conditions = {
+                key: hit for key, hit in result._conditions.items()
+                if hit.get("metric") in allowed_metrics
+            }
         return result
 
     def _advance(self, now):
@@ -292,6 +301,8 @@ class WakeScheduler:
             for field in ("at_ms", "recv_ms"):
                 if field in item:
                     check(integer(item[field]) <= now, "FUTURE_OBSERVATION")
+            if state.config.strategy and (item["reason"] in MARKET_SHOCKS or item["reason"] == "POSITION_RISK"):
+                continue
             incoming.setdefault(digest(item), item)
         self._advance(now)
         notices = self.orders.observe(state, records)
@@ -316,13 +327,14 @@ class WakeScheduler:
         # A new decision can match a still-fresh quote at an unchanged
         # market cursor. These edges are scoped to this decision.
         for hit in conditions:
-            self._conditions.setdefault(("decision", hit["watch_id"]), hit)
+            if priority([hit], state=state) == "condition":
+                self._conditions.setdefault(("decision", hit["watch_id"]), hit)
         cursor = self._cursor
         for hit in hits:
             if hit["seq"] <= self._cursor:
                 continue
             cursor = max(cursor, hit["seq"])
-            level = priority([hit])
+            level = priority([hit], state=state)
             if level == "condition":
                 # Preserve a transient crossing until dispatch, even if price returns.
                 self._conditions.setdefault((hit["watch_seq"], hit["watch_id"]), hit)

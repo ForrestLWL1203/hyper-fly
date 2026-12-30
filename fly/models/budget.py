@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 
 from fly import diagnostics
-from fly.decision.limits import _amount, _cost, _day
+from fly.decision.limits import REPLY_ID_ERRORS, _amount, _cost, _day
 from fly.decision.response import output_limit
 from fly.model import check, integer
 from fly.precision import ZERO
@@ -36,6 +36,7 @@ _STATUSES = (
         "WRONG_ID NOT_ALLOWED NOT_COMPLETE SINGLE_ENTRY_REQUIRED EXPIRED INTERRUPTED".split()
     )
     | FORMAT_ERRORS
+    | REPLY_ID_ERRORS
 )
 _TOKENS = ("input_tokens", "output_tokens", "cache_hit_tokens", "reasoning_tokens")
 _SCHEMA = """

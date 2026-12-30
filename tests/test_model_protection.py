@@ -383,6 +383,41 @@ class ModelProtectionTests(TestCase):
         self.assertEqual(len(x.worker.requests), 1)
         x.finish(230)
 
+    def test_bad_decision_stays_local_and_does_not_hide_a_balance_warning(self):
+        for reason in ("EMPTY", "WRONG_ID", "TRUNCATED", "INVALID_REPLY", "NOT_JSON", "NOT_ALLOWED",
+                       "REPLY_ID_MISMATCH", "REPLY_ID_MISSING", "REPLY_ID_INVALID", "REPLY_NOT_OBJECT"):
+            with self.subTest(reason=reason), ExitStack() as stack:
+                x = fixture.ManualControls()
+                x.setUp()
+                stack.callback(x.doCleanups)
+                x.payload = payload("conservative")
+                x.start()
+                s = x.actor
+                s.supervised_model = True
+                s.call_alert = {"code": "TRANSPORT_ERROR"}
+                s.balance_alert = {"code": "LOW_BALANCE", "amount": "0.10", "currency": "CNY"}
+                x.advance(1, mark(0), book(0))
+                x.worker.answer(error=reason)
+                x.advance(10)
+                x.advance(11)
+                self.assertIsNone(s.call_alert)
+                self.assertEqual(status.snapshot(s, T+11)["model_alert"], s.balance_alert)
+                self.assertFalse(s.state.orders or s.protection_only)
+                self.assertEqual(s.alarm[1], "RECOVERY" if reason in ("WRONG_ID", "INVALID_REPLY", "NOT_ALLOWED") else "RETRY")
+                x.finish(20)
+
+    def test_service_failure_still_raises_an_alert(self):
+        x = self.x
+        x.payload = payload("conservative")
+        x.start()
+        x.actor.supervised_model = True
+        x.advance(1, mark(0), book(0))
+        x.worker.answer(error="SERVER_ERROR")
+        x.advance(10)
+        x.advance(11)
+        self.assertEqual(status.snapshot(x.actor, T+11)["model_alert"], {"code": "MODEL_ERROR"})
+        x.finish(20)
+
     def test_insufficient_balance_keeps_verification_and_distinct_alert(self):
         x = self.x
         x.payload = payload("conservative")

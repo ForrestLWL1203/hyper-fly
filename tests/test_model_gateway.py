@@ -216,7 +216,7 @@ class GatewayTests(unittest.TestCase):
                 ("TRUNCATED", dict(good, choices=[dict(good["choices"][0], finish_reason="length")])),
                 ("INVALID_USAGE", dict(good, usage={})),
                 ("INVALID_RESPONSE", dict(good, choices=[])),
-                ("WRONG_ID", reply("deepseek")),
+                ("REPLY_ID_MISMATCH", reply("deepseek")),
                 ("NOT_ALLOWED", self.fixture(dict(WAIT, action="CLOSE"))),
                 ("INVALID_REPLY", self.fixture(dict(WAIT, extra="must-never-log"))),
             )
@@ -231,6 +231,27 @@ class GatewayTests(unittest.TestCase):
                 result.receipt["cost"],
                 result.receipt["maximum"] if status == "INVALID_USAGE" else "0.006066",
             )
+
+    def test_provider_id_errors_carry_no_choice_and_allow_one_new_cut(self):
+        for i, (status, obj) in enumerate((
+            ("REPLY_NOT_OBJECT", [WAIT]),
+            ("REPLY_ID_MISSING", {"action": "WAIT"}),
+            ("REPLY_ID_INVALID", dict(OPEN, id=123)),
+            ("REPLY_ID_INVALID", dict(OPEN, id=" " + self.frame["id"])),
+            ("REPLY_ID_MISMATCH", OPEN),
+            ("INVALID_REPLY", dict(OPEN, id=self.keys["GEMINI_API_KEY"])),
+        )):
+            with self.subTest(status=status):
+                self.post.return_value = "OK", reply("deepseek", obj)
+                result = self.decide(db=self.root / f"bad-id-{i}.sqlite")
+                self.assertEqual(result.receipt["status"], status)
+                self.assertFalse(result.receipt["unknown"])
+                self.assertIsNone(result.choice)
+                self.assertIsNone(result.action)
+                self.assertEqual(Limits().retry_at(status, now=10, attempt=0),
+                                 None if status == "INVALID_REPLY" else 1010)
+                self.assertIsNone(Limits().retry_at(status, now=20, attempt=1))
+                self.assertIsNone(Limits(max_retries=0).retry_at(status, now=10, attempt=0))
 
     def test_safe_format_failures_keep_usage_and_only_schedule_two_fast_retries(self):
         syntax = self.fixture()

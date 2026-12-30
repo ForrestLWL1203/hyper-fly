@@ -2,7 +2,7 @@
 
 import re
 
-from fly.market.reviews import validate_watch
+from fly.market.reviews import STRATEGY_WATCH_METRICS, validate_watch
 from fly.model import MANAGEMENT_FIELDS, check, validate_management
 from fly.precision import positive
 from fly.strategies import STRATEGIES
@@ -11,7 +11,9 @@ from .ranges import validate_range
 
 
 STYLE_USES = ("APPLIED", "SKIPPED", "NA")
-BASIS_PERIODS = ("10s", "1m", "5m", "15m", "1h", "4h", "12h", "1d")
+TREND_PERIODS = ("1h", "4h", "12h", "1d")
+# Keep short-horizon evidence readable for existing positions and replays.
+BASIS_PERIODS = ("10s", "1m", "5m", "15m", *TREND_PERIODS)
 ENTRY_REFERENCES = ("basis_tf", "horizon_min")
 ENTRY_NOTES = ("why", "invalid_if", *ENTRY_REFERENCES)
 _TRADES = {"OPEN", "ADD", "REDUCE", "CLOSE"}
@@ -170,4 +172,8 @@ def decode(choice, item) -> dict:
             )
     if "watch" in obj:
         _watch(obj["watch"])
+        if item.get("strategy"):
+            # A removed optional reminder cannot invalidate a protective exit.
+            # Never reinterpret a one-minute threshold as a five-minute one.
+            obj["watch"] = [w for w in obj["watch"] if w["metric"] in STRATEGY_WATCH_METRICS]
     return obj

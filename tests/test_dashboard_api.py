@@ -178,6 +178,12 @@ class PaperDashboard(TestCase):
         self.assertEqual(current["health"]["binance"], "正常")
         self.assertEqual(current["health"]["calendar"], "正常")
         self.assertNotIn("PRIVATE-SETTING", json.dumps(current))
+        info["calendar"]["cached"] = True
+        path.write_text(json.dumps(info), encoding="utf-8")
+        self.assertEqual(self.view(1)["health"]["calendar"], "缓存")
+        info["calendar"]["coverage_missing"] = True
+        path.write_text(json.dumps(info), encoding="utf-8")
+        self.assertEqual(self.view(1)["health"]["calendar"], "缺失")
         self.open()
         delayed = self.view(5000)
         self.assertEqual(delayed["health"]["mark"], "过期")

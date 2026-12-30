@@ -4,10 +4,10 @@ from pathlib import Path
 
 from fly.add_guard import FRACTION, WINDOW_MS
 from fly.market.model import canonical, digest
-from fly.market.reviews import WATCH_METRICS
+from fly.market.reviews import STRATEGY_WATCH_METRICS, WATCH_METRICS
 from fly.model import check, integer, supports_policy
 from .ranges import offered
-from .wire import BASIS_PERIODS
+from .wire import BASIS_PERIODS, TREND_PERIODS
 
 
 ROOT_PROMPT_HEADER = "root prompt（核心交易记忆）\n"
@@ -111,11 +111,21 @@ def _contract(f):
     ranges = offered(p)
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
+    focus = f.get("market_focus")
+    if focus:
+        watch = ("可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}。"
+                 "仅支持" + "/".join(sorted(STRATEGY_WATCH_METRICS))
+                 + "。price为最新成交，venue_spread_bps=(HL中价/币安中价-1)×10000。"
+                 f"关键条件命中仅提前复核，距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单")
+    else:
+        watch = (
+            "可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}，仅唤醒。metric="
+            + "/".join(sorted(WATCH_METRICS))
+            + "。price为最新成交，volume和quote为美元，cvd为BTC，pct为百分数，venue_spread_bps=(HL中价/币安中价-1)×10000。任一命中可提前复核，受最短间隔约束"
+        )
     parts = [
         f"{action_label}{'/'.join(actions)}，勿加字段。{p['deadline_ms'] - f['now']}ms内答复",
-        "可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}，仅唤醒。metric="
-        + "/".join(sorted(WATCH_METRICS))
-        + "。price为最新成交，volume和quote为美元，cvd为BTC，pct为百分数，venue_spread_bps=(HL中价/币安中价-1)×10000。任一命中可提前复核，受最短间隔约束",
+        watch,
     ]
     if len(actions) > 1:
         parts.append(f"非WAIT必给ttl_ms(从快照{f['now']}算，交易须长于推理及下单延迟)，时间均整数")
@@ -236,7 +246,7 @@ def _contract(f):
         if p.get("entry_reference"):
             opening += (
                 "。仅OPEN可在顶层给basis_tf(主要依据周期，选"
-                + "/".join(BASIS_PERIODS)
+                + "/".join(TREND_PERIODS if focus else BASIS_PERIODS)
                 + ")、horizon_min(自首笔成交起预计持有分钟，正整数)。有据则填，未知省略，不影响唤醒"
             )
         if supports_policy(p):
@@ -424,6 +434,8 @@ def _body(f, short_id, mode):
     if "review_gate" in f:
         lines.append(f["review_gate"]["line"])
     lines.append(_instructions(f))
+    if f.get("market_focus"):
+        lines.append(f'只回一个JSON对象，顶层必须原样包含 "id":"{short_id}"。不要附解释或代码块。')
     return "\n".join(lines), market_span
 
 

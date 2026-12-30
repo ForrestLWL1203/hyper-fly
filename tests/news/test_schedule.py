@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
+from fly.decision.calendar_alerts import CalendarAlerts, LEAD
 from fly.news import schedule
 from fly.news.model import DAY
 from fly.news.sources import http
@@ -57,7 +58,7 @@ class LocalTests(TestCase):
         return schedule.read_calendar(self.path, as_of_ms=now)
 
     def test_verified_seed_neither_backdates_nor_overwrites_an_existing_calendar(self):
-        for instant in (SEED - 1, ms("2027-03-01T05:00")):
+        for instant in (SEED - 1, ms("2028-01-01T05:00")):
             self.assertFalse(schedule.bootstrap_calendar(self.path, as_of_ms=instant)["events"])
             self.assertFalse(self.path.exists())
         view = schedule.bootstrap_calendar(self.path, as_of_ms=SEED)
@@ -74,10 +75,66 @@ class LocalTests(TestCase):
             },
         )
         self.assertFalse(self.read(SEED - 1)["events"])
-        schedule.import_calendar(self.path, [cpi(status="CANCELED")], known_ms=NOW)
+        schedule.import_calendar(self.path, [cpi(status="CANCELED")], known_ms=SEED + 1)
         before = self.path.read_bytes()
-        schedule.bootstrap_calendar(self.path, as_of_ms=NOW + 1)
+        schedule.bootstrap_calendar(self.path, as_of_ms=SEED + 2)
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_annual_refresh_fills_gaps_once_at_install_without_overwriting_revisions(self):
+        schedule.bootstrap_calendar(self.path, as_of_ms=SEED)
+        edits = [
+            cpi(status="CANCELED"),
+            cpi(topic="NFP", period="2027-01", status="POSTPONED", local_time=None),
+            cpi(period="2027-01", local_time="2027-02-15T11:00"),
+            cpi(topic="FOMC", period="2027-03-17", local_time="2027-03-17"),
+        ]
+        prior = schedule.import_calendar(self.path, edits, known_ms=NOW)
+        upgraded = schedule.bootstrap_calendar(self.path, as_of_ms=NOW + 1)
+        self.assertEqual(self.read(NOW)["events"], prior["events"])
+        by_id = {e["event_id"]: e for e in upgraded["events"]}
+        for e in prior["events"]:
+            if e["source"] == "manual":
+                self.assertEqual(e, by_id[e["event_id"]])
+        self.assertEqual(by_id["FOMC:2027-01-27"]["revision"], 2)
+        self.assertEqual(by_id["FOMC:2027-01-27"]["scheduled_ms"], ms("2027-01-27T19:00"))
+        self.assertEqual(by_id["POWELL:2027-01-27"]["known_ms"], NOW + 1)
+        self.assertEqual(by_id["POWELL:2027-01-27"]["scheduled_ms"], ms("2027-01-27T19:30"))
+        before = self.path.read_bytes()
+        schedule.bootstrap_calendar(self.path, as_of_ms=NOW + DAY)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_annual_calendar_has_explicit_dst_aware_times_and_an_expiry(self):
+        view = schedule.bootstrap_calendar(self.path, as_of_ms=NOW)
+        self.assertFalse(self.read(NOW - 1)["events"])
+        self.assertTrue(view["cached"])
+        self.assertFalse(view["coverage_missing"])
+        by_id = {e["event_id"]: e["scheduled_ms"] for e in view["events"]}
+        self.assertEqual(len(by_id), 38)
+        self.assertNotIn("FOMC:2027-10-27", by_id)
+        self.assertNotIn("FOMC:2027-12-08", by_id)
+        self.assertEqual(by_id["FOMC:2027-11-17"], ms("2027-11-17T19:00"))
+        self.assertEqual(by_id["FOMC:2027-06-09"], ms("2027-06-09T18:00"))
+        self.assertEqual(by_id["CPI:2027-06"], ms("2027-07-14T12:30"))
+        self.assertEqual(by_id["NFP:2027-11"], ms("2027-12-03T13:30"))
+        self.assertTrue(self.read(ms("2027-12-04T00:00"))["coverage_missing"])
+
+    def test_old_automatic_meeting_dates_retire_only_when_the_revision_is_available(self):
+        def meeting(day):
+            return dict(topic="FOMC", period=day, timezone="America/New_York",
+                        local_time=day, url=FED + "monetarypolicy/fomccalendars.htm")
+
+        days = ("2027-10-27", "2027-12-08")
+        old = [schedule._event(meeting(day), "fed") for day in days]
+        schedule._commit(self.path, old, SEED, None, refresh=True)
+        upgraded = schedule.bootstrap_calendar(self.path, as_of_ms=NOW)
+        self.assertEqual([r["period"] for r in self.read(NOW - 1)["events"]], list(days))
+        self.assertFalse([e for e in upgraded["events"] if e["period"] in days and e["status"] == "SCHEDULED"])
+        updated = meeting(days[0]) | dict(
+            local_time=days[0] + "T14:00", url=FED + "newsevents/2027-october.htm"
+        )
+        live = schedule._commit(self.path, [schedule._event(updated, "fed")], NOW + DAY, None, refresh=True)
+        event, = [e for e in live["events"] if e["period"] == days[0]]
+        self.assertEqual(event["scheduled_ms"], ms("2027-10-27T18:00"))
 
     def test_revisions_postponement_unknown_clock_and_cancel_are_visible_only_on_receipt(self):
         changes = [
@@ -241,6 +298,42 @@ class RefreshTests(IsolatedAsyncioTestCase):
         self.assertIn("NFP_HTTP_403", failed["errors"])
         self.assertEqual((await self.refresh()), failed)
         self.assertEqual(len(self.calls), 12)
+
+    async def test_annual_cache_distinguishes_http_failure_from_unknown_amendment(self):
+        schedule.bootstrap_calendar(self.path, as_of_ms=NOW)
+        fresh = await self.refresh()
+        self.assertFalse(fresh["cached"])
+        pages = self.pages
+        self.pages = {}
+        self.clock.return_value += DAY
+        failed = await self.refresh()
+        self.assertIn("NFP_HTTP_403", failed["errors"])
+        self.assertTrue(failed["cached"])
+        self.assertFalse(failed["coverage_missing"])
+        self.assertEqual(failed["events"], fresh["events"])
+        upcoming = ms("2027-01-27T19:00") - LEAD
+        alerts = CalendarAlerts(self.path, start_ms=upcoming)
+        notice = alerts.for_decision(upcoming)
+        self.assertIn("已存日程", notice["lines"][0])
+        self.assertNotIn("日历覆盖不全", notice["lines"][0])
+        self.assertTrue(alerts.status()["cached"])
+        self.pages = pages
+        self.pages[BLS + "cpi.htm"] = table("CPI", "15").replace(b"08:30 AM", b"TBD", 1)
+        self.clock.return_value += DAY
+        changed = await self.refresh()
+        self.assertTrue(changed["coverage_missing"])
+        self.assertFalse(changed["cached"])
+        self.assertIn("CPI_TIME_UNKNOWN", changed["errors"])
+
+    async def test_upgrade_preserves_daily_failure_and_next_retry(self):
+        schedule.bootstrap_calendar(self.path, as_of_ms=SEED)
+        self.pages.clear()
+        failed = await self.refresh()
+        upgraded = schedule.bootstrap_calendar(self.path, as_of_ms=NOW + 1)
+        self.assertEqual(upgraded["next_due_ms"], failed["next_due_ms"])
+        self.assertEqual(upgraded["errors"], failed["errors"])
+        self.assertTrue(upgraded["cached"])
+        self.assertFalse(upgraded["coverage_missing"])
 
     async def test_known_time_is_completion_and_a_meeting_does_not_invent_a_conference(self):
         del self.pages[FED + "newsevents/2027-january.htm"]

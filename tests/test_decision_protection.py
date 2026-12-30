@@ -362,6 +362,11 @@ class StrategyReplayTests(TestCase):
                 mark(350, "48300"),
                 book(350, "48299", "48301"),
                 clock(600),
+                # The jump no longer interrupts the reservation. Keep execution
+                # quotes fresh over the scheduled interval after the restart.
+                *(event for t in range(3000, 180001, 3000)
+                  for event in (mark(t, "48300"), book(t, "48299", "48301"))),
+                clock(180250),
             ):
                 archive.add(row)
         init = dict(kind="Init", payload=payload("aggressive"))
@@ -383,8 +388,8 @@ class StrategyReplayTests(TestCase):
             dict(kind="Answer", delay_ms=10, reply=start["reply"]),
             dict(kind="Answer", delay_ms=10, reply=reply(110, held=True)["reply"]),
             dict(kind="Switch", offset_ms=200, style=updated),
-            dict(kind="Answer", delay_ms=10, reply=tighten(200, "47800")["reply"]),
-            dict(kind="Answer", delay_ms=10, reply=reply(350, held=True)["reply"]),
+            dict(kind="Answer", delay_ms=10, reply=dict(tighten(200, "47800")["reply"], next_min=3)),
+            dict(kind="Answer", delay_ms=10, reply=reply(180210, held=True)["reply"]),
         ]
         args.script.write_text("".join(json.dumps(row) + "\n" for row in script))
         args.out, args.session, args.through = root / "scripted", True, 3
@@ -397,6 +402,8 @@ class StrategyReplayTests(TestCase):
         self.assertEqual(len(resumed), 4)
         self.assertEqual(resumed[3]["messages"][:2], second["messages"][:2])
         self.assertEqual(resumed[3]["messages"][0]["content"], expected.system)
+        self.assertIn("唤醒=预约到期", resumed[3]["messages"][2]["content"])
+        self.assertIn("标记止损47800", resumed[3]["messages"][2]["content"])
         self.assertIn('"action":"PROTECT"', resumed[3]["messages"][2]["content"])
         result = json.loads((args.out / "decisions.json").read_text())
         self.assertEqual(result["trader"], "aggressive")

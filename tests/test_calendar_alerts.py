@@ -120,6 +120,7 @@ class CalendarTests(TestCase):
         release = view(end)
         self.assertEqual(release["phase"], "ENDED")
         self.assertIn("不代表盘口稳定", release["lines"][0])
+        self.assertIn("重新评估趋势与净收益空间", release["lines"][0])
         self.alerts.acknowledge(imminent)
         self.assertEqual(view(end + 1)["notice"], release["notice"])
         self.restore(end + 2)

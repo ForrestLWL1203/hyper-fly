@@ -8,7 +8,9 @@ from fly.precision import CONTEXT
 
 
 _HORIZONS = {"after_15m_bps": 900_000, "after_1h_bps": 3_600_000}
-_CONTEXT_LINES = ("OI ", "收盘", "已收量价 ", "已收背景 ")
+_CONTEXT_LINES = (
+    "收盘", "已收背景 ", "小时路径", "滚动1h成交", "OI ", "执行与风控", "前5档", "已收量价 ", "60s", "成交缺",
+)
 
 
 def _bps(first, last):
@@ -37,17 +39,17 @@ def _examples(rows):
     def keep(row):
         selected[row["command_id"]] = row
 
-    # Compare like horizons first. Use the hour if a sign is missing at 15m.
-    for negative in (False, True):
-        for field in _HORIZONS:
-            group = [r for r in rows if r[field] and r[field].is_signed() == negative]
+    # Select contrasts on one horizon. A short-lived spike must not supply a
+    # missing sign or a "quiet" example when hourly evidence is available.
+    field = "after_1h_bps" if any(r["after_1h_bps"] is not None for r in rows) else "after_15m_bps"
+    measured = [r for r in rows if r[field] is not None]
+    if measured:
+        for negative in (False, True):
+            group = [r for r in measured if r[field] and r[field].is_signed() == negative]
             if group:
                 keep(max(group, key=lambda r: r[field].copy_abs()))
-                break
-    measured = [r for r in rows if r["after_15m_bps"] is not None]
-    if measured:
-        keep(min(measured, key=lambda r: r["after_15m_bps"].copy_abs()))
-    elif not selected:
+        keep(min(measured, key=lambda r: r[field].copy_abs()))
+    else:
         # On short or interrupted runs, contrast the first and last decisions
         # without assigning either a direction.
         keep(rows[0])
@@ -234,7 +236,9 @@ class OpportunityProbe:
                     watch_sample=_watch_sample(watch),
                     next_min=delay,
                     fees=row.get("fees"),
-                    market=lines[:3] + [s for s in lines[3:] if s.startswith(_CONTEXT_LINES)],
+                    # Keep the actual dispatch order. Book and flow lines
+                    # can follow the trend context or precede it on old frames.
+                    market=lines[:1] + [s for s in lines[1:] if s.startswith(_CONTEXT_LINES)],
                 )
             )
         summary["next_min_counts"] = dict(minutes)

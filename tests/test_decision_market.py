@@ -123,6 +123,42 @@ class DecisionMarketTests(unittest.TestCase):
         self.assertIn("ATR14占比1h/4h/12h=0.24/缺/缺% 滚动1h/4h=+0.59/缺%", text)
         self.assertIn("收盘5m/1h=缺/-0.59%", render(snapshot, True))
 
+    def test_strategy_uses_closed_paths_and_filters_noise_by_purpose(self):
+        end = T // DAY * DAY
+        hours = [
+            [end - i * HOUR, str(50000-i), "50001", "49900", str(50001-i), "4"]
+            for i in range(24, 0, -1)
+        ]
+        offset = T - end
+        self.step(row("seed", -offset, dict(interval="1h", rows=hours)),
+                  book(-offset), row("context", -offset, {"mark": "50000"}),
+                  trade(-offset, "SELL"), book(-offset, venue="binance"))
+        snap = self.market.snapshot()
+        before = canonical(snap)
+        def view(focus):
+            return "\n".join(market_lines(snap, focus=focus))
+
+        entry, held = map(view, ("entry", "manage"))
+        self.assertEqual(canonical(snap), before)
+        for text in (entry, held):
+            self.assertIn("1h=49997→49998→49999→50000", text)
+            self.assertIn("4h=49988→49992→49996→50000", text)
+            self.assertIn("UTC昨收50000", text)
+            self.assertLess(text.index("收盘1h/4h/12h"), text.index("执行与风控"))
+            self.assertLess(text.index("小时路径"), text.index("前5档买卖额"))
+            self.assertIn("点差", text)
+            for noisy in ("10s变化", "10/60s", "60s未满", "净主动买", "1m/5m"):
+                self.assertNotIn(noisy, text)
+        self.assertNotIn("主买", entry)
+        self.assertNotIn("5m低/高", entry)
+        self.assertIn("15m流量未满", held)
+        self.assertIn("HL对Binance名义中价差", held)
+        windows = snap["venues"]["hl"]["candles"]["windows"]
+        windows["1h"]["closed"]["open_ms"] -= HOUR
+        windows["4h"]["recent_closes"][-2] = "9\nOPEN"
+        self.assertNotIn("小时路径", view("entry"))
+        self.assertNotIn("OPEN", view("entry"))
+
     def test_intraday_structure_and_utc_day_are_visible_alongside_the_book(self):
         midnight = T - T % DAY + DAY
         t = midnight - T

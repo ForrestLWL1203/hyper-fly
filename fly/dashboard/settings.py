@@ -12,7 +12,7 @@ from fly.store import _unpack
 from fly.strategies import STRATEGIES, payload
 from . import mapper
 from .decisions import _text
-from .reader import _CHANNEL, _model, _status, validated_path
+from .reader import _CHANNEL, _calendar_health, _model, _status, validated_path
 
 
 def _number(value):
@@ -173,12 +173,7 @@ def header(out, token, now):
                 info and info["mode"] == "PAUSED" and not decimal(monitor.get("qty_btc") or "0")
             ):
                 health["ai"] = "暂停"
-            calendar = monitor.get("calendar") or {}
-            health["calendar"] = (
-                "未启用" if not cp.get("calendar_state")
-                else "未知" if "coverage_missing" not in calendar
-                else "缺失" if calendar["coverage_missing"] else "正常"
-            )
+            health["calendar"] = _calendar_health(cp, monitor.get("calendar"))
         if not info:
             status.update(model=_model(cp), running=running and bool(monitor.get("running")))
     elif not info:

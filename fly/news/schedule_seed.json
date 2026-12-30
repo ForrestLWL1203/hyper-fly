@@ -38,5 +38,278 @@
       "timezone": "America/New_York",
       "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
     }
-  ]
+  ],
+  "annual": {
+    "known_ms": 1798622640000,
+    "covered_until_ms": 1830315600000,
+    "errors": [],
+    "events": [
+      {
+        "topic": "NFP",
+        "period": "2026-12",
+        "local_time": "2027-01-08T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2026-12",
+        "local_time": "2027-01-13T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-01-27",
+        "local_time": "2027-01-27T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-01-27",
+        "local_time": "2027-01-27T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-01",
+        "local_time": "2027-02-05T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-01",
+        "local_time": "2027-02-11T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-02",
+        "local_time": "2027-03-05T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-02",
+        "local_time": "2027-03-10T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-03-17",
+        "local_time": "2027-03-17T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-03-17",
+        "local_time": "2027-03-17T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-03",
+        "local_time": "2027-04-02T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-03",
+        "local_time": "2027-04-13T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-04-28",
+        "local_time": "2027-04-28T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-04-28",
+        "local_time": "2027-04-28T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-04",
+        "local_time": "2027-05-07T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-04",
+        "local_time": "2027-05-12T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-05",
+        "local_time": "2027-06-04T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-06-09",
+        "local_time": "2027-06-09T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-06-09",
+        "local_time": "2027-06-09T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-05",
+        "local_time": "2027-06-10T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-06",
+        "local_time": "2027-07-02T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-06",
+        "local_time": "2027-07-14T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-07-28",
+        "local_time": "2027-07-28T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-07-28",
+        "local_time": "2027-07-28T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-07",
+        "local_time": "2027-08-06T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-07",
+        "local_time": "2027-08-11T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-08",
+        "local_time": "2027-09-03T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-08",
+        "local_time": "2027-09-14T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-09-15",
+        "local_time": "2027-09-15T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-09-15",
+        "local_time": "2027-09-15T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-09",
+        "local_time": "2027-10-08T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-09",
+        "local_time": "2027-10-14T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-10",
+        "local_time": "2027-11-05T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-10",
+        "local_time": "2027-11-10T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      },
+      {
+        "topic": "FOMC",
+        "period": "2027-11-17",
+        "local_time": "2027-11-17T14:00",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "POWELL",
+        "period": "2027-11-17",
+        "local_time": "2027-11-17T14:30",
+        "timezone": "America/New_York",
+        "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
+      },
+      {
+        "topic": "NFP",
+        "period": "2027-11",
+        "local_time": "2027-12-03T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+      },
+      {
+        "topic": "CPI",
+        "period": "2027-11",
+        "local_time": "2027-12-10T08:30",
+        "timezone": "America/New_York",
+        "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+      }
+    ]
+  }
 }

@@ -108,6 +108,18 @@ def body(result):
 
 
 class ReviewPromptTests(unittest.TestCase):
+    def test_review_distinguishes_trend_timing_and_immediate_risk_across_styles(self):
+        for strategy in (None, "aggressive", "conservative"):
+            with self.subTest(strategy=strategy):
+                text = prompt.template(strategy)
+                self.assertIn("1h/4h趋势", text)
+                self.assertIn("无需各周期一致", text)
+                self.assertIn("15m结果仅诊断时机", text)
+                self.assertIn("原计划时点plan与1h", text)
+                self.assertIn("原入场依据", text)
+                self.assertIn("无最低持仓时长", text)
+                self.assertIn("风险骤增可立即减仓或全平", text)
+
     def test_add_decisions_intents_and_consumed_slots_are_separate_in_review(self):
         data = brief(case(1, add_count=2, add_decisions=1, adverse_adds=2), case(2))
         packet = body(prompt.render(data))

@@ -8,17 +8,18 @@ from unittest import TestCase
 from fly.runtime.session import LiveSession
 from fly.store import Store
 from fly.strategies import payload
+from tests.market.test_binance_signal import quote
 from tests.market.test_paper import T, book, mark, stream, trade
 from tests.test_decision_order_plan import PLAN
 from tests.test_runtime_session import Controlled
 
 
-class EntryAttentionTests(TestCase):
+class _EntrySession(TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.db = self.enterContext(Store(root / "paper.sqlite", compact=True))
         self.worker = Controlled(self.db)
-        self.actor = LiveSession(self.db, self.worker, start_ms=T, payload=payload("aggressive"))
+        self.actor = LiveSession(self.db, self.worker, start_ms=T, payload=payload(self.strategy))
 
     def feed(self, *rows):
         for row in stream(*rows):
@@ -30,6 +31,30 @@ class EntryAttentionTests(TestCase):
         self.worker.answer("OPEN", plan=PLAN, next_min=15, **params)
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 111)
+
+
+class ConservativeAttentionTests(_EntrySession):
+    strategy = "conservative"
+
+    def test_unfilled_order_ignores_jump_but_reports_fill_immediately(self):
+        self.submit(execution="ALO", limit_px="48000", rest_ttl_ms=90000)
+        self.feed(mark(200, "48600"), book(200, "48599", "48601"))
+        self.actor.pulse(T + 201)
+        self.assertFalse(self.actor.state.account.qty)
+        self.assertTrue(self.actor.state.live())
+        self.assertEqual(len(self.worker.requests), 1)
+        self.feed(mark(300), book(300), trade(300, "fill", "0.01", "48000"))
+        self.actor.pulse(T + 301)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ALO_FILLED"])
+        self.actor.close(T + 302)
+        self.assertTrue(self.db.verify())
+
+
+class EntryAttentionTests(_EntrySession):
+    strategy = "aggressive"
 
     def partial(self, qty):
         self.submit(execution="ALO", limit_px="48000", rest_ttl_ms=90000)
@@ -54,7 +79,197 @@ class EntryAttentionTests(TestCase):
 
     def test_open_ioc_does_not_sleep_until_scheduled_fifteen_minute_review(self):
         self.submit()
+        opened = self.worker.requests[0]
+        self.assertIn("行情急变不会自动唤醒", opened["messages"][0]["content"])
+        body = opened["messages"][-1]["content"]
+        self.assertIn("1h/4h/12h/1d", body)
+        self.assertIn(f'"id":"{opened["id"]}"', body.splitlines()[-1])
+        self.assertNotIn("cvd_1m", body)
+        self.assertIn("距本轮答复至少3分钟，不能代替止损或撤单", body)
+        self.assertNotIn("10s变化", body)
+        held = self.worker.requests[1]["messages"][-1]["content"]
+        self.assertIn("执行与风控", held)
+        self.assertIn("已收量价 5m缺 15m缺", held)
+        self.assertNotIn("10s变化", held)
         self.next_prompt(110, "首仓执行结束")
+
+    def test_old_deferred_shocks_do_not_contaminate_the_next_prompt(self):
+        self.submit()
+        self.actor._remember(dict(observations=[
+            dict(reason="mid_10s_bps", venue="hl", observed="65", recv_ms=T),
+            dict(reason="binance_shock", venue="binance", observed="70", recv_ms=T,
+                 window_ms=10000, depth_loss_pct="91"),
+            dict(reason="POSITION_RISK", plan_id=self.actor.state.plan.plan_id, at_ms=T),
+            dict(reason="watch", venue="hl", metric="mark", operator="<=", threshold="47900",
+                 observed="47890", recv_ms=T),
+        ]))
+        self.assertCountEqual([event["reason"] for event in self.actor.unconfirmed.values()],
+                              ["ENTRY_RESULT", "watch"])
+        self.actor.close(T + 122)
+
+    def test_wrong_model_id_rechecks_fresh_snapshot_once_and_never_creates_order(self):
+        self.feed(mark(0), book(0))
+        self.actor.pulse(T + 1)
+        self.worker.answer(error="REPLY_ID_MISMATCH")
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        self.assertEqual(self.actor.alarm, (T + 1010, "RETRY"))
+        self.feed(mark(900, "48003"), book(900, "48002", "48004"))
+        self.actor.pulse(T + 1011)
+        first, second = self.worker.requests
+        self.assertNotEqual(first["id"], second["id"])
+        body = second["messages"][-1]["content"]
+        self.assertIn("标记48003", body)
+        self.assertIn("复制本轮id", body)
+        self.assertNotIn(first["id"], body)
+        self.assertIn(f'"id":"{second["id"]}"', body.splitlines()[-1])
+        self.worker.answer(error="REPLY_ID_MISSING")
+        self.actor.pulse(T + 1020)
+        self.actor.pulse(T + 1021)
+        self.assertEqual(self.actor.alarm[1], "RECOVERY")
+        self.assertFalse(self.actor.state.orders)
+        self.actor.close(T + 1022)
+        self.assertTrue(self.db.verify())
+
+    def test_flat_ignores_retired_watches_and_both_venues_shocks_but_keeps_price_watch(self):
+        self.feed(mark(0), book(0))
+        self.actor.pulse(T + 1)
+        self.worker.answer(next_min=15, watch=[
+            dict(metric="cvd_1m", operator="<=", value="-1"),
+            dict(metric="change_10s_pct", operator=">=", value="0"),
+            dict(metric="mark", operator=">=", value="49000"),
+        ])
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        self.assertEqual([c["metric"] for c in self.actor.watch.conditions], ["mark"])
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 900000)
+        for t in range(1000, 182001, 1000):
+            self.feed(mark(t), book(t), trade(t, str(t), "0.1"), quote(t, 48000))
+        self.actor.pulse(T + 182001)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.feed(mark(183000, "47600"), book(183000, "47599", "47601"),
+                  quote(183000, 47600, thin="bids"))
+        self.actor.pulse(T + 183001)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 900000)
+        self.feed(mark(184000, "49000"), book(184000, "48999", "49001"))
+        self.actor.pulse(T + 184001)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        message = self.worker.requests[-1]["messages"][-1]["content"]
+        self.assertNotIn("急变）", message)
+        self.assertNotIn("cvd_1m", message)
+        self.assertNotIn("10/60s", message)
+        self.actor.close(T + 184002)
+
+    def test_held_price_watch_remembers_transient_crossing_but_waits_for_minimum_interval(self):
+        self.submit()
+        self.worker.answer("WAIT", held=True, next_min=15, watch=[
+            dict(metric="mark", operator="<=", value="47900"),
+        ])
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 121)
+        self.feed(mark(1000, "47890"), book(1000, "47889", "47891"))
+        for t in range(2000, 180001, 2000):
+            self.feed(mark(t), book(t))
+        self.actor.pulse(T + 180119)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 180120)
+        self.actor.pulse(T + 180121)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.actor.close(T + 180122)
+        self.assertTrue(self.db.verify())
+
+    def test_held_minute_drift_and_binance_shock_keep_original_reservation(self):
+        self.submit()
+        self.worker.answer("WAIT", held=True, next_min=15)
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 121)
+        observed = set()
+        for t in range(1000, 62000, 1000):
+            mid = 48000 + t // 100
+            for row in stream(mark(t, str(mid)), book(t, str(mid-1), str(mid+1)),
+                              quote(t, mid, thin="asks" if t >= 60000 else None)):
+                reason, hits = self.actor.add(row)
+                self.assertIsNone(reason)
+                observed.update((hit["venue"], hit["reason"]) for hit in hits)
+        self.actor.pulse(T + 61001)
+        self.assertIn(("hl", "mid_1m_bps"), observed)
+        self.assertIn(("binance", "mid_1m_bps"), observed)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 120 + 900000)
+        self.feed(quote(62000, 49000, thin="asks"))
+        self.assertIn("mid_10s_bps", [hit["reason"] for hit in self.actor.feed.last_observations])
+        self.actor.pulse(T + 62001)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 120 + 900000)
+        self.actor.close(T + 62002)
+
+    def test_held_hl_jumps_in_both_directions_leave_scheduled_wake_intact(self):
+        self.submit()
+        self.worker.answer("WAIT", held=True, next_min=3)
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 121)
+        directions = set()
+        for t in range(1000, 180001, 1000):
+            mid = 48500 if 10000 <= t < 25000 else 48000
+            self.feed(mark(t, str(mid)), book(t, str(mid - 1), str(mid + 1)))
+            for hit in self.actor.feed.last_observations:
+                if hit["reason"] == "mid_10s_bps":
+                    directions.add(Decimal(hit["observed"]) > 0)
+        self.assertEqual(directions, {True, False})
+        self.actor.pulse(T + 180119)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 180120)
+        self.actor.pulse(T + 180121)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["SCHEDULED"])
+        self.actor.close(T + 180122)
+        self.assertTrue(self.db.verify())
+
+    def test_rapid_approach_to_stop_is_quiet_but_crossing_still_closes(self):
+        self.submit()
+        self.worker.answer("WAIT", held=True, next_min=15)
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 121)
+        self.feed(mark(6000, "47700"), book(6000, "47699", "47701"))
+        self.feed(mark(7000, "47540"), book(7000, "47539", "47541"))
+        self.actor.pulse(T + 7001)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 120 + 900000)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.feed(mark(7200, "47499"), book(7200, "47498", "47500"))
+        self.actor.pulse(T + 7201)
+        self.assertEqual(self.actor.state.plan.exit_reason, "STOP")
+        self.actor.pulse(T + 7301)
+        self.assertFalse(self.actor.state.account.qty)
+        self.assertEqual(self.actor.state.rounds[-1]["reason"], "STOP")
+        self.actor.close(T + 7302)
+        self.assertTrue(self.db.verify())
+
+    def test_venue_bursts_do_not_supersede_an_inflight_fill_review(self):
+        self.submit()
+        pending = self.actor.pending
+        self.assertIsNotNone(pending)
+        for t in range(1000, 11000, 1000):
+            self.feed(mark(t), book(t), quote(t, 48000))
+        self.feed(quote(11000, 48350, thin="asks"))
+        self.feed(mark(11100, "48350"), book(11100, "48349", "48351"))
+        self.feed(mark(11200), book(11200))
+        self.actor.pulse(T + 11201)
+        self.assertIs(self.actor.pending, pending)
+        self.assertFalse(self.worker.cancelled)
+        self.worker.answer("WAIT", held=True, next_min=15)
+        self.actor.pulse(T + 11202)
+        self.actor.pulse(T + 11203)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 11202 + 900000)
+        self.actor.close(T + 11204)
+        self.assertTrue(self.db.verify())
 
     def test_complete_passive_fill_wakes_once(self):
         self.partial("0.003")
@@ -111,7 +326,7 @@ class EntryAttentionTests(TestCase):
         self.feed((0,"seed",dict(interval="1m", rows=bars)), mark(0,"45000"), book(0,"44999","45001"))
         self.actor.pulse(T + 1)
         body = self.worker.requests[0]["messages"][-1]["content"]
-        for expected in ("已收ATR14美元 1m/5m/15m/1h=160/160/160/缺", "40.5美元/BTC",
+        for expected in ("已收ATR14美元 5m/15m/1h=160/160/缺", "40.5美元/BTC",
                          "同一波动区", "各档需独立依据", "已平累计", "首仓达90%"):
             self.assertIn(expected, body)
         self.actor.close(T + 2)

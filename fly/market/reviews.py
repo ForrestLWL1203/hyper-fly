@@ -9,28 +9,42 @@ from fly.model import check, identifier, integer, keys
 from fly.precision import decimal
 from .model import VENUES, change, rounded
 
-WATCH_METRICS = {
+# New BTC strategy watches are price levels or execution/risk checks. Keep
+# faster metrics readable in historical checkpoints and standalone replays.
+STRATEGY_WATCH_METRICS = frozenset({
     "price",
     "mark",
     "mid",
     "spread_bps",
+    "venue_spread_bps",
     "oi_change_5m_pct",
+})
+WATCH_METRICS = STRATEGY_WATCH_METRICS | {
     "volume_1m",
     "buy_quote_1m",
     "sell_quote_1m",
     "cvd_1m",
     "change_10s_pct",
     "change_1m_pct",
-    "venue_spread_bps",
 }
 
 
-def priority(observations):
-    """Classify attention, independent of position, direction and model dispatch."""
-    reasons = {obs["reason"] for obs in observations}
-    if reasons.intersection({"mid_10s_bps", "mid_1m_bps", "binance_shock"}):
-        return "urgent"
-    return "condition" if "watch" in reasons else "context"
+MARKET_SHOCKS = frozenset({"mid_10s_bps", "mid_1m_bps", "binance_shock"})
+
+
+def priority(observations, *, state=None):
+    """Managed strategies subscribe only to AI-selected conditions.
+    Preserve the raw classification for archives and legacy scenarios.
+    """
+    managed = state is not None and bool(state.config.strategy)
+    level = "context"
+    for hit in observations:
+        if hit["reason"] == "watch":
+            if not managed or hit.get("metric") in STRATEGY_WATCH_METRICS:
+                level = "condition"
+        elif not managed and hit["reason"] in MARKET_SHOCKS:
+            return "urgent"
+    return level
 
 
 def validate_watch(p, now):
@@ -214,7 +228,7 @@ class Watch:
         )
 
     @classmethod
-    def from_dict(cls, data):
+    def from_dict(cls, data, *, allowed_metrics=None):
         keys(data, "version seq conditions until_ms active")
         check(integer(data["version"]) == 1, "INVALID_WATCH_VERSION")
         payload = dict(conditions=deepcopy(data["conditions"]))
@@ -230,6 +244,10 @@ class Watch:
             identifier(name)
             check(name in ids and name not in watch.edge.active, "INVALID_WATCH_EDGES")
             watch.edge.active[name] = 1
+        if allowed_metrics is not None:
+            watch.conditions = [c for c in watch.conditions if c["metric"] in allowed_metrics]
+            keep = {c["id"] for c in watch.conditions}
+            watch.edge.active = {k: v for k, v in watch.edge.active.items() if k in keep}
         return watch
 
     def replace(self, payload, seq):

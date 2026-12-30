@@ -9,9 +9,10 @@ from fly.engine import step_group
 from fly.market.core import Market
 from fly.market.model import Policy, canonical
 from fly.market.paper import simulate
-from fly.market.reviews import Watch
+from fly.market.reviews import STRATEGY_WATCH_METRICS, Watch
 from fly.model import Event
 from fly.replay import load_json
+from fly.strategies import payload
 from fly.wake import WakePolicy, WakeScheduler
 from tests.market.test_core import book
 from tests.market.test_paper import SCRIPT, book as paper_book, mark, stream
@@ -44,6 +45,53 @@ class CheckpointTests(unittest.TestCase):
         event = Event(f"tick{seq}", seq, T + at, kind, payload)
         self.state, records = step_group(self.state, [event])
         return self.scheduler.observe(self.state, records, **kwargs)
+
+    def test_new_strategy_restore_discards_only_retired_watches_and_pending_hits(self):
+        watch = Watch()
+        conditions = [
+            dict(id="w1", metric="cvd_1m", operator=">=", value="1"),
+            dict(id="w2", metric="mark", operator=">=", value="49000"),
+        ]
+        watch.replace(dict(conditions=conditions), 1)
+        watch.edge.active.update(w1=1, w2=1)
+        self.scheduler.arm(T, next_min=15)
+        hits = [dict(watch_id=c["id"], metric=c["metric"], reason="watch") for c in conditions]
+        self.assertIsNone(self.tick(1, conditions=hits))
+        saved = self.scheduler.to_dict()
+        restored = Watch.from_dict(watch.to_dict(), allowed_metrics=STRATEGY_WATCH_METRICS)
+        scheduler = WakeScheduler.from_dict(saved, allowed_metrics=STRATEGY_WATCH_METRICS)
+        self.assertEqual(restored.conditions, conditions[1:])
+        self.assertEqual(restored.edge.active, {"w2": 1})
+        self.assertEqual(scheduler.to_dict()["conditions"], [["decision", hits[1]]])
+        self.assertEqual(WakeScheduler.from_dict(saved).to_dict(), saved)
+
+        saved["conditions"] = [["decision", hits[0]]]
+        scheduler = WakeScheduler.from_dict(saved, allowed_metrics=STRATEGY_WATCH_METRICS)
+        self.assertEqual(scheduler.next_due_ms, T + 900_000)
+
+    def test_managed_restart_drops_legacy_alerts_without_losing_reservation_or_recovery(self):
+        self.scheduler.arm(T, next_min=15)
+        saved = self.scheduler.to_dict()
+        saved.update(
+            jump=[False, T], reference_only=True,
+            shock=dict(plan_id="prior", at_ms=T, escalated=False),
+            position_window=dict(plan_id="prior", qty="0.01", stop="47500", last_ms=T,
+                                 peaks=[[T, "48000"]], active=True),
+        )
+        for strategy in ("aggressive", "conservative"):
+            state, _ = step_group(None, [Event("init", 1, T, "Init", payload(strategy))])
+            scheduler = WakeScheduler.from_dict(saved, allowed_metrics=STRATEGY_WATCH_METRICS)
+            fresh = scheduler.to_dict()
+            self.assertNotIn("shock", fresh)
+            self.assertNotIn("position_window", fresh)
+            self.assertIsNone(fresh["jump"])
+            self.assertFalse(fresh["reference_only"])
+            alerts = [dict(reason=reason, at_ms=T) for reason in
+                      ("mid_10s_bps", "mid_1m_bps", "binance_shock", "POSITION_RISK")]
+            self.assertIsNone(scheduler.observe(state, [], external=alerts))
+            self.assertEqual(scheduler.next_due_ms, T + 900_000)
+            wake = restart(scheduler).observe(state, [], external=[*alerts, dict(reason="RECOVERY", at_ms=T)])
+            self.assertEqual(wake["reasons"], ["RECOVERY"])
 
     def test_partial_timer_external_edges_and_jump_dedup_survive_restart(self):
         self.scheduler.arm(T)

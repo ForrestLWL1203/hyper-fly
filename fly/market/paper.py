@@ -411,10 +411,11 @@ class PaperFeed:
         self._disconnected = False
         self.last_rejection = None
         self.last_observations = []
+        self._legacy_signals = not initial.payload.get("strategy")
         self.reset_reference()
 
     def reset_reference(self):
-        self.signal = BinanceSignal()
+        self.signal = BinanceSignal() if self._legacy_signals else None
         self.leadlag = LeadLag()
 
     def project(self, row, samples=None):
@@ -423,8 +424,8 @@ class PaperFeed:
         self.last_observations = observations
         if reason is not None:
             return reason, []
-        # Raw venue edges remain available for measurement. Only a corroborated
-        # Binance move or an explicit watch can schedule a decision.
+        # Keep venue observations for diagnostics and liquidation cooldown.
+        # Only legacy scenarios derive a wake candidate from the reference feed.
         if samples is not None:
             try:
                 samples.extend(self.leadlag.observe(self.market, row, observations))
@@ -436,7 +437,7 @@ class PaperFeed:
                     "LEAD_LAG_FAILED", "WARNING", error_type=type(exc).__name__, throttle=True
                 )
         hits = [h for h in observations if h["venue"] != "binance" or h["reason"] == "watch"]
-        if row["venue"] == "binance":
+        if row["venue"] == "binance" and self.signal is not None:
             try:
                 signal = self.signal.observe(self.market, row)
             except Exception as exc:
@@ -555,7 +556,7 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
                 or now == scheduler.next_due_ms
                 or conditions
                 or external
-                or priority(hits) != "context"
+                or priority(hits, state=state) != "context"
             ):
                 return
             append("tick", "Clock", {})

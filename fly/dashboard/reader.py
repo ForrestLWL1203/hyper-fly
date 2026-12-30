@@ -93,6 +93,16 @@ def _status(path, session, now):
     return {}
 
 
+def _calendar_health(cp, calendar):
+    if not cp.get("calendar_state"):
+        return "未启用"
+    if not isinstance(calendar, dict) or calendar.get("coverage_missing") is None:
+        return "未知"
+    if calendar["coverage_missing"]:
+        return "缺失"
+    return "缓存" if calendar.get("cached") else "正常"
+
+
 def _health(out, cp, s, now):
     info = _status(out / "status.json", cp["recorder"]["session"], now)
     stopped = cp["runtime"]["closing"] or s.mode == "STOPPED"
@@ -100,13 +110,7 @@ def _health(out, cp, s, now):
         0 <= now - s.now <= 15_000 or info.get("running") is True
     )
     inactive = "已停止" if stopped else "失联"
-    calendar = info.get("calendar")
-    coverage = calendar.get("coverage_missing") if isinstance(calendar, dict) else None
-    calendar_text = (
-        "未启用"
-        if not cp.get("calendar_state")
-        else ("未知" if coverage is None else "缺失" if coverage else "正常")
-    )
+    calendar_text = _calendar_health(cp, info.get("calendar"))
 
     def channel(stream, stamp):
         if not running:

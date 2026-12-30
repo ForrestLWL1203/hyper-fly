@@ -190,7 +190,8 @@ async def _calendar_updates(calendar):
             if result.get("next_due_ms"):
                 delay = max(60, (result["next_due_ms"] - now) / 1000)
             for reason in result["errors"]:
-                diagnostics.emit("CALENDAR_INCOMPLETE", "WARNING", reason=reason)
+                event = "CALENDAR_CACHED" if result.get("cached") and not result.get("coverage_missing") else "CALENDAR_INCOMPLETE"
+                diagnostics.emit(event, "WARNING", reason=reason)
         except Exception as exc:
             diagnostics.failure("CALENDAR_UPDATE_FAILED", exc)
         await asyncio.sleep(delay)
