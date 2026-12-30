@@ -123,7 +123,7 @@ def _nonempty(items):
     return items
 
 
-def validate_management(p):
+def validate_management(p, *, range_validator=None):
     check(any(k in p for k in ("cancel", "replace", "add", "reduce", "stop_mark_px", "trim")), "EMPTY_PLAN")
     if p.get("trim") is not None:
         keys(p["trim"], "mark_px qty")
@@ -142,6 +142,11 @@ def validate_management(p):
     check(len(refs) == len(set(refs)), "DUPLICATE_ORDER")
     for group in ("add", "reduce"):
         if group in p:
+            # Only the model wire layer can supply a compact leg validator.
+            # Commands accepted by the engine must always contain exact legs.
+            if range_validator and isinstance(p[group], dict):
+                range_validator(group.upper(), p[group])
+                continue
             for leg in _nonempty(p[group]):
                 keys(leg, "qty execution limit_px", "rest_ttl_ms")
                 validate_leg(leg)

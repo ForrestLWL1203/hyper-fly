@@ -21,6 +21,7 @@ from .ledger import _ACTION, _REASONS, can_cancel, order_refs, project
 from .market import market_lines
 from .news import _TOPIC, news_lines
 from .prompt import MAX_ROOT_BYTES
+from .ranges import capability
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "decision.1"
@@ -301,6 +302,14 @@ def freeze(
                 "STALE_SNAPSHOT_MARK": "标记过期",
                 "STALE_SNAPSHOT_BOOK": "盘口过期",
                 "STALE_DECISION": "账户已变更",
+                "RANGE_MODE_REQUIRED": "已有同类委托，区间须选APPEND或REPLACE",
+                "RANGE_TARGET_REQUIRED": "替换须指定目标编号",
+                "RANGE_APPEND_CONFLICT": "追加不能同时撤同类委托，重建请用REPLACE",
+                "RANGE_REPLACE_NEEDS_MANAGE": "区间替换须用MANAGE",
+                "INVALID_RANGE_TARGET": "目标编号非同类可撤挂单",
+                "RANGE_PRICE_COLLISION": "区间内有效报价不足或舍入重价",
+                "RANGE_SIZE": "总量不足以按最小单位分档",
+                "RANGE_TOO_LARGE": "展开超出消息容量",
             }.get(reason, reason)
             label = "回复" if action == "REPLY" else action
             view["changes"].append(f"{label}提交前被拒({why})" + (f"×{count}" if count > 1 else ""))
@@ -387,6 +396,9 @@ def freeze(
                 executable=aligned and not block_increase,
                 timeout_ms=timeout_ms,
             )
+            cap = capability(data["protocol"], view["actions"], held=data["held"], resting=data["alo"])
+            if cap:
+                data["protocol"]["range_plan"] = cap
             if (data["protocol"].get("can_increase") and "ADD" in view["actions"]
                     and not data["protocol"]["add_replacement_only"]):
                 if sample := preview(state):

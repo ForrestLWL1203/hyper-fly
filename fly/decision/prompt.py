@@ -6,6 +6,7 @@ from fly.add_guard import FRACTION, WINDOW_MS
 from fly.market.model import canonical, digest
 from fly.market.reviews import WATCH_METRICS
 from fly.model import check, integer
+from .ranges import offered
 from .wire import BASIS_PERIODS
 
 
@@ -43,6 +44,25 @@ def _cancel_refs(frame):
     ) + "中一个o编号"
 
 
+def _range_contract(f, kinds):
+    actions = f["ledger"]["actions"]
+    slots = []
+    if "REDUCE" in kinds:
+        if "REDUCE" in actions:
+            slots.append("REDUCE.legs")
+        if "MANAGE" in actions:
+            slots.append("MANAGE.reduce(可覆盖全仓)")
+    spec = ("/".join(slots) + "可用单个区间对象代替数组"
+            "{lo,hi,qty总量,count整数≥2,execution=GTC或ALO,rest_ttl_ms}。"
+            "含两端等距均量，买高到低卖低到高，零头按步长优先前档，一次全挂，到期撤余")
+    if f["order_ids"]:
+        spec += ("。有同类单时区间内必给mode=APPEND追加或REPLACE整组重建"
+                 "(仅MANAGE，附targets编号数组，撤中成交则中止重建)")
+        if f["ledger"].get("order_groups"):
+            spec += "，targets可用g组或o单"
+    return spec
+
+
 def _contract(f):
     p, actions = f["protocol"], f["ledger"]["actions"]
     protected = bool(p.get("strategy"))
@@ -50,6 +70,7 @@ def _contract(f):
     plan = p.get("order_plan") == 1
     gtc = protected and p.get("execution_plan") == 1
     flexible = p.get("position_policy") == 2
+    ranges = offered(p)
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
     parts = [
@@ -264,6 +285,8 @@ def _contract(f):
                 if plan:
                     ladder += "，整组计入首仓上限"
             parts.append(ladder)
+    if ranges:
+        parts.append(_range_contract(f, ranges["kinds"]))
     for short, old in p["replacements"].items():
         side = "买" if old["side"] > 0 else "卖"
         change = f"改单用单笔{'/'.join(old['actions'])}附replaces_order_id={short} {side}≤{old['qty']}BTC"
@@ -383,6 +406,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
             {"strategy": f["protocol"]["strategy"]} if f.get("protocol", {}).get("strategy") else {}
         ),
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
+        **({"range_plan": ranges} if (ranges := offered(f.get("protocol", {}))) else {}),
         **({"defensive_trim": 1} if f.get("protocol", {}).get("defensive_trim") == 1 else {}),
         as_of=f["utc"],
         cut=f["cut"],

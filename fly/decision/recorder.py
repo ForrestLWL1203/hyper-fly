@@ -188,6 +188,7 @@ class Recorder:
         self._prior.pop("style_use", None)
         self._prior.pop("review_vote", None)
         self._prior.pop("review_window", None)
+        self._prior.pop("ranges", None)
         if action == "OPEN":
             entry = {k: notes[k] for k in ENTRY_NOTES if k in notes}
             self._opening = (

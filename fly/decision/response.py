@@ -85,6 +85,10 @@ def inspect_reply(item, choice, *, expired=False):
             if not isinstance(obj["plan"].get("risk_usd"), str):
                 return "MISSING_RISK", None
         legs = obj.get("legs", [obj])
+        if (isinstance(legs, dict) and action == "REDUCE" and item.get("range_plan")):
+            # Compact leg objects are strictly validated by wire.decode. A list
+            # is always explicit and may not contain nested ranges.
+            return "CANDIDATE", obj
         executions = (
             ("IOC", "ALO", "GTC")
             if item.get("strategy") and item.get("execution_plan") == 1

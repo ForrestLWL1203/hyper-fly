@@ -10,6 +10,7 @@ from fly.model import check, integer, validate_command
 from fly.precision import CONTEXT, ZERO, decimal
 from .ledger import can_cancel
 from .legs import validate_stop, validate_trade
+from .ranges import bind_ranges, offered
 from .wire import ENTRY_NOTES, decode
 
 if TYPE_CHECKING:
@@ -245,13 +246,17 @@ def _bind(ticket, choice, state, market):
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
         defensive_trim=p.get("defensive_trim"),
+        range_plan=offered(p),
     )
     data = decode(choice, item)
+    ranges = bind_ranges(data, f, state)
     data.pop("id")
     action = data.pop("action")
     minutes = data.pop("next_min")
     integer(now + minutes * 60_000)
     notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
+    if ranges:
+        notes["ranges"] = ranges
     if item["review_gate"]:
         notes["review_window"] = item["review_gate"]
         if "review_vote" in data:

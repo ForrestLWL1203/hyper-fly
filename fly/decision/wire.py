@@ -7,6 +7,7 @@ from fly.model import MANAGEMENT_FIELDS, check, validate_management
 from fly.precision import positive
 from fly.strategies import STRATEGIES
 from .response import inspect_reply
+from .ranges import validate_range
 
 
 STYLE_USES = ("APPLIED", "SKIPPED", "NA")
@@ -45,7 +46,9 @@ def valid_entry_reference(key, value):
     return key == "horizon_min" and type(value) is int and 0 < value <= (2**63 - 1) // 60_000
 
 
-def _trade_fields(obj, allowed, *, protected, execution_plan=False):
+def _trade_fields(obj, allowed, item):
+    protected = bool(item.get("strategy"))
+    execution_plan = item.get("execution_plan") == 1
     if obj["action"] == "OPEN":
         allowed.update(("direction", "plan", "invalid_if", *ENTRY_REFERENCES))
         # Invalid optional evidence is unknown. Never infer it from next_min or
@@ -78,6 +81,9 @@ def _trade_fields(obj, allowed, *, protected, execution_plan=False):
             positive(obj["min_profit_usd"], "INVALID_MIN_PROFIT")
     if "legs" in obj:
         allowed.add("legs")
+        if isinstance(obj["legs"], dict):
+            validate_range(item, obj["action"], obj["legs"])
+            return
         for leg in obj["legs"]:
             _fields(leg, _LEG)
     else:
@@ -140,12 +146,11 @@ def decode(choice, item) -> dict:
             check(item.get("held") and item.get("defensive_trim") == 1, "NOT_ALLOWED")
         allowed.update(MANAGEMENT_FIELDS.split())
         try:
-            validate_management(obj)
+            validate_management(obj, range_validator=lambda kind, spec: validate_range(item, kind, spec))
         except ValueError as exc:
             raise ValueError(str(exc).partition(":")[0]) from None
     elif action in _TRADES:
-        _trade_fields(obj, allowed, protected=bool(item.get("strategy")),
-                      execution_plan=item.get("execution_plan") == 1)
+        _trade_fields(obj, allowed, item)
     else:
         raise ValueError("NOT_ALLOWED")
     _fields(obj, allowed)
