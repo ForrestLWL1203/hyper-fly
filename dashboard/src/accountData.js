@@ -1,4 +1,5 @@
 import {validSnapshot} from "./control.js";
+import {apiFetch} from "./session.js";
 
 export const providerNames={deepseek:"DeepSeek",qwen:"Qwen",gpt:"OpenAI",gemini:"Gemini"};
 const address=/^0x[a-f0-9]{40}$/i;
@@ -109,7 +110,7 @@ export async function sendAccount(status,data,event,signal,sealCredential){
       throw new AccountError("无法安全提交凭据，请检查 HTTPS 或本机连接后重试。");
     }
   }
-  const response=await fetch("/api/account",{
+  const response=await apiFetch("/api/account",{
     method:"POST",cache:"no-store",signal,redirect:"error",mode:"same-origin",
     headers:{"Content-Type":"application/json","X-HyperFly-Token":status.control.token},
     body:JSON.stringify(body)

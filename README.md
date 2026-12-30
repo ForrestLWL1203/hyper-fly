@@ -80,7 +80,7 @@ Launcher 运行在运维电脑上。VPS 使用 root、systemd 和 apt，建议�
 
 1. 在 Launcher 选择 VPS，填写主机、SSH 端口与独立安装目录，默认 `/opt/hyper-fly`。从 VPS 控制台独立核对 SSH 主机指纹。首次使用密码接入时，准备环境会安装并验证运维登录密钥。
 2. 点击「准备环境」并重新检查。目标机在 `/root/.ssh/hyper-fly/` 生成专属仓库密钥。复制 Launcher 展示的**公钥**，进入 [仓库 Deploy keys](https://github.com/ForrestLWL1203/hyper-fly/settings/keys) 添加，保持 **Allow write access 未勾选**。私钥留在 VPS。运维登录密钥与仓库 Deploy Key 分开使用。详见 [GitHub Deploy Keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)。
-3. 再次检查环境，确认 `main` 可读取。检查只验证读取能力，写权限需在 GitHub 核对。首次选择完整发布。可选域名由 Caddy 处理 HTTPS 和访问认证，需要正确的 DNS 及 80/443 端口。无域名时用 SSH 隧道访问回环地址，例如 `ssh -N -L 8820:127.0.0.1:8820 root@<VPS主机>`，替换主机占位符。
+3. 再次检查环境，确认 `main` 可读取。检查只验证读取能力，写权限需在 GitHub 核对。首次选择完整发布。可选域名由 Caddy 处理 HTTPS，由 Dashboard 处理网页登录，需要正确的 DNS 及 80/443 端口。无域名时用 SSH 隧道访问回环地址，例如 `ssh -N -L 8820:127.0.0.1:8820 root@<VPS主机>`，替换主机占位符。
 4. 后续先把代码推送到 `main`，再从 Launcher 选择更新 Dashboard、模拟引擎或两者。**推送不会自动重启 VPS。** 每次发布只拉取一次 `git@github.com:ForrestLWL1203/hyper-fly.git` 的 `main`，两个组件使用同一提交。拉取失败会终止发布，不上传本机工作区。
 5. 发布在各自的 `releases/` 目录创建虚拟环境并预检。全部所选组件通过后再切换 `current`，激活失败尝试回退。单独发布 Dashboard 不重启引擎。默认安装可通过下列命令核对版本和服务。
 
@@ -94,6 +94,12 @@ journalctl -u hyper-fly-runtime.service -n 100 --no-pager
 版本回退只恢复服务代码和配置，不撤销已经发生的模拟成交。故障时先核对当前提交、进程、账户状态、行情新鲜度与最近一次控制回执，再决定是否重试。
 
 ## 数据与安全
+
+### Dashboard 登录
+
+配置域名后，打开 HTTPS 地址，用 Launcher 中配置的账号和密码登录。首次设置密码需 5 个字符以上，最多 72 字节，建议使用独立长密码。即使只运行模拟盘，登录者也可以修改参数、平仓和触发付费调用。更新时密码留空会沿用原验证值，旧版浏览器认证配置会随 Dashboard 发布迁移。直接访问本机回环地址及 SSH 隧道仍沿用本机访问方式。
+
+默认会话最长 12 小时。勾选「保持登录 7 天」可跨浏览器重启保留会话，最长 7 天。更改密码、重启或升级 Dashboard 后需要重新登录。右上角退出会撤销当前会话，不会暂停交易，也不会平仓。
 
 安装目录下的 `run/` 独立于版本目录。`run/account/paper.sqlite` 保存模拟账本，`run/account.control.sqlite` 保存控制状态，账户目录还包含复盘、成本和恢复数据。迁移前停止相关写入或使用一致性备份，保留完整运行目录并保护访问权限。勿在运行中单独复制或删除 SQLite 主文件。
 

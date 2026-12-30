@@ -1,3 +1,5 @@
+import {apiFetch} from "./session.js";
+
 // Use only native Web Crypto on localhost or HTTPS. Never send a cleartext fallback.
 function encode(bytes) {
   return btoa(String.fromCharCode(...new Uint8Array(bytes)));
@@ -12,7 +14,7 @@ export async function sealCredential(secret,context,signal){
   const raw=encoder.encode(secret);
   if(!raw.length||raw.length>4096)throw new Error("密钥长度无效。");
   try{
-    const response=await fetch("/api/credential-wrap-key",{mode:"same-origin",redirect:"error",cache:"no-store",signal});
+    const response=await apiFetch("/api/credential-wrap-key",{mode:"same-origin",redirect:"error",cache:"no-store",signal});
     if(!response.ok)throw new Error();
     const {spki}=await response.json();
     const rsa=await crypto.subtle.importKey("spki",decode(spki),{name:"RSA-OAEP",hash:"SHA-256"},false,["wrapKey"]);

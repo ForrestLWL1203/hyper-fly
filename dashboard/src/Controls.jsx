@@ -1,5 +1,5 @@
 import React,{useState} from "react";
-import {FiActivity,FiCpu,FiLoader,FiRadio} from "react-icons/fi";
+import {FiActivity,FiCpu,FiLoader,FiLogOut,FiRadio} from "react-icons/fi";
 import {Dialog,Menu,Pnl,Select,Side} from "./shared";
 import {useResource} from "./useBoard";
 import {money,price,number,quantity,stamp,strategyName} from "./data";
@@ -92,7 +92,7 @@ function ConfirmCommand({data,action,target,changed,close,confirm}) {
   </Dialog>
 }
 
-export function TradingControls({account,preview}) {
+export function TradingControls({account,preview,logout,exiting}) {
   const {data,error,request,posting}=account;
   const c=data?.control;
   const [intent,setIntent]=useState(null);
@@ -124,6 +124,8 @@ export function TradingControls({account,preview}) {
         <button className="run-button" disabled aria-live="polite"><FiLoader className="spin"/>{posting?"提交中":pendingLabels[busy]||"清仓中"}</button>:
       c?.mode==="PAUSED" ? <>{command("resume")}{command("stop")}</> :
       c?.mode==="RUNNING" ? command("pause") : command("start")}
+    {logout&&<button type="button" className="logout" aria-label="退出登录" title="退出登录"
+      disabled={exiting} onClick={logout}><FiLogOut/><span>退出</span></button>}
     {intent&&data&&<ConfirmCommand data={data} action={intent.action} target={intent.target} changed={changed}
       close={()=>setIntent(null)}
       confirm={()=>{if(!changed){setIntent(null);request(intent.action,intent.key,intent.target)}}}/>}

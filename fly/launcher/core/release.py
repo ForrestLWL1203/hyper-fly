@@ -15,13 +15,15 @@ from .ssh import _q
 
 
 # Run in the target interpreter. Check versions and the actual backends used by
-# credential wrapping and Agent verification before reusing local site packages.
+# login, credential wrapping and Agent verification before reusing local site packages.
 _DASHBOARD_DEPS = """from importlib.metadata import version
+from bcrypt import checkpw
 from Crypto.Cipher import AES, PKCS1_OAEP
 from Crypto.PublicKey import RSA
 from eth_keys import keys
 from eth_hash.auto import keccak
 for name, low, high in (
+    ('bcrypt', (4, 0), (6, 0)),
     ('pycryptodome', (3, 20), (4, 0)),
     ('eth-keys', (0, 7), (0, 8)),
     ('eth-hash', (0, 7), (1, 0)),
@@ -193,7 +195,7 @@ def stage(ex, cfg, unit, emit, *, source=None):
     if unit == "dashboard":
         deps = _DASHBOARD_DEPS
         requirements = "fly/dashboard/requirements.txt"
-        label = "Dashboard 账户验证"
+        label = "Dashboard 登录和账户验证"
     else:
         deps = "import websockets; assert websockets.__version__.split('.')[0]=='16'"
         requirements = "requirements-market.txt"
@@ -226,7 +228,10 @@ def stage(ex, cfg, unit, emit, *, source=None):
         )
     if unit == "dashboard":
         ex.put_text(folder + "/PORT", str(cfg.port))
-        probe = _DASHBOARD_DEPS + "from fly.dashboard.__main__ import _static_files; _static_files('web')"
+        probe = _DASHBOARD_DEPS + (
+            "from fly.dashboard import auth\n"
+            "from fly.dashboard.__main__ import _static_files; _static_files('web')"
+        )
     else:
         probe = (
             "import fly.deployed,websockets; from fly.decision.context import Texts; "

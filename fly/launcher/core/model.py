@@ -101,11 +101,11 @@ class DeployConfig:
                 if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}", cfg.dash_user):
                     raise ValueError("访问账号格式无效")
                 if cfg.dash_password and (
-                    len(cfg.dash_password) < 12
+                    len(cfg.dash_password) < 5
                     or len(cfg.dash_password.encode()) > 72
                     or not cfg.dash_password.isprintable()
                 ):
-                    raise ValueError("访问密码至少 12 字符，最多 72 字节，不含控制字符")
+                    raise ValueError("访问密码至少 5 个字符，最多 72 字节，不含控制字符")
         cfg.name = cfg.name.strip() or cfg.host or "本机"
         return cfg
 

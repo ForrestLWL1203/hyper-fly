@@ -26,7 +26,6 @@ class CaddySite(TestCase):
             password_hash=HASH,
             app_dir="/opt/hyper-fly",
         )
-        self.version = b"v2.8.1 h1:example"
         self.commands = []
         self.validate = True
         self.reloads = []
@@ -34,8 +33,6 @@ class CaddySite(TestCase):
 
     def command(self, *cmd):
         self.commands.append(cmd[:2])
-        if cmd[:2] == ("caddy", "version"):
-            return SimpleNamespace(returncode=0, stdout=self.version)
         if cmd[:2] == ("caddy", "validate"):
             self.assertEqual(cmd[2], "--config")
             candidate = Path(cmd[3])
@@ -54,15 +51,18 @@ class CaddySite(TestCase):
         self.assertIn("https://fly.example.com", self.apply())
         installed = self.path.read_bytes()
         self.assertTrue(installed.startswith(ORIGINAL))
+        self.assertNotIn(b"basic_auth", installed)
+        self.assertNotIn(b"basicauth", installed)
+        self.assertIn(b"reverse_proxy 127.0.0.1:8820", installed)
+        self.assertIn(b"forward_auth @protected 127.0.0.1:8820", installed)
         for line in (
-            "basic_auth {",
-            f"admin {HASH}",
-            "reverse_proxy 127.0.0.1:8820",
             "header_up Host 127.0.0.1:8820",
             "header_up X-HyperFly-Origin https://fly.example.com",
-            "header_up -Authorization",
+            "header_up X-HyperFly-Client {remote_host}",
+            f'header_up Authorization "HyperFly admin:{HASH}"',
+            "header_down -Authorization",
         ):
-            self.assertIn(line.encode(), installed)
+            self.assertEqual(installed.count(line.encode()), 2)
         self.cfg.password_hash = ""
         self.apply()
         self.assertEqual(self.path.read_bytes(), installed)
@@ -85,27 +85,69 @@ class CaddySite(TestCase):
         self.apply()
         self.assertEqual(self.commands, [])
 
-    def test_previous_read_only_proxy_is_upgraded_without_replacing_credentials(self):
-        self.apply()
-        site = self.path.read_bytes()
-        header = b"header_up X-HyperFly-Origin https://fly.example.com"
-        self.path.write_bytes(site.replace(header, b"header_up -Origin"))
+    def test_only_the_login_ui_and_session_endpoints_skip_the_rollback_guard(self):
+        lines = [line.strip() for line in domain._edit("", self.cfg).splitlines()]
+        start = lines.index("@protected {")
+        guard = lines.index("forward_auth @protected 127.0.0.1:8820 {")
+        self.assertEqual(
+            lines[start:guard],
+            [
+                "@protected {",
+                "not {",
+                "method GET",
+                "path / /index.html /hyper-mark.svg /assets/* /fonts/* /api/session",
+                "}",
+                "not {",
+                "method POST",
+                "path /api/session/login /api/session/logout",
+                "}",
+                "}",
+            ],
+        )
+        self.assertEqual(lines[guard + 1], "uri /api/session/check?")
+        self.assertNotIn("header_up -Origin", lines)
+
+    @staticmethod
+    def legacy_site(directive, origin):
+        return f"""
+# BEGIN HyperFly Launcher /opt/hyper-fly
+fly.example.com {{
+    {directive} {{
+        admin {HASH}
+    }}
+    reverse_proxy 127.0.0.1:8820 {{
+        header_up Host 127.0.0.1:8820
+        header_up {origin}
+        header_up -Authorization
+    }}
+}}
+# END HyperFly Launcher /opt/hyper-fly
+""".encode()
+
+    def test_basic_auth_sites_upgrade_without_a_reset_and_keep_adjacent_sites(self):
+        suffix = b"other.example.net {\n    respond 404\n}\n"
+        current = ORIGINAL + domain._edit("", self.cfg).encode() + suffix
         self.cfg.password_hash = ""
-        self.apply()
-        self.assertEqual(self.path.read_bytes(), site)
-        self.path.write_bytes(site.replace(header, b"header_up X-HyperFly-Origin https://other.invalid"))
+        for directive in ("basicauth", "basic_auth"):
+            for origin in ("-Origin", "X-HyperFly-Origin https://fly.example.com"):
+                with self.subTest(directive=directive, origin=origin):
+                    legacy = self.legacy_site(directive, origin)
+                    self.path.write_bytes(ORIGINAL + legacy + suffix)
+                    self.apply()
+                    self.assertEqual(self.path.read_bytes(), current)
+
+    def test_manual_changes_to_basic_auth_block_abort_the_migration(self):
+        manual = self.legacy_site("basic_auth", "X-HyperFly-Origin https://other.invalid")
+        self.path.write_bytes(manual)
         with self.assertRaisesRegex(ValueError, "手动修改"):
             self.apply()
+        self.assertEqual(self.path.read_bytes(), manual)
 
-    def test_old_caddy_uses_legacy_directive_and_first_login_requires_password(self):
-        self.version = b"2.6.2"
+    def test_first_login_requires_a_password(self):
         self.cfg.password_hash = ""
         with self.assertRaisesRegex(ValueError, "密码"):
             self.apply()
         self.assertEqual(self.path.read_bytes(), ORIGINAL)
-        self.cfg.password_hash = HASH
-        self.apply()
-        self.assertIn(b"basicauth {", self.path.read_bytes())
 
     def test_changed_user_requires_new_hash_and_leaves_previous_access_untouched(self):
         self.apply()
@@ -118,17 +160,22 @@ class CaddySite(TestCase):
         self.assertEqual(self.commands.count(("systemctl", "reload")), 1)
         self.cfg.password_hash = HASH.replace("a", "b")
         self.apply()
-        self.assertIn(f"operator {self.cfg.password_hash}", self.path.read_text())
+        self.assertIn(f"HyperFly operator:{self.cfg.password_hash}", self.path.read_text())
         self.assertNotIn(HASH, self.path.read_text())
 
     def test_malformed_markers_domain_conflicts_and_manual_edits_are_not_overwritten(self):
-        managed = domain._edit("", self.cfg, "basic_auth")
+        managed = domain._edit("", self.cfg)
         for source in (
             "https://FLY.example.com:443 {\n}",
             "*.example.com {\n}",
             managed + managed,
             managed.partition("# END")[0],
             managed.replace("header_up X-HyperFly-Origin", "another.example.com {}"),
+            managed.replace(HASH, HASH.replace("a", "b"), 1),
+            managed.replace("/api/session/check?", "/api/session"),
+            managed.replace("path /api/session/login", "path /api/*"),
+            managed.replace("forward_auth @protected", "forward_auth @public"),
+            managed.replace("{remote_host}", "127.0.0.1"),
             managed.replace("/opt/hyper-fly", "/other"),
         ):
             self.path.write_text(source)

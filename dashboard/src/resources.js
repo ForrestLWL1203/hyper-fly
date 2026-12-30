@@ -1,3 +1,5 @@
+import {apiFetch} from "./session.js";
+
 // One active request per resource. Multiple invalidations during a slow response
 // collapse to one follow-up. Disposing a route invalidates even a late fetch.
 export function reader(load, accept, fail) {
@@ -22,7 +24,7 @@ export function reader(load, accept, fail) {
 }
 
 export async function getJSON(path,signal) {
-  const response=await fetch(path,{signal,mode:"same-origin",cache:"no-store",redirect:"error"});
+  const response=await apiFetch(path,{signal,mode:"same-origin",cache:"no-store",redirect:"error"});
   if(!response.ok){
     const error=new Error(response.status===404?"记录不存在或已清理。":"暂时无法读取数据。");
     error.retry=response.status>=500;

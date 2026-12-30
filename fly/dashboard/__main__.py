@@ -18,7 +18,7 @@ from fly.model import MANUAL_ACTIONS, integer, keys, validate_manual
 from fly.replay import load_json
 from fly.strategies import STRATEGIES
 from .board import Board
-from . import accounts, settings
+from . import accounts, auth, settings
 from .secrets import WrappingKey
 from .mapper import receipt
 from .routes import ROUTES, filters
@@ -115,12 +115,13 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "HyperFly"
     sys_version = ""
     timeout = 5
+    site = None
 
     def log_message(self, *args):
         # Do not log arbitrary paths, headers, request bodies or exception data.
         pass
 
-    def _send(self, status, payload):
+    def _send(self, status, payload, *, cookie=None):
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         # Keep control tokens out of compression. Streams must flush each frame.
         compress = (
@@ -132,18 +133,24 @@ class _Handler(BaseHTTPRequestHandler):
         )
         if compress:
             body = gzip.compress(body, compresslevel=3, mtime=0)
-        self._reply(status, "application/json; charset=utf-8", body, compressed=compress)
+        self._reply(status, "application/json; charset=utf-8", body, compressed=compress, cookie=cookie)
 
-    def _reply(self, status, content_type, body, policy="default-src 'none'", *, compressed=False, download=None):
+    def _reply(self, status, content_type, body, policy="default-src 'none'", *,
+               compressed=False, download=None, cookie=None):
         self.send_response(status)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", content_type)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        if status == 429 and self.path == "/api/session/login":
+            self.send_header("Retry-After", "60")
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{download}"')
         if compressed:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(body)))
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Security-Policy", policy)
@@ -171,7 +178,7 @@ class _Handler(BaseHTTPRequestHandler):
         )
         origins = self.headers.get_all("Origin", [])
         expected = f"http://{host}"
-        # Caddy overwrites this header with a constant for its authenticated
+        # Caddy overwrites this header with a constant for its configured
         # HTTPS site. Keep the browser Origin untouched and compare it here.
         proxy = self.headers.get_all("X-HyperFly-Origin", [])
         if proxy:
@@ -187,6 +194,34 @@ class _Handler(BaseHTTPRequestHandler):
             and (origins == [expected] or (not write and not origins))
         )
 
+    def _session_valid(self):
+        return self.site is None or self.server.sessions.valid(self.site, self.session_token)
+
+    def _session_context(self):
+        self.site, self.client_ip = auth.proxy(self.headers)
+        self.session_token = auth.cookie_token(self.headers)
+
+    def _session_change(self):
+        if self.site is None:
+            return self._send(403, {"error": "当前入口未启用网页登录"})
+        try:
+            data = load_json(self._json_body(1024).decode("utf-8"))
+            if self.path == "/api/session/logout":
+                if data != {}:
+                    raise ValueError
+                self.server.sessions.revoke(self.session_token)
+                return self._send(200, {"ok": True}, cookie=auth.cookie(""))
+            status, cookie = self.server.sessions.login(
+                self.site, self.client_ip, self.session_token, data,
+            )
+        except (ValueError, RecursionError, TimeoutError):
+            return self._send(400, {"error": "请检查登录信息"})
+        if status == 429:
+            return self._send(429, {"error": "尝试次数过多，请稍后再试"})
+        if status == 401:
+            return self._send(401, {"error": "账号或密码错误"})
+        return self._send(200, {"ok": True}, cookie=cookie)
+
     def do_GET(self):
         if not self._allowed():
             return self._send(403, {"error": "FORBIDDEN"})
@@ -194,6 +229,18 @@ class _Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path)
             if path.scheme or path.netloc or path.fragment:
                 return self._send(404, {"error": "NOT_FOUND"})
+            if path.path.startswith("/api/"):
+                self._session_context()
+                if path.path == "/api/session" and not path.query:
+                    return self._send(200, {
+                        "required": self.site is not None, "authenticated": self._session_valid(),
+                    })
+                if not self._session_valid():
+                    return self._send(401, {"error": "请先登录"})
+                if path.path == "/api/session/check":
+                    if self.site is None:
+                        return self._send(403, {"error": "FORBIDDEN"})
+                    return self._reply(204, "application/json", b"")
             route = path.path.removeprefix("/api/")
             if not path.path.startswith("/api/") or route not in ROUTES:
                 asset = getattr(self.server, "assets", {}).get(path.path)
@@ -256,6 +303,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"retry: 3000\n")
             previous, heartbeat, seq = None, 0, 0
             while True:
+                if not self._session_valid():
+                    self.wfile.write(b"event: expired\ndata: {}\n\n")
+                    self.wfile.flush()
+                    return
                 # As in the previous HyperEcho orders stream and Poly-Fight,
                 # initialise once, then publish changed fields and a visible
                 # heartbeat. A gap in the connection sequence forces a new base.
@@ -297,34 +348,48 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             board.streams.release()
 
+    def _json_body(self, limit):
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            len(self.headers.get_all("Content-Type", [])) != 1
+            or self.headers.get_content_type() != "application/json"
+            or self.headers.get_all("Transfer-Encoding")
+            or len(lengths) != 1
+            or not re.fullmatch("[1-9][0-9]{0,3}", lengths[0])
+            or int(lengths[0]) > limit
+        ):
+            raise ValueError
+        body = self.rfile.read(int(lengths[0]))
+        if len(body) != int(lengths[0]):
+            raise ValueError
+        return body
+
     def do_POST(self):
         token = getattr(self.server, "control_token", None)
-        if not token:
+        session_action = self.path in ("/api/session/login", "/api/session/logout")
+        if not token and not session_action:
             return self._send(405, {"error": "READ_ONLY"})
+        if not self._allowed(write=True):
+            return self._send(403, {"error": "FORBIDDEN"})
+        try:
+            self._session_context()
+        except ValueError:
+            return self._send(403, {"error": "FORBIDDEN"})
+        if session_action:
+            return self._session_change()
+        if not self._session_valid():
+            return self._send(401, {"error": "请先登录"})
         if self.path not in ("/api/control", "/api/settings", "/api/account"):
             return self._send(404, {"ok": False, "error": "无效的控制接口"})
         supplied = self.headers.get_all("X-HyperFly-Token", [])
         if (
-            not self._allowed(write=True)
-            or len(supplied) != 1
+            len(supplied) != 1
             or not supplied[0].isascii()
             or not hmac.compare_digest(supplied[0], token)
         ):
             return self._send(403, {"ok": False, "error": "控制会话无效，请刷新页面"})
         try:
-            lengths = self.headers.get_all("Content-Length", [])
-            if (
-                len(self.headers.get_all("Content-Type", [])) != 1
-                or self.headers.get_content_type() != "application/json"
-                or self.headers.get_all("Transfer-Encoding")
-                or len(lengths) != 1
-                or not re.fullmatch("[1-9][0-9]{0,3}", lengths[0])
-                or int(lengths[0]) > (8192 if self.path == "/api/account" else 1024)
-            ):
-                raise ValueError
-            body = self.rfile.read(int(lengths[0]))
-            if len(body) != int(lengths[0]):
-                raise ValueError
+            body = self._json_body(8192 if self.path == "/api/account" else 1024)
             if self.path == "/api/account":
                 request = accounts.parse(load_json(body.decode("utf-8")))
             elif self.path == "/api/settings":
@@ -397,6 +462,7 @@ def create_server(root, port=8786, *, static=None, control=False):
     server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
     server.root = path
     server.assets = assets
+    server.sessions = auth.Sessions()
     server.control_token = secrets.token_urlsafe(32) if control else None
     server.wrapper = WrappingKey() if control else None
     server.account_guard = Lock()

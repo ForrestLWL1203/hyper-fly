@@ -59,10 +59,15 @@ class LauncherReleaseTest(TestCase):
             (root / "fly/dashboard").mkdir()
             expected = (PROJECT / manifest).read_bytes()
             (root / manifest).write_bytes(expected)
+            auth = "fly/dashboard/auth.py"
+            auth_code = (PROJECT / auth).read_bytes()
+            (root / auth).write_bytes(auth_code)
             with ZipFile(io.BytesIO(release.bundle("dashboard", project=root))) as archive:
                 self.assertEqual(archive.read(manifest), expected)
+                self.assertIn(b"bcrypt>=4,<6", expected.splitlines())
+                self.assertEqual(archive.read(auth), auth_code)
                 self.assertFalse(
-                    any(p.startswith("web/") and p.endswith(".txt") for p in archive.namelist())
+                    any(p.startswith("web/") and p.endswith((".txt", ".py")) for p in archive.namelist())
                 )
 
     def test_unit_specific_dependency_bootstrap(self):
@@ -107,6 +112,8 @@ class LauncherReleaseTest(TestCase):
                 self.assertEqual("--system-site-packages" in venv_commands[0], mode == "local")
                 self.assertEqual("--system-site-packages" in venv_commands[-1], not requirements)
                 self.assertEqual("eth_keys" in commands[-1], unit == "dashboard")
+                self.assertEqual("from bcrypt import checkpw" in commands[-1], unit == "dashboard")
+                self.assertEqual("from fly.dashboard import auth" in commands[-1], unit == "dashboard")
                 self.assertEqual("websockets" in commands[-1], unit == "runtime")
 
     def test_vps_never_falls_back_to_local_build(self):

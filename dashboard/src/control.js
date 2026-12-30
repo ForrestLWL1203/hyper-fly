@@ -1,3 +1,5 @@
+import {apiFetch} from "./session.js";
+
 // Only the control service can acknowledge a transition. A POST receipt is not
 // a substitute for the next authoritative snapshot.
 const allowed = {
@@ -68,7 +70,7 @@ export async function sendCommand(data,action,key,{signal,target,manual}={}) {
       (["start","stop","switch","close","cancel"].includes(action) && confirmationKey(data,target)!==key)) {
     throw new Error("账户状态已变化，请核对后重新操作。");
   }
-  const response=await fetch("/api/control", {
+  const response=await apiFetch("/api/control", {
     method:"POST", cache:"no-store", signal, redirect:"error", mode:"same-origin",
     headers:{"Content-Type":"application/json","X-HyperFly-Token":c.token},
     body:JSON.stringify({action,revision:c.revision,

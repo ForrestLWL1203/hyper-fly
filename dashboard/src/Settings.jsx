@@ -179,7 +179,8 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
   function revert(){
     const latest=demo?saved:data;
     save(latest);update(latest);fail("");close();
-    if(destination){leave.current=null;location.hash=destination}
+    if(destination?.logout)destination.logout();
+    else if(destination){leave.current=null;location.hash=destination}
   }
   async function commit(){
     if(blocked||pending.current||!dirty)return;

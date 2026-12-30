@@ -20,44 +20,73 @@ _MARKER = "HyperFly Launcher"
 _BCRYPT = r"\$2[aby]\$\d\d\$[./a-zA-Z0-9]{53}"
 
 
-def _site(cfg, directive, password_hash):
-    upstream = f"127.0.0.1:{cfg.port}"
-    return f"""
-# BEGIN {_MARKER} {cfg.app_dir}
-{cfg.domain} {{
-    {directive} {{
-        {cfg.dash_user} {password_hash}
+def _site(domain, port, user, password_hash):
+    upstream = f"127.0.0.1:{port}"
+    # Replace client assertions on both hops. Use Authorization for the
+    # internal credential so Caddy's default credential redaction applies.
+    headers = f"""        header_up Host {upstream}
+        header_up X-HyperFly-Origin https://{domain}
+        header_up X-HyperFly-Client {{remote_host}}
+        header_up Authorization "HyperFly {user}:{password_hash}"
+        header_down -Authorization"""
+    # A release predating sessions returns 404 on the auth subrequest, so a
+    # Dashboard rollback cannot expose its APIs. forward_auth issues a GET
+    # and leaves the original request body for the actual application.
+    return f"""{domain} {{
+    @protected {{
+        not {{
+            method GET
+            path / /index.html /hyper-mark.svg /assets/* /fonts/* /api/session
+        }}
+        not {{
+            method POST
+            path /api/session/login /api/session/logout
+        }}
+    }}
+    forward_auth @protected {upstream} {{
+        uri /api/session/check?
+{headers}
     }}
     reverse_proxy {upstream} {{
-        header_up Host {upstream}
-        header_up X-HyperFly-Origin https://{cfg.domain}
-        header_up -Authorization
+{headers}
     }}
-}}
-# END {_MARKER} {cfg.app_dir}
-"""
+}}"""
 
 
-def _edit(text, cfg, directive):
+def _previous(site):
+    # Only upgrade the two exact legacy Basic Auth layouts we emitted.
+    legacy = re.fullmatch(
+        r"(?P<domain>[a-z0-9.-]+)\s+\{\s+basic_?auth\s+\{\s+(?P<user>[a-zA-Z0-9_.-]+)\s+"
+        rf"(?P<hash>{_BCRYPT})\s+\}}\s+reverse_proxy\s+(?P<upstream>127\.0\.0\.1:\d+)\s+\{{\s+"
+        r"header_up Host (?P=upstream)\s+header_up "
+        r"(?:-Origin|X-HyperFly-Origin https://(?P=domain))\s+header_up -Authorization\s+\}\s+\}",
+        site,
+    )
+    if legacy:
+        return legacy
+    # Recreate and verify the entire managed site before using its hash.
+    # Accept reindentation, but preserve manual changes by refusing to edit.
+    name = re.match(r"([a-z0-9.-]+) \{", site)
+    port = re.search(r"reverse_proxy 127\.0\.0\.1:(\d+)", site)
+    auth = re.search(
+        rf'header_up Authorization "HyperFly (?P<user>[a-zA-Z0-9_.-]+):(?P<hash>{_BCRYPT})"',
+        site,
+    )
+    if name and port and auth:
+        expected = _site(name[1], port[1], auth["user"], auth["hash"])
+        if [s.strip() for s in site.splitlines()] == [s.strip() for s in expected.splitlines()]:
+            return auth
+    raise ValueError("HyperFly 域名配置已被手动修改，请先核对管理段")
+
+
+def _edit(text, cfg):
     # Own exactly one pair of whole-line markers and its separating newline.
     # Any unexpected boundaries must be resolved before updating shared sites.
     marker = re.escape(f"{_MARKER} {cfg.app_dir}")
     block = re.search(rf"(?:\A|\n)# BEGIN {marker}\n(.*?)\n# END {marker}(?:\n|\Z)", text, re.S)
     if _MARKER in text and (not block or text.count(_MARKER) != 2):
         raise ValueError("Caddyfile 管理标记不完整或属于其他目录，请先核对")
-    previous = None
-    if block:
-        # Do not erase other sites or manual additions accidentally enclosed
-        # by a moved marker. Allow only the structure emitted by this tool.
-        previous = re.fullmatch(
-            r"(?P<domain>[a-z0-9.-]+)\s+\{\s+basic_?auth\s+\{\s+(?P<user>[a-zA-Z0-9_.-]+)\s+"
-            rf"(?P<hash>{_BCRYPT})\s+\}}\s+reverse_proxy\s+(?P<upstream>127\.0\.0\.1:\d+)\s+\{{\s+"
-            r"header_up Host (?P=upstream)\s+header_up "
-            r"(?:-Origin|X-HyperFly-Origin https://(?P=domain))\s+header_up -Authorization\s+\}\s+\}",
-            block[1],
-        )
-        if not previous:
-            raise ValueError("HyperFly 域名配置已被手动修改，请先核对管理段")
+    previous = _previous(block[1]) if block else None
     before, after = (text[: block.start()], text[block.end() :]) if block else (text, "")
     if not cfg.domain:
         # Another site may have been appended after our marker since install.
@@ -73,19 +102,12 @@ def _edit(text, cfg, directive):
     password_hash = cfg.password_hash or (previous and previous["hash"])
     if not password_hash or not re.fullmatch(_BCRYPT, password_hash):
         raise ValueError("首次启用域名需设置 Dashboard 访问密码")
-    return before + _site(cfg, directive, password_hash) + after
+    site = _site(cfg.domain, cfg.port, cfg.dash_user, password_hash)
+    return before + f"\n# BEGIN {_MARKER} {cfg.app_dir}\n{site}\n# END {_MARKER} {cfg.app_dir}\n" + after
 
 
 def _run(*command):
     return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-
-
-def _directive():
-    version = _run("caddy", "version")
-    match = re.search(rb"\bv?(\d+)\.(\d+)", version.stdout)
-    if version.returncode or not match:
-        raise ValueError("无法识别 Caddy 版本，请检查环境")
-    return "basic_auth" if (int(match[1]), int(match[2])) >= (2, 8) else "basicauth"
 
 
 def _activate(op):
@@ -143,7 +165,7 @@ def _configure(path, cfg):
     text = old.decode("utf-8")
     if not cfg.domain and _MARKER not in text:
         return _SKIP
-    new = _edit(text, cfg, _directive() if cfg.domain else "").encode("utf-8")
+    new = _edit(text, cfg).encode("utf-8")
     active = _run("systemctl", "is-active", "--quiet", "caddy").returncode == 0
     if old == new:
         if not active and not _activate("start"):

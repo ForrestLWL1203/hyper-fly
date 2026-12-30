@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from "react";
 import {canRequest,sendCommand,validSnapshot} from "./control";
 import {applyFrame,reader,getJSON} from "./resources";
+import {sessionEvents} from "./session";
 
 export const preview=import.meta.env.DEV && new URLSearchParams(location.search).get("demo")==="1";
 const base=preview?"/demo-api/":"/api/";
@@ -99,6 +100,11 @@ export function useAccount(view){
         };
         es.addEventListener("status",receive);
         es.addEventListener("delta",receive);
+        es.addEventListener("expired",()=>{
+          if(stream!==es)return;
+          stop();
+          sessionEvents.dispatchEvent(new Event("expired"));
+        });
         es.addEventListener("heartbeat",event=>{
           if(stream!==es || !snapshot)return;
           frame=lastSync.current=Date.now();

@@ -117,6 +117,18 @@ class LocalDeploymentTest(TestCase):
                 response.read(),
                 (self.src / "dashboard/dist/client/index.html").read_bytes(),
             )
+            # The packaged server must lock the HTTPS site before serving
+            # ledger data, while leaving the local Launcher path unchanged.
+            proxy = {
+                "X-HyperFly-Origin": "https://fly.example.invalid",
+                "X-HyperFly-Client": "192.0.2.7",
+                "Authorization": "HyperFly admin:$2b$12$" + "A" * 53,
+            }
+            conn.request("GET", "/api/session/check", headers=proxy)
+            response = conn.getresponse()
+            self.assertEqual(response.status, 401)
+            self.assertIsNone(response.getheader("WWW-Authenticate"))
+            response.read()
             conn.request("GET", "/api/dashboard")
             import json
 

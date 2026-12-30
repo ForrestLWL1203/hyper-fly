@@ -1,4 +1,5 @@
 import {strategies,validSnapshot} from "./control.js";
+import {apiFetch} from "./session.js";
 import {strategyName} from "./data.js";
 
 // Reset values and form units match the two paper presets. Live reads never
@@ -113,7 +114,7 @@ export async function sendSettings(status,saved,draft,signal){
   if(!canSaveSettings(status)||saved.revision!==status.versions.settings){
     throw new Error("设置或账户状态已变化，请核对后重新保存。");
   }
-  const response=await fetch("/api/settings",{
+  const response=await apiFetch("/api/settings",{
     method:"POST",cache:"no-store",signal,redirect:"error",mode:"same-origin",
     headers:{"Content-Type":"application/json","X-HyperFly-Token":status.control.token},
     body:JSON.stringify(settingsPatch(saved,draft))

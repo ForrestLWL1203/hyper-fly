@@ -19,14 +19,16 @@ const nav=[["positions","持仓记录"],["decisions","决策记录"],["settings"
 const pageKey=()=>nav.find(([key])=>location.hash==="#"+key)?.[0]||"positions";
 const posTabs=[["all","全部记录"],["active","进行中"],["closed","已平仓"]];
 const decTabs=[["all","全部记录"],["trades","交易操作"],["WAIT","等待与持有"],["REVIEW","复盘"],["issues","执行失败"]];
-function Header({view,account}){
+function Header({view,account,auth,leave}){
   const alert=!account.error && modelAlert(account.data);
+  const exit=()=>leave.current?leave.current({logout:auth.logout}):auth.logout();
   return <>
     <header className="topbar">
       <a href="#positions" className="brand"><img src="/hyper-mark.svg" alt=""/>HyperFly</a>
       <nav>{nav.map(([k,n])=><a key={k} href={"#"+k} aria-current={view===k?"page":undefined}>{n}</a>)}</nav>
-      <TradingControls account={account} preview={!!preview}/>
+      <TradingControls account={account} preview={!!preview} logout={auth&&exit} exiting={auth?.busy}/>
     </header>
+    {auth?.error&&<div className="warning model-alert" role="alert"><FiAlertCircle/>{auth.error}</div>}
     {alert&&<div className="warning model-alert" role={alert.level==="error"?"alert":"status"}>
       <FiAlertCircle aria-hidden="true"/><span>{alert.message}</span>
       {view!=="account"&&<a href="#account">账户设置</a>}
@@ -68,7 +70,7 @@ function AccountNotice({account}){
 
 const initial={kind:"all",side:"",days:0,page:1};
 
-export function App(){
+export function App({auth}){
   const [view,setView]=useState(pageKey);
   const account=useAccount(view);
   const {data,error,posting,cycle}=account;
@@ -148,14 +150,14 @@ export function App(){
   };
   const count=(name)=>page?.counts[name]??"—";
   if(view==="settings"||view==="account")return <div className={"app settings-page"+(view==="account"?" account-page":"")}>
-    <Header view={view} account={account}/>
+    <Header view={view} account={account} auth={auth} leave={leave}/>
     <main id={view}>
       <AccountNotice account={account}/>
       {view==="settings"?<Settings account={account} leave={leave}/>:<AccountSettings account={account} leave={leave}/>}
     </main>
   </div>;
   return <div className={"app "+view+"-page"}>
-    <Header view={view} account={account}/>
+    <Header view={view} account={account} auth={auth} leave={leave}/>
     <main>
       {current&&<Metrics data={page}/>}
       <AccountNotice account={account}/>

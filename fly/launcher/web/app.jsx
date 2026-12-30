@@ -213,7 +213,7 @@ function Setup({meta, target, run, show, post, busy, error, deploy, clearError})
   const needsPassword = !!form.domain?.trim() && (initial || !target?.domain || target.dash_user !== form.dash_user);
   const password = form.dash_password || "";
   const invalidPassword = (needsPassword && !password) || (!!password &&
-    ([...password].length < 12 || new TextEncoder().encode(password).length > 72 || /[\p{C}\p{Zl}\p{Zp}]/u.test(password)));
+    ([...password].length < 5 || new TextEncoder().encode(password).length > 72 || /[\p{C}\p{Zl}\p{Zp}]/u.test(password)));
   const choose = (type) => {
     if (mode === type) return;
     setForm(initialConfig(meta, type));
@@ -315,12 +315,14 @@ function Setup({meta, target, run, show, post, busy, error, deploy, clearError})
             </div>
             {field("domain","监控台域名",{note:"可选，留空通过 SSH 隧道访问",placeholder:"fly.example.com"})}
             {!!form.domain?.trim() && <>
-              <p className="notice">请提前将域名解析到这台 VPS，并开放 80 和 443 端口。Caddy 将为监控台提供 HTTPS 和登录验证。</p>
+              <p className="notice">请提前将域名解析到这台 VPS，并开放 80 和 443 端口。Caddy 提供 HTTPS，登录由监控台验证。</p>
               <div className="grid">
                 {field("dash_user","登录账号",{required:true})}
                 {field("dash_password","登录密码",{type:"password",
-                  note:needsPassword ? "部署前必填，至少 12 个字符" : "留空保持不变，改密至少 12 位"})}
+                  note:needsPassword ? "部署前必填，建议至少 12 个字符" : "留空保持不变，建议至少 12 个字符"})}
               </div>
+              {password && !invalidPassword && ([...password].length < 12 || password === form.dash_user) &&
+                <p className="warn">该密码容易被猜到。登录者可以修改参数、平仓或发起付费模型调用。</p>}
             </>}
             <details>
               <summary>部署目录与监控台端口</summary>
@@ -365,7 +367,7 @@ function Setup({meta, target, run, show, post, busy, error, deploy, clearError})
             <p>{remote ? "VPS 使用只读部署密钥拉取 ForrestLWL1203/hyper-fly 的 main 分支，所选服务使用同一提交。" : "从本机工作区发布，包含尚未提交的源码改动。"}</p>
             <p>{initial ? "首次部署后引擎待命，在监控台点击启动才开始交易。" : "只更新所选服务，保留模拟账本。"}</p>
             {audit?.ready && invalidPassword &&
-              <p className="warn">请填写监控台登录密码，至少 12 个字符，最多 72 字节，不含控制字符。</p>}
+              <p className="warn">请填写监控台登录密码，至少 5 个字符，最多 72 字节，不含控制字符。</p>}
           </div>
           <button className="primary" type="button" disabled={!audit?.ready || invalidPassword} onClick={publish}>{initial ? "开始部署" : "同步配置"}<Icon name="right"/></button>
         </section>
