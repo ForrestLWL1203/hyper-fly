@@ -167,7 +167,9 @@ class PaperControlTests(unittest.TestCase):
         self.assertEqual(self.actor.log["result"]["outcome"], "ACCEPTED")
         self.control("pause", 120)
         request = self.worker.requests[-1]
-        self.assertEqual(set(request["actions"]), {"PROTECT", "REDUCE", "CLOSE", "WAIT"})
+        self.assertEqual(set(request["actions"]), {"PROTECT", "REDUCE", "CLOSE", "WAIT", "MANAGE"})
+        self.assertIn("禁增仓及改增仓单", request["messages"][-1]["content"])
+        self.assertIn("防御减仓", request["messages"][-1]["content"])
         data = dict(
             id=request["id"],
             action="PROTECT",

@@ -132,6 +132,8 @@ class WakeScheduler:
         check(result.orders.to_dict()["config"] == data["orders"]["config"], "WAKE_POLICY_MISMATCH")
         result.orders = orders
         result._now = integer(data["now"])
+        if orders.reduction_due_ms is not None:
+            integer(orders.reduction_due_ms, minimum=result._now + 1)
         if "ioc" in data:
             result._ioc = _IocWindow.parse(data["ioc"], result._now)
         result._cursor = integer(data["cursor"])
@@ -308,8 +310,13 @@ class WakeScheduler:
 
         due = self._scheduled is not None and now >= self._scheduled
         condition_due = self._conditions and now >= self._earliest
+        waking = bool(events or due or condition_due)
         if missed or self._ioc:
-            events.extend(self._feedback(state, missed, waking=bool(events or due or condition_due)))
+            cut = self.orders.reduction_due_ms
+            events.extend(self._feedback(state, missed, waking=waking or (cut is not None and now >= cut)))
+        reduction = self.orders.take_reduction(state, waking=waking or bool(events))
+        if reduction:
+            events.append(reduction)
         urgent = bool(events)
         if not (urgent or due or condition_due):
             return None

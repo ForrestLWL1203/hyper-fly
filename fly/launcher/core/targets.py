@@ -34,6 +34,10 @@ def save(cfg, *, prepared=False):
     with _lock:
         old = get(cfg.id)
         row = cfg.public()
+        if cfg.mode == "vps":
+            pin = (old or {}).get("host_fingerprint") or cfg.host_fingerprint
+            if pin:
+                row["host_fingerprint"] = pin
         if prepared and old:
             for k in ("app_dir", "port", "domain", "dash_user"):
                 row[k] = old[k]
@@ -43,6 +47,34 @@ def save(cfg, *, prepared=False):
 def remove(tid):
     with _lock:
         _write([t for t in load() if t["id"] != tid])
+
+
+def host_file(cfg):
+    """Launcher-specific known_hosts, also used by the generated SSH tunnel."""
+    return DATA / "hosts" / cfg.id
+
+
+HOST_CHANGED = "VPS 主机密钥已变更，请确认服务器是否重装或更换"
+
+
+def check_host(cfg, key, *, remember=False):
+    """Check before authentication and persist only after a successful login."""
+    host = cfg.host if cfg.ssh_port == 22 else f"[{cfg.host}]:{cfg.ssh_port}"
+    record = f"{host} {key.get_name()} {key.get_base64()}\n"
+    path = host_file(cfg)
+    with _lock:
+        if remember and not os.path.lexists(path):
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    f.write(record)
+            except FileExistsError:
+                pass
+        if os.path.lexists(path) and (
+            path.is_symlink() or not path.is_file() or path.read_text(encoding="ascii") != record
+        ):
+            raise ValueError(HOST_CHANGED)
 
 
 def ensure_key(cfg):

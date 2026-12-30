@@ -21,7 +21,6 @@ def target(row):
                 "host",
                 "user",
                 "ssh_port",
-                "host_fingerprint",
                 "key_path",
                 "domain",
                 "dash_user",

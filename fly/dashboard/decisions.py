@@ -228,7 +228,7 @@ def _by_plan(state, db):
             stops[item["plan_id"]].append((item["time_ms"], item["stop"]))
     by_request = defaultdict(list)
     for order in state.orders.values():
-        if order.origin in ("AI", "REPLACE", "EXPIRY"):
+        if order.origin in ("AI", "REPLACE", "EXPIRY") or order.usage == "DEFENSIVE_TRIM":
             by_request[order.decision_id].append(order)
     configs = {}
     leverage = None
@@ -284,6 +284,11 @@ def _management(cmd):
         parts.append("收紧止损")
     if cmd.get("restore_qty"):
         parts.append("申请恢复加仓额度")
+    if "trim" in cmd:
+        if trim := cmd["trim"]:
+            parts.append(f"标记价 {trim['mark_px']} 触发防御减仓 {trim['qty']} BTC")
+        else:
+            parts.append("取消防御减仓")
     return "、".join(parts)
 
 

@@ -2,11 +2,23 @@
 
 from decimal import ROUND_CEILING
 
+from .execution_plan import pending_reduction
 from .matching import match_ioc
-from .precision import ZERO, lot, quantize_perp_price
+from .precision import ZERO, decimal, lot, quantize_perp_price
 
 
-def protection_request(state):
+def trim_ready(state):
+    # Unlike a mandatory exit, this reduction cannot rely on an unresolved
+    # receipt. An already approved market exit gets to use the depth first.
+    return bool(
+        state.plan and state.plan.trim_pending and not state.plan.exit_reason
+        and state.band != "HARD" and state.fresh("Mark") and state.fresh("Book")
+        and not state.frozen and not state.receipts
+        and not any(pending_reduction(o) for o in state.live())
+    )
+
+
+def protection_request(state, *, trim=False):
     account, cfg = state.account, state.config
     if not account.qty or not state.fresh("Book"):
         return None
@@ -24,6 +36,11 @@ def protection_request(state):
     if state.execution_version == 2 and side * (best - px) > 0:
         return None
     qty = abs(account.qty)
+    if trim:
+        if not trim_ready(state):
+            return None
+        requested = decimal(state.plan.trim["qty"])
+        return (requested, px) if ZERO < requested < qty else None
     if state.plan.exit_reason:
         return qty, px
     # Each unit sold (bought back for shorts) reduces marked notional by M.

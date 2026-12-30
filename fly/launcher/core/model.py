@@ -126,7 +126,6 @@ class DeployConfig:
                     "user",
                     "ssh_port",
                     "key_path",
-                    "host_fingerprint",
                     "app_dir",
                     "port",
                     "domain",

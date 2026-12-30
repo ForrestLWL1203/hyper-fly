@@ -1,7 +1,7 @@
 """Service operations are explicitly separate from any order or position controls."""
 
 import re
-from . import environment, release, services
+from . import environment, release, services, targets
 from .model import UNITS
 from .pipeline import exclusive
 from .ssh import _q, connect
@@ -34,7 +34,12 @@ def status(cfg):
         http = release.http_status(ex, cfg) if states["dashboard"] == "active" else "—"
         tunnel = ""
         if cfg.mode == "vps" and not cfg.domain:
-            tunnel = f"ssh -N -L 127.0.0.1:{cfg.port}:127.0.0.1:{cfg.port} -p {cfg.ssh_port} -i {_q(cfg.key_path)} {cfg.user}@{cfg.host}"
+            known = _q("UserKnownHostsFile=" + str(targets.host_file(cfg)))
+            tunnel = (
+                f"ssh -N -o StrictHostKeyChecking=yes -o {known} -o IdentitiesOnly=yes "
+                f"-L 127.0.0.1:{cfg.port}:127.0.0.1:{cfg.port} "
+                f"-p {cfg.ssh_port} -i {_q(cfg.key_path)} {cfg.user}@{cfg.host}"
+            )
         return dict(
             ok=True,
             services=states,

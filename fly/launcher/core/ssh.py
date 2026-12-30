@@ -10,6 +10,8 @@ import shlex
 import subprocess
 import time
 
+from . import targets
+
 _q = shlex.quote
 
 
@@ -72,6 +74,11 @@ class LocalExecutor(Executor):
         pass
 
 
+def _fingerprint(key):
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
 class SSHExecutor(Executor):
     def __init__(self, cfg):
         try:
@@ -81,16 +88,17 @@ class SSHExecutor(Executor):
                 "VPS 需要 SSH 依赖，请使用 launcher.command 或安装 fly/launcher/requirements.txt"
             ) from None
 
+        # Honour pins from older Launcher versions even when the connection
+        # comes from the new-target form or a stale tab.
+        saved_pin = (targets.get(cfg.id) or {}).get("host_fingerprint")
+
         class Pin(paramiko.MissingHostKeyPolicy):
             def missing_host_key(self, client, hostname, key):
-                digest = hashlib.sha256(key.asbytes()).digest()
-                observed = "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
-                if not cfg.host_fingerprint or not hmac.compare_digest(
-                    cfg.host_fingerprint, observed
-                ):
-                    raise ValueError(
-                        f"请从 VPS 控制台独立核对 SSH 指纹。本次观测为 {observed}"
-                    )
+                observed = _fingerprint(key)
+                for pin in (saved_pin, cfg.host_fingerprint):
+                    if pin and not hmac.compare_digest(pin, observed):
+                        raise ValueError(targets.HOST_CHANGED)
+                targets.check_host(cfg, key)
 
         self.client = paramiko.SSHClient()
         self.client.set_missing_host_key_policy(Pin())
@@ -107,12 +115,15 @@ class SSHExecutor(Executor):
                 allow_agent=False,
                 look_for_keys=False,
             )
+            key = self.client.get_transport().get_remote_server_key()
+            targets.check_host(cfg, key, remember=True)
+            cfg.host_fingerprint = _fingerprint(key)
         except Exception as exc:
             self.close()
-            if isinstance(exc, ValueError) and "本次观测" in str(exc):
+            if isinstance(exc, ValueError) and str(exc) == targets.HOST_CHANGED:
                 raise
             raise ValueError(
-                f"SSH 连接失败，请检查地址、指纹和凭据（{type(exc).__name__}）"
+                f"SSH 连接失败，请检查地址和凭据（{type(exc).__name__}）"
             ) from None
 
     def run(self, cmd, on_line=None, timeout=60):

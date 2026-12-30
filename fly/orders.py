@@ -50,6 +50,17 @@ class Plan:
     adjustment: dict | None = None
     ladder: list | None = None
     restored: Decimal = ZERO
+    # One explicit, round-scoped defensive reduction. qty is the unfilled
+    # authorization, never a percentage of a potentially larger future position.
+    trim: dict | None = None
+    # Persist the admission and exit policy so delayed fills replay identically.
+    position_policy: int = 0
+    # Pre-exit intents must not regain their original privileges via repricing.
+    increase_cut_ms: int | None = None
+
+    @property
+    def trim_pending(self):
+        return bool(self.trim and self.trim["triggered"])
 
     @classmethod
     def open(cls, command, config: Config, equity):

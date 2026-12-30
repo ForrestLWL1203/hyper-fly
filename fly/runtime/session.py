@@ -729,6 +729,13 @@ class LiveSession(Session):
             request = self.scheduler.observe(
                 state, records, group.hits, conditions=group.conditions, external=external
             )
+            if (not request and self.scheduler.orders.reduction_due_ms is not None
+                    and self.log.get("result", {}).get("reason") == "STALE_REQUEST"):
+                # The expired response cannot execute. Let the receipt window
+                # take a fresh snapshot instead of retrying on every fragment.
+                self.deferred = False
+                # A full exit before that cut drops the position-only timer.
+                self.alarm = (integer(now + self.policy.default_minutes * 60000), "RECOVERY")
             if self.control_pending or not (state.mode == "RUNNING" or state.manage_paused):
                 self.starting = self.deferred = False
                 self.alarm = None
@@ -776,7 +783,11 @@ class LiveSession(Session):
                 if increases(d.command, observed) and not self._ready(admission):
                     d.reason = "STALE_EXECUTION"
                     return
-                if (action == "PROTECT" or "stop_mark_px" in d.command) and admission - observed.mark_ms > self.feed.stale_ms:
+                needs_mark = (
+                    action == "PROTECT" or "stop_mark_px" in d.command
+                    or d.command.get("trim") is not None
+                )
+                if needs_mark and admission - observed.mark_ms > self.feed.stale_ms:
                     d.reason = "STALE_EXECUTION"
                     return
                 if (action in ("CLOSE", "REDUCE") or d.command.get("replace") or d.command.get("reduce")) and admission - observed.book_ms > self.feed.stale_ms:
@@ -884,6 +895,16 @@ class LiveSession(Session):
             self.handoff = None
         if self.stopping:
             self.alarm = None
+        elif (
+            d.reason == "STALE_REQUEST" and self.state.plan and self.state.plan.trim_pending
+            and any(row["kind"] == "FILL" and self.state.orders[row["order_id"]].usage == "DEFENSIVE_TRIM"
+                    for row in records)
+        ):
+            # Discard the superseded reply, but avoid an immediate RECOVERY call
+            # for every IOC fragment. Completion or another urgent wake preempts
+            # this fallback through the usual scheduler.
+            self.deferred = False
+            self.alarm = (integer(self.state.now + self.policy.stall_ms), "RECOVERY")
         elif d.reason in ("STALE_REQUEST", "STALE_EXECUTION", "STALE_DECISION"):
             self.deferred = True
             self.alarm = None

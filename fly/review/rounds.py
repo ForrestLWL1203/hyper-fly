@@ -103,7 +103,7 @@ def summarize_rounds(state: State, results, *, start_ms, end_ms, excursions) -> 
             decisions = {
                 (o.action, roots[o.order_id].command_id)
                 for o in orders
-                if o.origin in ("AI", "REPLACE")
+                if (o.origin in ("AI", "REPLACE") or o.usage == "DEFENSIVE_TRIM")
                 and not (o.action == "ADD" and roots[o.order_id].action == "OPEN")
             }
             fees = sum((f["fee"] for f in trades), ZERO)

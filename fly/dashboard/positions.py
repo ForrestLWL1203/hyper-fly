@@ -44,7 +44,7 @@ def _source(o):
 
 
 def _decision(o):
-    if o.origin == "GUARD":
+    if o.origin == "GUARD" and o.usage != "DEFENSIVE_TRIM":
         return None
     # An attached TP comes from the entry plan. An expiry IOC keeps the
     # parent decision_id, even though the child has its own command_id.

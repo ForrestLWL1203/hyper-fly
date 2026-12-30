@@ -5,7 +5,7 @@ from decimal import localcontext
 import re
 from typing import TYPE_CHECKING
 
-from fly.execution_plan import increases, restore_room
+from fly.execution_plan import increases, pending_change, restore_room, retired
 from fly.model import check, integer, validate_command
 from fly.precision import CONTEXT, ZERO, decimal
 from .ledger import can_cancel
@@ -44,6 +44,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
     """Bind only visible, confirmed remainders. A new order never inherits them by inference."""
     cfg, pos, plan = state.config, state.account.qty, state.plan
     live = state.live()
+    unsettled = cfg.strategy and pending_change(live)
     reserved = sum((o.remaining for o in live if o.reduce_only), ZERO)
     cancel = {refs[o.order_id]: o.order_id for o in state.orders.values() if can_cancel(o)}
     replacements = {}
@@ -61,6 +62,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
             or o.status != "CANCELED"
             or o.reason != "USER"
             or not o.canceled
+            or (cfg.strategy and retired(state, o))
         ):
             continue
         if plan and plan.plan_id == o.plan_id and pos:
@@ -79,6 +81,8 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
                     and executable
                     and "CLOSE" in actions
                     and not plan.protection_hold
+                    and not plan.trim_pending
+                    and not unsettled
                     and state.band == "NORMAL"
                 ):
                     if "ADD" not in actions:
@@ -109,10 +113,10 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
             replacements[refs[oid]] = old
     management = {}
     if cfg.strategy and plan and not plan.exit_reason and not plan.adjustment:
-        if ("CLOSE" in actions and (state.mode == "RUNNING" or cancel)) or (not pos and len(cancel) > 1):
+        if "CLOSE" in actions or (not pos and len(cancel) > 1):
             actions.append("MANAGE")
             if (pos and executable and state.mode == "RUNNING" and state.band == "NORMAL"
-                    and not plan.protection_hold):
+                    and not plan.protection_hold and not plan.trim_pending and not unsettled):
                 management["can_increase"] = True
                 room = restore_room(state)
                 if room:
@@ -123,7 +127,8 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
         entry_reference=True,
         **(
             {"strategy": cfg.strategy, "market_reduce": True, "order_plan": 1,
-             "entry_completion": 1, "execution_plan": 1}
+             "entry_completion": 1, "execution_plan": 1, "position_policy": 2,
+             **({"defensive_trim": 1} if "MANAGE" in actions and pos and not plan.trim_pending else {})}
             if cfg.strategy else {}
         ),
         deadline_ms=integer(state.now + integer(timeout_ms, minimum=1)),
@@ -165,6 +170,8 @@ def _trade(cmd, source, f, now):
     check("complete_entry" not in source, "INVALID_FIELDS")
     if action == "OPEN" and p.get("entry_completion"):
         cmd["complete_entry"] = True
+    if p.get("position_policy") in (1, 2):
+        cmd["position_policy"] = p["position_policy"]
     cmd["plan_id"] = cmd["command_id"] if action == "OPEN" else f["plan_id"]
     if action == "ADD" and p["add_replacement_only"]:
         check("replaces_order_id" in source, "REPLACEMENT_REQUIRED")
@@ -237,6 +244,7 @@ def _bind(ticket, choice, state, market):
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
+        defensive_trim=p.get("defensive_trim"),
     )
     data = decode(choice, item)
     data.pop("id")
@@ -277,12 +285,16 @@ def _bind(ticket, choice, state, market):
         for leg in data.get("replace", []):
             leg["order_id"] = resolve(leg["order_id"])
         cmd.update(data, plan_id=f["plan_id"])
+        if p.get("position_policy") in (1, 2):
+            cmd["position_policy"] = p["position_policy"]
         validate_command(cmd)
         if not item["held"]:
             check(set(data) == {"cancel"}, "FLAT")
         if "stop_mark_px" in data:
             check("PROTECT" in item["actions"], "NOT_ALLOWED")
             validate_stop(cmd, state)
+        if data.get("trim") is not None:
+            check("PROTECT" in item["actions"], "STALE_MARK")
         if increases(cmd, state):
             check(p.get("can_increase"), "INCREASE_BLOCKED")
             check(aligned(state, market, after=f["cut"]["market"]), "STALE_EXECUTION")

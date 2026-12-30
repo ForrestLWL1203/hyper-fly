@@ -16,6 +16,7 @@ from fly.replay import load_json
 from fly.strategies import STRATEGIES
 from fly.wake import WakePolicy
 from . import protocol
+from .add_preview import preview
 from .ledger import _ACTION, _REASONS, can_cancel, order_refs, project
 from .market import market_lines
 from .news import _TOPIC, news_lines
@@ -29,6 +30,8 @@ TRIGGERS = {
     "ALO_STALLED": "部分成交停滞",
     "ALO_CANCELED": "撤单确认",
     "ENTRY_RESULT": "首仓执行结束",
+    "TRIM_RESULT": "防御减仓",
+    "REDUCE_RESULT": "减仓成交",
     "EXIT_INCOMPLETE": "退出未完成",
     "ENTRY_MISSED": "开仓未成交",
     "PLAN_ABORTED": "组合调仓后续未执行",
@@ -168,6 +171,17 @@ def _trigger(request, refs, now):
             line = f"{label} 实成{event['filled']}/{event['requested']}BTC 含吃单{event['taker']}，按实仓管理"
             if decimal(event["filled"]) < decimal(event["requested"]):
                 line += "，余量已撤勿重复补单"
+        elif reason == "REDUCE_RESULT":
+            check(integer(event["at_ms"]) <= now, "FUTURE_OBSERVATION")
+            line = (f"{label}合计{event['filled']}BTC，当时净仓{event['position']}BTC，"
+                    "按最新余仓和挂单复核止盈覆盖及止损")
+        elif reason == "TRIM_RESULT":
+            check(integer(event["at_ms"]) <= now, "FUTURE_OBSERVATION")
+            line = f"{label}本次实成{event['filled']}BTC，当时净仓{event['position']}BTC"
+            if decimal(event["remaining"]):
+                line += f"，当时待程序续减{event['remaining']}BTC，以最新状态为准"
+            else:
+                line += "，目标已完成"
         elif reason in ("EXIT_INCOMPLETE", "ENTRY_MISSED"):
             at = integer(event["at_ms"])
             check(at <= now, "FUTURE_OBSERVATION")
@@ -373,4 +387,8 @@ def freeze(
                 executable=aligned and not block_increase,
                 timeout_ms=timeout_ms,
             )
+            if (data["protocol"].get("can_increase") and "ADD" in view["actions"]
+                    and not data["protocol"]["add_replacement_only"]):
+                if sample := preview(state):
+                    view["lines"].append(sample)
         return Frozen(canonical(data))

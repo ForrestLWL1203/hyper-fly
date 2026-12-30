@@ -115,7 +115,7 @@ def validate_leg(p, batch=False):
         check(expiry == {"action": "CANCEL_WAIT"}, "INVALID_EXPIRY")
 
 
-MANAGEMENT_FIELDS = "cancel replace add reduce stop_mark_px restore_qty min_profit_usd"
+MANAGEMENT_FIELDS = "cancel replace add reduce stop_mark_px restore_qty min_profit_usd trim"
 
 
 def _nonempty(items):
@@ -124,7 +124,12 @@ def _nonempty(items):
 
 
 def validate_management(p):
-    check(any(k in p for k in ("cancel", "replace", "add", "reduce", "stop_mark_px")), "EMPTY_PLAN")
+    check(any(k in p for k in ("cancel", "replace", "add", "reduce", "stop_mark_px", "trim")), "EMPTY_PLAN")
+    if p.get("trim") is not None:
+        keys(p["trim"], "mark_px qty")
+        for value in p["trim"].values():
+            check(isinstance(value, str), "INVALID_TRIM")
+            positive(value, "INVALID_TRIM")
     refs = list(_nonempty(p["cancel"])) if "cancel" in p else []
     if "replace" in p:
         for leg in _nonempty(p["replace"]):
@@ -152,7 +157,7 @@ def validate_command(p):
         p,
         base,
         "order_id direction plan plan_id batch_id legs qty limit_px execution "
-        "rest_ttl_ms on_expiry replaces_order_id intent_id release_reductions complete_entry " + MANAGEMENT_FIELDS,
+        "rest_ttl_ms on_expiry replaces_order_id intent_id release_reductions complete_entry position_policy " + MANAGEMENT_FIELDS,
     )
     for name in ("command_id", "decision_id", "snapshot_id", "plan_id", "intent_id", "batch_id"):
         if name in p:
@@ -160,8 +165,10 @@ def validate_command(p):
     for name in ("account_version", "config_version", "valid_until_ms"):
         integer(p[name])
     action = p["action"]
+    if "position_policy" in p:
+        check(type(p["position_policy"]) is int and p["position_policy"] in (1, 2), "INVALID_POSITION_POLICY")
     if action == "MANAGE":
-        keys(p, base + " plan_id", MANAGEMENT_FIELDS)
+        keys(p, base + " plan_id", MANAGEMENT_FIELDS + " position_policy")
         validate_management(p)
         return
     if action == "PROTECT":
@@ -174,7 +181,7 @@ def validate_command(p):
             check(isinstance(p["order_id"], str) and p["order_id"], "INVALID_ORDER")
         return
     check(action in ("OPEN", "ADD", "REDUCE", "CLOSE"), "INVALID_ACTION")
-    opt = "plan_id"
+    opt = "plan_id position_policy"
     if action == "REDUCE" and "release_reductions" in p:
         # A server-bound market trim can displace resting targets. Old journal
         # commands, ladders, replacement legs and expiry children cannot.

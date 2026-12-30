@@ -159,7 +159,7 @@ def _orders(state, commands, reviews, skipped, resting):
         root = o
         while root.parent:
             root = state.orders[root.parent]
-        if root.origin == "AI":
+        if root.origin == "AI" or root.usage == "DEFENSIVE_TRIM":
             placed.add(root.decision_id)
             if root.action == "ADD":
                 applied.add(root.command_id)
@@ -203,7 +203,7 @@ def _orders(state, commands, reviews, skipped, resting):
             command_id=o.command_id,
             decision_id=o.decision_id,
             intent_id=o.intent_id,
-            root_decision_id=root.decision_id if root.origin == "AI" else None,
+            root_decision_id=root.decision_id if root.origin == "AI" or root.usage == "DEFENSIVE_TRIM" else None,
             plan_id=o.plan_id,
             batch_id=o.batch_id,
             config_version=o.config_version,
@@ -313,6 +313,10 @@ def summary(state: State, records: Iterable[dict]) -> dict:
         plan = asdict(state.plan) if state.plan else None
         if plan:
             plan.pop("risk_lots")
+            if not plan["trim"]:
+                plan.pop("trim")
+            plan.pop("position_policy")
+            plan.pop("increase_cut_ms")
             if cfg.strategy:
                 plan.pop("stop_distance_usd")
                 plan["adverse_intents"] = sorted(plan["adverse_intents"])

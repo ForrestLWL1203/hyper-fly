@@ -68,8 +68,9 @@ class ManagementTests(TestCase):
         self.assertEqual(len({o.intent_id for o in state.live()}), 4)
         prompt = self.cuts[-1][1]["messages"][-1]["content"]
         for part in ("逆势上限5次 已用0 预占2 可用3", "待增全成压力回合净", "距止损500", "剩余",
-                     "远端用watch只唤醒", "最近1~2档", "标记止损47700"):
+                     "可用watch只唤醒", "单笔或分档自选", "标记止损47700"):
             self.assertIn(part, prompt)
+        self.assertNotIn("最近1~2档", prompt)
         self.assertIn("plan.take_profits", self.cuts[0][1]["messages"][-1]["content"])
 
     def test_cancel_reprice_add_and_retain_original_protection(self):
@@ -81,6 +82,66 @@ class ManagementTests(TestCase):
         self.assertEqual(state.orders[new.parent].intent_id, new.intent_id)
         self.assertEqual(state.plan.stop, 47500)
         self.assertIsNone(state.plan.adjustment)
+
+    def test_immediate_reduction_choices_with_fully_reserved_ladder(self):
+        legs = [dict(qty=q, execution="IOC", limit_px="48100") for q in ("0.001", "0.003")]
+        for row, size, stop in (
+            (manage(reduce=legs[:1]), "0.009", 47500),
+            (manage(reduce=legs, stop_mark_px="47700"), "0.006", 47700),
+            (reply(300, "REDUCE", held=True, legs=legs), "0.006", 47500),
+        ):
+            with self.subTest(row=row):
+                state = self.run_plan(row, plan=targets())
+                self.assertEqual(self.results[1]["outcome"], "APPROVED")
+                self.assertEqual(state.plan.position_policy, 2)
+                self.assertEqual(state.account.qty, D(size))
+                self.assertEqual(state.plan.stop, stop)
+                self.assertEqual([o.remaining for o in state.live()], [D("0.004")])
+                self.assertTrue(all(f["role"] == "taker" for f in state.fills[1:]))
+                prompt = self.cuts[1][1]["messages"][-1]["content"]
+                self.assertIn("纯IOC单笔或整批", prompt)
+                self.assertIn("可挂减仓0", prompt)
+
+    def test_close_or_conflicting_order_cannot_use_immediate_trim_override(self):
+        ioc = dict(qty="0.003", execution="IOC", limit_px="48100")
+        for fields, reason in (
+            (dict(reduce=[ioc], add=[price(47900)]), "MIXED_EXIT_INCREASE"),
+            (dict(reduce=[ioc, price(49100)]), "REDUCE_LIMIT"),
+            (dict(reduce=[ioc, dict(ioc, qty="0.007")]), "REDUCE_LIMIT"),
+        ):
+            with self.subTest(fields=fields):
+                s = self.run_plan(manage(stop_mark_px="47700", **fields), plan=targets())
+                self.assertEqual(self.results[1]["reason"], reason)
+                self.assertEqual(s.account.qty, D("0.010"))
+                self.assertEqual(s.plan.stop, 47500)
+                self.assertEqual([o.remaining for o in s.live()], [D("0.004"), D("0.006")])
+
+    def test_ioc_and_optional_mark_trim_share_the_confirmed_reduction(self):
+        s = self.run_plan(manage(reduce=[dict(qty="0.004", execution="IOC", limit_px="48100")],
+                                 trim=dict(mark_px="48000", qty="0.007")), plan=targets())
+        self.assertEqual(s.account.qty, D("0.006"))
+        self.assertEqual(D(s.plan.trim["qty"]), D("0.003"))
+        self.assertEqual(s.plan.stop, 47500)
+
+    def test_seventeen_gtc_targets_partial_fill_during_reprice_then_taker_exit(self):
+        ladder = [dict(qty="0.0005" if i < 16 else "0.002", limit_px=str(49000 + i * 10),
+                       rest_ttl_ms=5000) for i in range(17)]
+        quotes = race()
+        quotes[1][2].update(px="49000", qty="0.0002")
+        reduce = [dict(qty=q, limit_px="48100", execution="IOC") for q in ("0.001", "0.0015")]
+        s = self.run_plan(
+            manage(300, replace=[replace("o2", 48900), replace("o3", 48980)]),
+            manage(600, reduce=reduce), reply(900, held=True),
+            plan=dict(PLAN, take_profits=ladder), quotes=quotes,
+        )
+        self.assertEqual([r["outcome"] for r in self.results[:3]], ["APPROVED"] * 3)
+        self.assertEqual([(f["role"], f["qty"]) for f in s.fills[1:]],
+                         [("maker", D("0.0002")), ("taker", D("0.001")), ("taker", D("0.0015"))])
+        self.assertEqual({o.limit_px: o.qty for o in s.live() if o.parent},
+                         {48900: D("0.0003"), 48980: D("0.0005")})
+        self.assertEqual(s.account.qty, D("0.0073"))
+        self.assertEqual(sum(o.remaining for o in s.live()), s.account.qty)
+        self.assertEqual(s.plan.stop, 47500)
 
     def test_reprice_uses_only_the_remainder_confirmed_at_ack(self):
         state = self.run_plan(manage(replace=[replace()]), plan=targets(), quotes=race())

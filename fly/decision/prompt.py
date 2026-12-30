@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from fly.add_guard import FRACTION, WINDOW_MS
 from fly.market.model import canonical, digest
 from fly.market.reviews import WATCH_METRICS
 from fly.model import check, integer
@@ -33,9 +34,11 @@ def _contract(f):
     # Frozen requests before this revision retain their original instructions.
     plan = p.get("order_plan") == 1
     gtc = protected and p.get("execution_plan") == 1
+    flexible = p.get("position_policy") == 2
+    action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
     parts = [
-        f"仅一动作{'/'.join(actions)}，勿加字段。{p['deadline_ms'] - f['now']}ms内答复",
+        f"{action_label}{'/'.join(actions)}，勿加字段。{p['deadline_ms'] - f['now']}ms内答复",
         "可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}，仅唤醒。metric="
         + "/".join(sorted(WATCH_METRICS))
         + "。price为最新成交，volume和quote为美元，cvd为BTC，pct为百分数，venue_spread_bps=(HL中价/币安中价-1)×10000。任一命中可提前复核，受最短间隔约束",
@@ -97,18 +100,29 @@ def _contract(f):
         if f["held"]:
             if f["alo"] and p["cancel"]:
                 spec += "；replace数组每项{order_id,execution(ALO/GTC),limit_px,rest_ttl_ms}仅改实撤余量，首成自动补齐档只可撤，ID勿重复"
-            spec += "。reduce为减仓委托数组，含保留减仓不超实仓"
+            if flexible:
+                spec += "。reduce为减仓委托数组，纯IOC同REDUCE；含挂单或replace时，新旧保留减仓合计≤实仓"
+            else:
+                spec += "。reduce为减仓委托数组，含保留减仓不超实仓"
             if p.get("can_increase"):
                 spec += "。add为加仓委托数组，遵守原授权及风控"
                 if p.get("restore_room"):
                     spec += (f"。有新依据可随add给restore_qty重新授权已减量≤{p['restore_room']}BTC且≤本次新增量，"
                              "不重置逆势次数、亏损或费用")
+                    if p.get("position_policy") in (1, 2):
+                        spec += "。减仓后可据新盘口重新加仓，说明哪些证据改变了减仓判断，单次反弹不足为据"
             else:
                 spec += "。禁增仓及改增仓单"
             spec += "。各档只给qty,limit_px,execution及挂单rest_ttl_ms"
             if "PROTECT" in actions:
                 spec += "，可同步给顶层stop_mark_px收紧"
-            spec += "。先整体验证，撤妥再验，逐单成交"
+            if p.get("defensive_trim") == 1:
+                if "PROTECT" in actions:
+                    spec += ('。可选trim={"mark_px":"触发价","qty":"BTC量"}覆盖一档防御减仓，价格严格在当前标记与更新后止损之间，'
+                             '量小于实仓。标记触及即按市价减一次，其他减仓抵扣，不随加仓放大，硬止损优先')
+                spec += "。trim省略保留，null取消"
+            spec += ("。整体验证，显式撤换等回执再验，逐单撮合" if flexible
+                     else "。先整体验证，撤妥再验，逐单成交")
         parts.append(spec)
     if "OPEN" in actions:
         opening = (
@@ -133,7 +147,8 @@ def _contract(f):
             )
             if gtc:
                 opening += ("。或plan.take_profits数组，每档{qty,limit_px,rest_ttl_ms}，"
-                            "合计≤开仓量，首成起按实成量依序挂GTC，二选一")
+                            "合计≤开仓量，首成起按实成量依序挂GTC，"
+                            + ("止盈可不预挂，至多选一种" if flexible else "二选一"))
             elif plan:
                 opening += "。分档止盈可不附此项，成交后另行提交"
             if completion:
@@ -146,8 +161,18 @@ def _contract(f):
                 + "/".join(BASIS_PERIODS)
                 + ")、horizon_min(自首笔成交起预计持有分钟，正整数)。有据则填，未知省略，不影响唤醒"
             )
+        if p.get("position_policy") in (1, 2):
+            opening += (f"。首成档外的逆势增量含待成，滚动{WINDOW_MS // 60000}分钟≤"
+                        f"扣除同期逆势增量后的实仓×{FRACTION:.0%}，成交前复核")
         parts.append(opening)
-    if gtc and p["strategy"] == "aggressive" and ("OPEN" in actions or p.get("can_increase")):
+    if p.get("position_policy") in (1, 2) and ("OPEN" in actions or p.get("can_increase")):
+        watch = "可用watch只唤醒" if flexible else "通常只预挂最近1~2档，远端用watch只唤醒"
+        parts.append(
+            "逆势须有独立新证据，why简述。对比均价改善、费用和止损净损失增量，改善微弱勿堆仓。"
+            f"{watch}。逆向放量、深度骤降先评估撤单、减仓或退出。"
+            "加仓次数是上限"
+        )
+    elif gtc and p["strategy"] == "aggressive" and ("OPEN" in actions or p.get("can_increase")):
         parts.append(
             "逆势按证据分批，通常只预挂最近1~2档，也可不挂。预留次数和风险，远端用watch只唤醒，复核时按需续设。"
             "历史波动仅供参考。逆向放量加速、深度下降或价差扩大时先评估撤单、减仓或退出，勿机械补满。"
@@ -177,7 +202,14 @@ def _contract(f):
     if protected and ("PROTECT" in actions or "ADD" in actions):
         parts.append("收紧时多头须高于原保护且低于现标记，空头相反，可越成本锁利")
     if "REDUCE" in actions:
-        if p.get("market_reduce") and "multiple" not in f:
+        if p.get("position_policy") in (1, 2):
+            parts.append("立即减仓先撤全部增仓及补单，不得同时增仓。被动止盈每次成交也撤增仓，再加须重新决策")
+        if flexible:
+            parts.append(
+                "REDUCE总量小于净仓绝对值，浮亏也可。即使挂满，非替换的纯IOC单笔或整批都可立即减，"
+                "在途止盈抵扣，按实成撤超量止盈，原止损保余仓。其余减仓合计≤可挂减仓量"
+            )
+        elif p.get("market_reduce") and "multiple" not in f:
             parts.append(
                 "REDUCE总量小于净仓绝对值，浮亏也可。分档止盈合计≤可挂减仓量，止损独立。"
                 "即使挂满，单笔非替换IOC仍可立即减，成交后撤超量止盈，原止损保余仓"
@@ -200,9 +232,13 @@ def _contract(f):
             + ("或GTC(限价内先吃、余量挂)" if gtc and f["alo"] else "")
         )
         if f["alo"]:
+            mode = "ALO"
+            if gtc:
+                mode = ("单笔或分档自选，按时效、深度和成本选执行方式。" if flexible else "兼顾时效和价格优先考虑GTC，")
+                mode += "立即吃单按taker、挂余成交按maker计费，未成交不收费。"
+                mode += "ALO/GTC" if flexible else "紧急退出用IOC。ALO/GTC"
             parts.append(
-                ("兼顾时效和价格优先考虑GTC，立即吃单按taker、挂余成交按maker计费，未成交不收费。紧急退出用IOC。ALO/GTC" if gtc else "ALO")
-                + "须rest_ttl_ms(挂入起算)，到期撤余。可附on_expiry{action:IOC_REMAINDER,limit_px,until_ms(绝对Unix毫秒)}授权撤妥后吃余，期限须覆盖撤单及补单延迟"
+                mode + "须rest_ttl_ms(挂入起算)，到期撤余。可附on_expiry{action:IOC_REMAINDER,limit_px,until_ms(绝对Unix毫秒)}授权撤妥后吃余，期限须覆盖撤单及补单延迟"
             )
         if f.get("multiple", True):  # Older frozen prompts must render byte-for-byte.
             ladder = "多档用legs数组替代顶层价量执行及到期字段，不给编号"
@@ -332,6 +368,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
             {"strategy": f["protocol"]["strategy"]} if f.get("protocol", {}).get("strategy") else {}
         ),
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
+        **({"defensive_trim": 1} if f.get("protocol", {}).get("defensive_trim") == 1 else {}),
         as_of=f["utc"],
         cut=f["cut"],
         previous=f["previous"],

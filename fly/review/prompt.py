@@ -39,7 +39,8 @@ def template(strategy=None):
     identity = (ROOT / "prompts/btc" / f"{strategy}.md").read_text(encoding="utf-8").strip()
     return (
         system + "\n交易员的固定目标如下。仅优化符合目标的方法，guidance不写身份、风格名称或硬参数。"
-        "PROTECT仅收紧保护。MANAGE可含多档加减、撤换与收紧保护，filled_btc为双边合计成交量。"
+        "PROTECT仅收紧保护。MANAGE可含分档、撤换、收紧止损及一次防御减仓，filled_btc为双边合计成交量。"
+        "ADVERSE_PACE表示逆势加仓过密。评估减仓后重新加仓的新证据、实际改善及额外磨损。"
         "纯调整不计未成交。PENDING待确认，ABORTED后续委托未提交，原因见plan_aborted。"
         "GTC按实际吃单和挂单成交分别计费，同单只算一次。last_unfilled_gtc与last_unfilled_alo口径相同。"
         "rejected按决策计，order_limits按受理后受限撤余量的委托计，adverse为决策时逆势额度。"

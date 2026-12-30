@@ -3,8 +3,8 @@
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, localcontext
 
-from fly.model import check, integer, keys
-from fly.precision import CONTEXT, positive
+from fly.model import check, identifier, integer, keys
+from fly.precision import CONTEXT, ZERO, decimal, positive
 
 
 def _unfilled_ioc(state, ended):
@@ -83,6 +83,15 @@ class _Track:
         self.away_ms = None
 
 
+@dataclass
+class _Reduction:
+    """One accumulator per open round. A zero amount is only a cooldown."""
+
+    plan_id: str
+    due_ms: int
+    filled: Decimal = ZERO
+
+
 class OrderWatch:
     """Observe each Store.apply_group result once, using that ledger's clock.
 
@@ -98,14 +107,34 @@ class OrderWatch:
         self.near_window_ms = integer(near_window_ms, minimum=1)
         self._seq = -1
         self._tracks = {}
+        self._reduction = None
+
+    @property
+    def reduction_due_ms(self):
+        if self._reduction and self._reduction.filled:
+            return self._reduction.due_ms
 
     @property
     def next_due_ms(self):
-        """A miss requires new quotes. Only a partial fill can arm a timer."""
-        return min((t.due_ms for t in self._tracks.values() if t.due_ms is not None), default=None)
+        """A miss requires new quotes. Only a real fill can arm a timer."""
+        times = [self.reduction_due_ms, *(t.due_ms for t in self._tracks.values())]
+        return min((t for t in times if t is not None), default=None)
+
+    def take_reduction(self, state, *, waking):
+        """Merge the current burst into an earlier wake, or report it once due."""
+        due = self.reduction_due_ms
+        if due is None or (not waking and state.now < due):
+            return
+        item = self._reduction
+        filled, item.filled = item.filled, ZERO
+        item.due_ms = state.now + self.stall_ms
+        return dict(
+            reason="REDUCE_RESULT", plan_id=item.plan_id, at_ms=state.now,
+            filled=format(filled, "f"), position=format(state.account.qty, "f"),
+        )
 
     def to_dict(self):
-        return dict(
+        data = dict(
             version=1,
             seq=self._seq,
             config=dict(
@@ -116,15 +145,25 @@ class OrderWatch:
             ),
             orders={oid: asdict(t) for oid, t in self._tracks.items()},
         )
+        if item := self._reduction:
+            data["reduction"] = dict(plan_id=item.plan_id, due_ms=item.due_ms, filled=format(item.filled, "f"))
+        return data
 
     @classmethod
     def from_dict(cls, data):
         """Resume with the same paper ledger, after its corresponding checkpoint."""
-        keys(data, "version seq config orders")
+        keys(data, "version seq config orders", "reduction")
         check(integer(data["version"]) == 1, "INVALID_ORDER_WATCH_VERSION")
         keys(data["config"], "stall_ms near_bps away_bps near_window_ms")
         result = cls(**data["config"])
         result._seq = integer(data["seq"], minimum=-1)
+        if "reduction" in data:
+            row = data["reduction"]
+            keys(row, "plan_id due_ms filled")
+            identifier(row["plan_id"])
+            filled = decimal(row["filled"])
+            check(filled >= ZERO, "INVALID_REDUCTION")
+            result._reduction = _Reduction(row["plan_id"], integer(row["due_ms"]), filled)
         check(isinstance(data["orders"], dict), "INVALID_ORDER_WATCH_STATE")
         for oid, row in data["orders"].items():
             keys(row, "last_fill_ms due_ms stalled missed book_ms away_ms near")
@@ -150,19 +189,56 @@ class OrderWatch:
 
     def _observe(self, state, records):
         now, output, fills, ended = state.now, [], {}, []
+        plan = state.plan
+        review = (plan and plan.position_policy == 2 and not plan.exit_reason and state.account.qty
+                  and (state.mode == "RUNNING" or state.manage_paused))
+        window = self._reduction
+        if window and (not review or window.plan_id != plan.plan_id
+                       or (not window.filled and now >= window.due_ms)):
+            self._reduction = None
         interrupted = bool(state.gaps.intersection({"Book", "Trade"}))
         for rec in records:
             if rec["kind"] == "GAP" and rec["stream"] in ("Book", "Trade"):
                 # The stream can already have recovered by group end.
                 interrupted = True
             if rec["kind"] == "FILL" and rec["time_ms"] == now:
-                fills[rec["order_id"]] = rec["time_ms"]
+                oid = rec["order_id"]
+                fills[oid] = fills.get(oid, ZERO) + rec["qty"] if review else ZERO
             if rec["kind"] == "ORDER_END" and rec["time_ms"] == now:
                 ended.append(rec["order_id"])
         if ended:
             output.extend(_unfilled_ioc(state, ended))
+        incomplete = {state.orders[e["order_id"]].decision_id for e in output
+                      if e["reason"] == "EXIT_INCOMPLETE"}
         for oid in fills:
             order = state.orders[oid]
+            if review and order.reduce_only and order.origin != "GUARD" and order.plan_id == plan.plan_id:
+                # Failed IOC legs already have one aggregate EXIT_INCOMPLETE.
+                # A resting completion belongs to this burst, not ALO_FILLED too.
+                if order.execution != "IOC" or order.decision_id not in incomplete:
+                    if not self._reduction:
+                        self._reduction = _Reduction(plan.plan_id, now + min(1000, self.stall_ms))
+                    self._reduction.filled += fills[oid]
+                continue
+            if order.origin == "GUARD" and order.usage == "DEFENSIVE_TRIM":
+                plan = state.plan
+                if (not plan or plan.plan_id != order.plan_id or plan.exit_reason
+                        or not state.account.qty or not (state.mode == "RUNNING" or state.manage_paused)):
+                    continue
+                # One authorization can span many IOC children. Notify on its
+                # first partial fill and completion, never on each depth retry.
+                # The plan counts only these fills, not competing maker exits.
+                remaining = Decimal(0)
+                if plan.trim_pending and plan.trim["command_id"] == order.command_id:
+                    remaining = Decimal(plan.trim["qty"])
+                    if Decimal(plan.trim["filled_qty"]) != order.filled:
+                        continue
+                output.append(dict(
+                    reason="TRIM_RESULT", at_ms=now, order_id=oid,
+                    filled=format(order.filled, "f"), remaining=format(remaining, "f"),
+                    position=format(state.account.qty, "f"),
+                ))
+                continue
             # A real final print wins even if a cancellation was in transit.
             # A GTC primary entry reports its actual taker share via ENTRY_RESULT.
             if order.execution == "GTC" and order.primary_entry(state.plan) and not state.plan.exit_reason:
@@ -205,6 +281,10 @@ class OrderWatch:
             if not order.can_rest or order.status not in ("RESTING", "PARTIAL"):
                 continue
             oid = order.order_id
+            if review and order.reduce_only and order.filled:
+                # The residual was already included in the post-fill review.
+                # Do not arm a second stall/near-miss timer for these prints.
+                continue
             if order.filled and order.primary_entry(state.plan):
                 # The engine owns this deadline and the subsequent cancel.
                 # A near miss or a stall must not race the completion order.
@@ -215,7 +295,7 @@ class OrderWatch:
             t = live[oid] = self._tracks.get(oid) or _Track()
             if order.filled and (oid in fills or t.last_fill_ms is None):
                 # Also support attaching to a ledger with an existing partial.
-                last = fills.get(oid)
+                last = now if oid in fills else None
                 if last is None:
                     last = next(r["time_ms"] for r in reversed(state.fills) if r["order_id"] == oid)
                 t.last_fill_ms = last

@@ -1,8 +1,9 @@
 """Version-bound management of a single paper position. No second command consumer."""
 
 from copy import copy, deepcopy
+from dataclasses import replace
 
-from . import managed
+from . import managed, matching
 from .model import check, integer
 from .orders import build_orders
 from .precision import ZERO, decimal, quantize_perp_price, quantize_size
@@ -13,7 +14,8 @@ def restore_room(s):
     if not s.plan or not s.account.qty:
         return ZERO
     realized = sum((o.filled for o in s.orders.values()
-                    if o.plan_id == s.plan.plan_id and o.reduce_only and o.origin != "GUARD"), ZERO)
+                    if o.plan_id == s.plan.plan_id and o.reduce_only
+                    and (o.origin != "GUARD" or o.usage == "DEFENSIVE_TRIM")), ZERO)
     return max(ZERO, realized - s.plan.restored)
 
 
@@ -30,6 +32,43 @@ def increases(p, state):
     )
 
 
+def exits_now(s, o):
+    """An IOC is an exit request even if its visible depth later disappears."""
+    if not o.reduce_only:
+        return False
+    return o.execution == "IOC" or (
+        o.execution == "GTC" and s.fresh("Book")
+        and bool(matching.match_ioc(s.book, o.side, o.remaining, o.limit_px, consume=False))
+    )
+
+
+def pending_reduction(o):
+    # An attached take-profit is part of entry, not an active exit decision.
+    # A fill will cancel increases even if the target crosses on arrival.
+    return (o.reduce_only and o.status == "PENDING" and o.execution in ("IOC", "GTC")
+            and o.origin not in ("TP", "TP_LADDER"))
+
+
+def pending_change(live):
+    """Do not authorize another increase on unsettled exit/cancellation inventory."""
+    return any(o.status == "CANCEL_PENDING" or pending_reduction(o) for o in live)
+
+
+def retired(s, prior):
+    """Never reuse an entry or add intent that predates a reduction."""
+    if prior.reduce_only or not s.plan or prior.plan_id != s.plan.plan_id:
+        return False
+    if s.plan.increase_cut_ms is not None:
+        return prior.created_ms <= s.plan.increase_cut_ms
+    # An existing position may have been reduced before the upgrade.
+    for row in reversed(s.fills):
+        if row["time_ms"] < prior.created_ms:
+            break
+        if row["plan_id"] == prior.plan_id and row["side"] != prior.side:
+            return True
+    return False
+
+
 def _check(s, p):
     check(s.execution_version == 2 and s.config.strategy, "LEGACY_PROTECTION")
     check(s.plan and s.plan.plan_id == p["plan_id"], "PLAN_MISMATCH")
@@ -37,11 +76,27 @@ def _check(s, p):
     check(not s.frozen and not s.receipts, "RECONCILING")
     check(s.config_version == p["config_version"], "STALE_DECISION")
     check(s.mode == "RUNNING" or (s.manage_paused and not increases(p, s)), "NOT_RUNNING")
-    if any(k in p for k in ("stop_mark_px", "add", "reduce", "replace")):
+    if any(k in p for k in ("stop_mark_px", "add", "reduce", "replace", "trim")):
         check(s.account.qty, "FLAT")
+    if s.plan.trim_pending:
+        check("trim" not in p and not increases(p, s), "TRIM_PENDING")
+    if (s.plan.position_policy or p.get("position_policy")) and increases(p, s):
+        check(not pending_change(s.live()), "INVENTORY_PENDING")
     if any(k in p for k in ("add", "reduce", "replace")):
         check(s.fresh("Book"), "STALE_BOOK")
         check(s.now + s.config.order_latency_ms < p["valid_until_ms"], "EXPIRED")
+
+
+def _trim(s, plan, p):
+    if p["trim"] is None:
+        return None
+    check(s.fresh("Mark"), "STALE_MARK")
+    px, qty = decimal(p["trim"]["mark_px"]), decimal(p["trim"]["qty"])
+    check(plan.side * (s.mark - px) > 0 and plan.side * (px - plan.stop) > 0, "INVALID_TRIM")
+    check(ZERO < qty < abs(s.account.qty), "INVALID_TRIM")
+    check(qty == quantize_size(qty, s.config.sz_decimals), "SIZE_PRECISION")
+    check(px == quantize_perp_price(px, s.config.sz_decimals, is_buy=True), "PRICE_PRECISION")
+    return dict(p["trim"], command_id=p["command_id"], decision_id=p["decision_id"], triggered=False)
 
 
 def _candidate(r, p, *, preview):
@@ -54,10 +109,14 @@ def _candidate(r, p, *, preview):
             old.cancel("REPLAN")
     trial = type(r)(s)
     plan = deepcopy(s.plan)
+    if p.get("position_policy"):
+        plan.position_policy = max(plan.position_policy, p["position_policy"])
     if preview and any(s.orders[oid].origin == "TP" for oid in _targets(p)):
         plan.tp, plan.tp_refresh = None, False
     if preview and "stop_mark_px" in p:
         plan = managed.tightened(s, plan, p["stop_mark_px"])
+    if preview and "trim" in p:
+        plan.trim = _trim(s, plan, p)
     if "restore_qty" in p:
         qty = decimal(p["restore_qty"])
         check(qty == quantize_size(qty, s.config.sz_decimals), "SIZE_PRECISION")
@@ -89,20 +148,26 @@ def _candidate(r, p, *, preview):
             check(order.limit_px == decimal(spec["limit_px"]), "PRICE_PRECISION")
             integer(s.now + s.config.order_latency_ms + order.ttl + s.config.cancel_latency_ms)
             if "order_id" in spec:
-                trial.replacement(order, spec["order_id"])
+                trial.replacement(order, spec["order_id"], policy=plan.position_policy)
             orders.append(order)
         minimum = p.get("min_profit_usd") if action == "ADD" else None
         # At ACK the tighter stop is already live. Compare the rolling profit
         # against the same pre-change stop as at preview, never move it back.
         prior_stop = s.plan.stop if preview else s.plan.adjustment["prior_stop"]
-        if not trial.review(orders, plan, minimum=minimum, prior_stop=prior_stop):
+        if not trial.review(orders, plan, minimum=minimum, prior_stop=prior_stop,
+                            staged=True):
             raise ValueError(trial.log[-1]["reason"])
+    if plan.position_policy:
+        exiting = any(o.command_id == p["command_id"] and exits_now(s, o) for o in s.live())
+        check(not (exiting and increases(p, s)), "MIXED_EXIT_INCREASE")
     return s, plan
 
 
 def _install(r, staged, plan, cid):
     r.commit_plan(plan)
     r.s.orders, r.s.timers = staged.orders, staged.timers
+    if plan.position_policy and any(o.command_id == cid and exits_now(r.s, o) for o in r.s.live()):
+        r.begin_reduction()
     r.record("PLAN_APPLIED", command_id=cid, plan_id=plan.plan_id)
     r.dirty = True
 
@@ -129,13 +194,19 @@ def manage(r, p):
         return
     # Tighten immediately. No replacement or recovered size before cancellation ACKs.
     prior_stop = s.plan.stop
-    if "stop_mark_px" in p:
-        r.commit_plan(managed.tightened(s, s.plan, p["stop_mark_px"]))
+    s.plan.position_policy = plan.position_policy
+    if "stop_mark_px" in p or "trim" in p:
+        # Only the protective portion takes effect now. Never restore a spent
+        # authorization (including a trim) when the cancel ACK arrives.
+        r.commit_plan(replace(s.plan, stop=plan.stop, protection_version=plan.protection_version,
+                              trim=plan.trim))
     for oid in ids:
         o = s.orders[oid]
         if o.origin == "TP":
             s.plan.tp, s.plan.tp_refresh = None, False
         r.cancel(o, "REPLAN")
+    if plan.position_policy and any(o.command_id == cid and exits_now(staged, o) for o in staged.live()):
+        r.begin_reduction()
     if follow:
         s.plan.adjustment = dict(command=deepcopy(p), filled=len(s.fills), prior_stop=prior_stop)
         r.schedule("REPLAN", cid, at)

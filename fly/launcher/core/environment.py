@@ -96,7 +96,7 @@ def audit(cfg):
         add(
             "连接与权限",
             True,
-            "本机进程" if cfg.mode == "local" else "SSH 指纹匹配 · root · systemd",
+            "本机进程" if cfg.mode == "local" else "SSH 已连接 · root · systemd",
             "",
         )
         layout(ex, cfg)

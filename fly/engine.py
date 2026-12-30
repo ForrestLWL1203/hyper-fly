@@ -9,12 +9,12 @@ from copy import deepcopy
 from dataclasses import asdict
 from decimal import localcontext
 
-from . import execution_plan, managed, matching
+from . import add_guard as pace, execution_plan, managed, matching
 from .ledger import Account, apply_fill, apply_funding
 from .model import MANUAL_ACTIONS, STRATEGY_FIELDS, Config, Event, check, keys
 from .orders import ENTRY_WAIT_MS, Order, Plan, build_orders
 from .precision import CONTEXT, ZERO, decimal, positive, quantize_perp_price, quantize_size
-from .protection import protection_request
+from .protection import protection_request, trim_ready
 from .risk import assess, closes_at_loss, exposure_band
 from .state import State
 
@@ -128,6 +128,7 @@ class Reducer:
         self.s = state
         self.log = []
         self.recheck_protection = False
+        self.recheck_targets = None
         self.dirty = False
 
     def record(self, kind, **data):
@@ -464,6 +465,17 @@ class Reducer:
             if not o.reduce_only:
                 self.cancel(o, reason)
 
+    def begin_reduction(self, reason="IMMEDIATE_REDUCE"):
+        """Revoke every increase, including delayed ones, before reducing risk.
+
+        Never stall an exit awaiting a cancel ACK. A racing maker fill is real
+        inventory and remains covered by the position-level stop.
+        """
+        self.s.plan.increase_cut_ms = self.s.now
+        execution_plan.abort(self, reason, increases_only=True)
+        self.invalidate_authorizations(increases_only=True)
+        self.cancel_increases("IMMEDIATE_REDUCE")
+
     def cancel(self, o, reason):
         if not o.active:
             return
@@ -479,7 +491,7 @@ class Reducer:
         if (
             self.s.execution_version == 2
             and o.origin == "TP"
-            and reason in ("STALE_CONFIG", "EXPOSURE_CORRECTION", "IMMEDIATE_REDUCE")
+            and reason in ("STALE_CONFIG", "EXPOSURE_CORRECTION", "IMMEDIATE_REDUCE", "DEFENSIVE_TRIM")
             and self.s.plan.tp
             and not self.s.plan.exit_reason
         ):
@@ -516,9 +528,12 @@ class Reducer:
         return (
             self.s.config.strategy is not None
             and p["action"] == "REDUCE"
-            and p.get("execution") == "IOC"
-            and "legs" not in p
             and "replaces_order_id" not in p
+            and (
+                (p.get("execution") == "IOC" and "legs" not in p)
+                or (p.get("position_policy") == 2 and "legs" in p
+                    and all(leg["execution"] == "IOC" for leg in p["legs"]))
+            )
         )
 
     def command(self, p):
@@ -532,6 +547,10 @@ class Reducer:
                 "STALE_DECISION",
             )
             check(p["valid_until_ms"] > s.now, "EXPIRED")
+            if self.dirty and (p.get("position_policy") or (s.plan and s.plan.position_policy)):
+                # The version increments at group commit. A preceding fill in
+                # this millisecond has already invalidated the old snapshot.
+                check(not execution_plan.increases(p, s), "STALE_DECISION")
             if action == "WAIT":
                 self.record("WAIT", command_id=cid)
                 return
@@ -604,14 +623,14 @@ class Reducer:
                 execution_plan.validate_targets(s, plan, orders)
             trim_now = self.immediate_trim(p)
             check(not p.get("release_reductions") or trim_now, "INVALID_MARKET_REDUCTION")
-            if trim_now:
+            if trim_now and "legs" not in p:
                 trim = orders[0]
                 check(trim.qty == decimal(p["qty"]) < abs(s.account.qty), "REDUCE_LIMIT")
                 check(s.now + s.config.order_latency_ms < p["valid_until_ms"], "EXPIRED")
                 trim.usage = "IMMEDIATE_REDUCE"
                 trim.reduce_floor = abs(s.account.qty) - trim.qty
             if "replaces_order_id" in p:
-                self.replacement(orders[0], p["replaces_order_id"])
+                self.replacement(orders[0], p["replaces_order_id"], policy=p.get("position_policy"))
             else:
                 prior = {o.intent_id for o in s.orders.values() if o.plan_id == plan.plan_id}
                 check(not any(o.intent_id in prior for o in orders), "DUPLICATE_INTENT")
@@ -619,6 +638,8 @@ class Reducer:
                 # Do not grant a full-exit override by rounding an oversized request down.
                 requested = sum(decimal(leg["qty"]) for leg in p.get("legs", [p]))
                 check(requested <= abs(s.account.qty), "REDUCE_LIMIT")
+                if trim_now and "legs" in p:
+                    check(requested == sum(o.qty for o in orders), "SIZE_PRECISION")
                 if (
                     action == "CLOSE"
                     and p.get("execution") == "IOC"
@@ -628,7 +649,7 @@ class Reducer:
                 ):
                     check(s.now + s.config.order_latency_ms < p["valid_until_ms"], "EXPIRED")
                     orders[0].usage = "IMMEDIATE_CLOSE"
-            self.review(orders, plan, minimum=p.get("min_profit_usd"))
+            self.review(orders, plan, minimum=p.get("min_profit_usd"), policy=p.get("position_policy", 0))
         except ValueError as exc:
             self.record("REJECTED", command_id=cid, reason=str(exc))
             return
@@ -644,7 +665,23 @@ class Reducer:
                 stop=plan.stop,
                 protection_version=plan.protection_version,
             )
+        if plan.trim and plan.triggered(decimal(plan.trim["mark_px"])):
+            plan.trim = None
+        if prior and prior.trim != plan.trim:
+            if prior.trim:
+                reason = "TRIM_REPLACED" if plan.trim else "TRIM_CANCELED"
+                if not plan.trim and plan.triggered(decimal(prior.trim["mark_px"])):
+                    reason = "STOP_TIGHTENED"
+                self.trim_cleared(prior.trim, reason)
+            if plan.trim:
+                self.record("TRIM_ARMED", plan_id=plan.plan_id, **plan.trim)
         self.s.plan = plan
+
+    def trim_cleared(self, trim, reason):
+        self.s.timers.pop("GUARD/trim", None)
+        self.record("TRIM_CLEARED", plan_id=self.s.plan.plan_id, reason=reason,
+                    **({"original_qty": None} | trim))
+        self.dirty = True
 
     def review_inventory(self, orders):
         active = self.s.live()
@@ -654,12 +691,24 @@ class Reducer:
             return [o for o in active if o.usage != "IMMEDIATE_REDUCE"]
         return active
 
-    def review(self, orders, plan, *, minimum=None, prior_stop=None):
+    def review(self, orders, plan, *, minimum=None, prior_stop=None, policy=0, staged=False):
         s = self.s
         cid = orders[0].command_id
         reducing = orders[0].reduce_only
         active = self.review_inventory(orders)
         immediate = orders[0].usage == "IMMEDIATE_CLOSE"
+        if (s.config.strategy and max(policy, plan.position_policy) == 2
+                and all(o.action == "REDUCE" and o.origin == "AI" and o.execution == "IOC"
+                        for o in orders)):
+            # All legs share one minimum residual position. Competing fills
+            # consume the same exit request. Mixed/resting groups still reserve
+            # their whole size, regardless of the order in which legs arrive.
+            floor = abs(s.account.qty) - sum(o.qty for o in orders)
+            check(floor > ZERO, "REDUCE_LIMIT")
+            check(s.now + s.config.order_latency_ms < orders[0].valid_until_ms, "EXPIRED")
+            for leg in orders:
+                leg.usage = "IMMEDIATE_REDUCE"
+                leg.reduce_floor = floor
         trim = orders[0].usage == "IMMEDIATE_REDUCE"
         check(
             not any(x.usage in ("IMMEDIATE_CLOSE", "IMMEDIATE_REDUCE") for x in active),
@@ -669,10 +718,13 @@ class Reducer:
             check(o.order_id not in s.orders, "DUPLICATE_ORDER")
             if o.can_rest:
                 check("Trade" not in s.gaps, "TRADE_GAP")
+            active_exit = (policy or plan.position_policy) and execution_plan.exits_now(s, o)
             if not (immediate or trim):
                 check(
                     not any(
-                        x.side != o.side and o.side * (o.limit_px - x.limit_px) >= 0 for x in active
+                        x.side != o.side and o.side * (o.limit_px - x.limit_px) >= 0
+                        and not (active_exit and x.command_id != cid and not x.reduce_only)
+                        for x in active
                     ),
                     "SELF_CROSS",
                 )
@@ -704,6 +756,9 @@ class Reducer:
                     "ADD_NOT_ALLOWED",
                 )
             if s.config.strategy:
+                check(not plan.trim_pending, "TRIM_PENDING")
+                if (policy or plan.position_policy) and orders[0].action == "ADD":
+                    check(not execution_plan.pending_change(active), "INVENTORY_PENDING")
                 check(not plan.protection_hold, "PROTECTION_LOST")
                 check(not plan.triggered(s.mark), "STOP_CROSSED")
                 if orders[0].action == "OPEN":
@@ -717,17 +772,37 @@ class Reducer:
                 self.record("REJECTED", command_id=cid, reason=reason, risk=details)
                 return False
             if s.config.strategy:
+                # A whole batch competes for a single rolling allowance. Only new
+                # authorizations opt in, so historical commands replay unchanged.
+                if (policy or plan.position_policy) and orders[0].action == "ADD":
+                    requested = sum((o.qty for o in orders if pace.adverse(s, o)), ZERO)
+                    if requested:
+                        room = pace.allowance(s, active)
+                        if requested > room.remaining:
+                            self.record("REJECTED", command_id=cid, reason="ADVERSE_PACE",
+                                        requested=requested, available=room.remaining)
+                            return False
                 managed.validate_profit(s, plan, active, orders, minimum, prior_stop=prior_stop)
+        if policy and s.config.strategy:
+            plan.position_policy = max(plan.position_policy, policy)
         self.record("APPROVED", command_id=cid, reason=reason, risk=details)
         self.commit_plan(plan)
         if immediate:
             # Only an approved explicit full IOC may preempt existing reservations.
             # Do not latch a guard exit: residual inventory keeps its original stop.
             plan.tp, plan.tp_refresh = None, False
+            if plan.position_policy:
+                plan.increase_cut_ms = s.now
             self.invalidate_authorizations()
             for other in active:
                 self.cancel(other, "IMMEDIATE_CLOSE")
-        elif trim:
+        elif not staged and plan.position_policy and reducing and any(
+            execution_plan.exits_now(s, o) for o in orders
+        ):
+            if trim:
+                execution_plan.abort(self, "IMMEDIATE_REDUCE")
+            self.begin_reduction()
+        elif trim and not staged:
             execution_plan.abort(self, "IMMEDIATE_REDUCE")
             # Do not allow a simulated market exit to cross our own resting add.
             for other in active:
@@ -747,7 +822,7 @@ class Reducer:
         self.dirty = True
         return True
 
-    def replacement(self, o, old_id):
+    def replacement(self, o, old_id, *, policy=None):
         s = self.s
         prior = s.orders.get(old_id)
         check(
@@ -759,6 +834,8 @@ class Reducer:
             "INVALID_REPLACEMENT",
         )
         check(not any(x.parent == old_id for x in s.orders.values()), "ALREADY_REPLACED")
+        if policy or (s.plan and s.plan.position_policy):
+            check(not execution_plan.retired(s, prior), "ENTRY_REDUCED")
         check(o.qty <= prior.canceled, "REPLACEMENT_TOO_LARGE")
         o.intent_id, o.parent = prior.intent_id, old_id
         o.origin = "REPLACE"
@@ -819,6 +896,7 @@ class Reducer:
             if s.config.strategy and not o.reduce_only and o.status != "CANCEL_PENDING":
                 try:
                     check(s.fresh("Mark"), "STALE_MARK")
+                    pace.check_execution(s, o, o.limit_px)
                     risk = assess(s.account, s.config, s.plan, s.mark, s.live())
                     check(risk.approved, risk.reason)
                     managed.validate_profit(s, s.plan, s.live(), quote=quote)
@@ -841,6 +919,14 @@ class Reducer:
         if not qty:
             return
         check(plan and plan.plan_id == o.plan_id, "ORPHAN_ORDER")
+        if o.reduce_only and plan.position_policy and not plan.exit_reason:
+            # A later partial TP can race a fresh, post-reduction authorization.
+            self.begin_reduction("FILL_DURING_CANCEL")
+            if plan.position_policy == 2:
+                # Reconcile after a whole maker print or immediate batch, even
+                # when a late fill came from a target already being canceled.
+                self.recheck_targets = ("DEFENSIVE_TRIM" if o.usage == "DEFENSIVE_TRIM"
+                                        else "IMMEDIATE_REDUCE")
         fee = qty * px * (s.config.maker_rate if role == "maker" else s.config.taker_rate)
         if o.reduce_only:
             plan.entry_fees_left *= (abs(a.qty) - qty) / abs(a.qty)
@@ -894,6 +980,17 @@ class Reducer:
         s.fills.append(row)
         self.log.append(dict(kind="FILL", **row))
         self.dirty = True
+        if o.reduce_only and plan.trim:
+            # One common reduction target. Maker fills, manual reductions and
+            # forced corrections consume it too. Subsequent adds never refill it.
+            left = max(ZERO, decimal(plan.trim["qty"]) - qty)
+            plan.trim["qty"] = format(left, "f")
+            if o.usage == "DEFENSIVE_TRIM":
+                filled = decimal(plan.trim["filled_qty"]) + qty
+                plan.trim["filled_qty"] = format(filled, "f")
+            if not left:
+                self.trim_cleared(plan.trim, "TRIM_SATISFIED")
+                plan.trim = None
         if o.reduce_only and a.qty:
             # Once the trader has started exiting, do not rebuild the trim
             # with leftover entry inventory. Other ladder levels are separate.
@@ -1012,6 +1109,11 @@ class Reducer:
                 preview = matching.match_ioc(s.book, o.side, size, o.limit_px, consume=False)
                 if preview:
                     best = preview[0][0]
+                    try:
+                        pace.check_execution(s, o, best)
+                    except ValueError as exc:
+                        self.finish(o, str(exc))
+                        return
                     projected = s.plan
                     if first_open and not s.config.strategy:
                         # A better first price shifts the stop too.
@@ -1039,10 +1141,11 @@ class Reducer:
             self.rest(o)
             return
         self.finish(o, "FILLED" if not o.remaining else "IOC_REMAINDER")
-        if o.usage == "IMMEDIATE_REDUCE" and o.filled:
+        if (o.usage in ("IMMEDIATE_REDUCE", "DEFENSIVE_TRIM") and o.filled
+                and s.plan.position_policy != 2):
             # Paper reconciliation policy, not a claim about venue cancellation
             # priority. No fill means the original targets remain intact.
-            self.release_reductions(abs(s.account.qty), "IMMEDIATE_REDUCE")
+            self.release_reductions(abs(s.account.qty), o.usage)
 
     def release_reductions(self, available, reason):
         s = self.s
@@ -1052,6 +1155,10 @@ class Reducer:
             # A market close resizes on arrival. A market trim can only shrink.
             # Neither owns a resting quantity. A triggered stop preempts both.
             if other.usage in ("IMMEDIATE_CLOSE", "IMMEDIATE_REDUCE"):
+                continue
+            if s.plan.position_policy == 2 and other.status == "CANCEL_PENDING":
+                # Count until ACK for admission, but don't evict another target
+                # to make room for an order that is already on its way out.
                 continue
             if other.remaining > available:
                 self.cancel(other, reason)
@@ -1241,6 +1348,13 @@ class Reducer:
 
     def guard(self):
         s, plan = self.s, self.s.plan
+        if self.recheck_targets:
+            if not plan or plan.exit_reason:
+                self.recheck_targets = None
+            elif not any(o.usage == "IMMEDIATE_REDUCE" and o.status == "PENDING"
+                         and s.timers["ARRIVE/" + o.order_id][0] == s.now for o in s.live()):
+                self.release_reductions(abs(s.account.qty), self.recheck_targets)
+                self.recheck_targets = None
         if not plan:
             if s.mode == "STOPPING" and not (s.receipts or s.account.qty or s.live()):
                 s.mode = "STOPPED"
@@ -1292,10 +1406,26 @@ class Reducer:
                 plan.exit_reason = "PROTECTION_LOST"
         if plan.exit_reason:
             plan.tp_refresh = False
+            if plan.trim:
+                self.trim_cleared(plan.trim, plan.exit_reason)
+                plan.trim = None
             self.invalidate_authorizations()
             for order in s.live():
                 self.cancel(order, plan.exit_reason)
         else:
+            if (plan.trim and not plan.trim_pending and s.fresh("Mark")
+                    and plan.side * (s.mark - decimal(plan.trim["mark_px"])) <= 0):
+                # Latch once on an observed mark, independently of book latency.
+                # Repricing and expiry children must not rebuild a cut position.
+                plan.trim.update(triggered=True, original_qty=plan.trim["qty"], filled_qty="0",
+                                 trigger_mark_ms=s.mark_ms, trigger_mark=format(s.mark, "f"))
+                self.record("TRIM_TRIGGERED", plan_id=plan.plan_id, mark=s.mark,
+                            mark_ms=s.mark_ms, **plan.trim)
+                plan.increase_cut_ms = s.now
+                self.dirty = True
+                execution_plan.abort(self, "TRIM_TRIGGERED")
+                self.invalidate_authorizations(increases_only=True)
+                self.cancel_increases("TRIM_TRIGGERED")
             if plan.protection_hold:
                 self.cancel_increases("PROTECTION_LOST")
             if s.band != "NORMAL":
@@ -1332,6 +1462,16 @@ class Reducer:
                     except ValueError as exc:
                         self.cancel_increases(str(exc))
         correction = s.band == "HARD" and (s.execution_version == 1 or s.fresh("Mark"))
+        # Distinct timers prevent a later stop or forced correction from
+        # inheriting a discretionary trim's earlier simulated arrival time.
+        if trim_ready(s):
+            tag = self.trim_tag()
+            if s.last_guard != tag and "GUARD/trim" not in s.timers:
+                self.schedule("GUARD", "trim", s.now + s.config.order_latency_ms)
+        elif plan.trim_pending and correction:
+            # A print may invalidate the book many times during transit.
+            # Keep the due time in that case and recheck depth at arrival.
+            s.timers.pop("GUARD/trim", None)
         if s.execution_version == 2 and not plan.exit_reason and not correction:
             # A stale mark cannot authorize a correction. Drop the timer before
             # protect() could mark this unchanged quote as already attempted.
@@ -1384,32 +1524,39 @@ class Reducer:
             if s.mode == "STOPPING":
                 s.mode = "STOPPED"
             self.dirty = True
-        else:
+        elif not plan.trim_pending:
             self.refresh_tp()
 
-    def protect(self):
+    def trim_tag(self):
+        # A partial IOC must await a distinct depth snapshot. Mark updates
+        # alone cannot supply more liquidity or change the slippage baseline.
+        return f"trim/{self.s.plan.trim['command_id']}/{self.s.book.book_id}"
+
+    def protect(self, *, trim=False):
         s = self.s
         if not s.plan or not s.account.qty or not s.fresh("Book"):
             return
-        tag = f"{s.book.book_id}/{s.account.qty}/{s.mark}/{s.plan.exit_reason}"
+        if trim and not trim_ready(s):
+            return
+        tag = self.trim_tag() if trim else f"{s.book.book_id}/{s.account.qty}/{s.mark}/{s.plan.exit_reason}"
         if s.last_guard == tag:
             return
         s.last_guard = tag
-        request = protection_request(s)
+        request = protection_request(s, trim=trim)
         if not request:
             return
         qty, px = request
-        if not s.plan.exit_reason:
+        if not (s.plan.exit_reason or trim):
             # Free enough discretionary reservations for this forced reduction.
             self.release_reductions(abs(s.account.qty) - qty, "EXPOSURE_CORRECTION")
         oid = f"~guard/{s.next_serial()}"
         o = Order(
             oid,
             oid,
-            oid,
-            oid,
+            s.plan.trim["command_id"] if trim else oid,
+            s.plan.trim["decision_id"] if trim else oid,
             s.plan.plan_id,
-            "CLOSE",
+            "REDUCE" if trim else "CLOSE",
             -s.plan.side,
             qty,
             px,
@@ -1419,14 +1566,17 @@ class Reducer:
             origin="GUARD",
             accepted_ms=s.now,
             config_version=s.config_version,
-            usage=s.plan.exit_reason or "EXPOSURE_CORRECTION",
+            usage="DEFENSIVE_TRIM" if trim else s.plan.exit_reason or "EXPOSURE_CORRECTION",
             reference_px=s.mark,
             entry_px=s.account.entry_px,
         )
         s.orders[oid] = o
         evidence = {}
-        if s.plan.trigger_mark and not self.legacy_guard:
-            trigger_ms, trigger = s.plan.trigger_mark
+        observed = s.plan.trigger_mark
+        if trim:
+            observed = s.plan.trim["trigger_mark_ms"], decimal(s.plan.trim["trigger_mark"])
+        if observed and not self.legacy_guard:
+            trigger_ms, trigger = observed
             levels = s.book.bids if o.side < 0 else s.book.asks
             best = next(price for price, available in levels if available)
             deviation = (best - trigger) * 10000 / trigger
@@ -1455,7 +1605,7 @@ class Reducer:
                 break
             del s.timers[kind + "/" + owner]
             if kind == "GUARD":
-                self.protect()
+                self.protect(trim=owner == "trim")
             elif kind == "REPLAN":
                 execution_plan.activate(self, owner)
             elif kind == "STALE":
@@ -1506,6 +1656,9 @@ def check_state(s):
     check(bool(a.qty) == bool(a.cost) and a.cost >= 0, "COST_MISMATCH")
     check(not a.qty or (s.plan and a.qty * s.plan.side > 0 and s.plan.stop > 0), "UNPROTECTED_POSITION")
     if a.qty:
+        if s.plan.trim:
+            check(ZERO < decimal(s.plan.trim["qty"]) < abs(a.qty)
+                  and not s.plan.triggered(decimal(s.plan.trim["mark_px"])), "INVALID_TRIM")
         check(
             s.plan.first_fill_px is not None
             and (

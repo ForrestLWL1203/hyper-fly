@@ -4,8 +4,9 @@ from collections import defaultdict
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation, localcontext
 
+from fly.add_guard import FRACTION, WINDOW_MS, allowance
 from fly.ledger import value_account
-from fly.execution_plan import restore_room
+from fly.execution_plan import pending_change, restore_room
 from fly.matching import match_ioc
 from fly.orders import ENTRY_WAIT_MS
 from fly.precision import CONTEXT, ZERO, lot
@@ -23,6 +24,7 @@ _ACTION = {
     "CLOSE": "平仓",
     "IMMEDIATE_CLOSE": "立即全平",
     "IMMEDIATE_REDUCE": "立即减仓",
+    "DEFENSIVE_TRIM": "防御减仓",
     "CANCEL": "撤单",
     "WAIT": "等待",
     "ADVERSE_ADD": "逆势加仓",
@@ -103,6 +105,13 @@ _REASONS = {
     "FIRST_LIMIT": "首仓超限",
     "STOP_MARGIN": "保护前保证金不足",
     "ADVERSE_LIMIT": "逆势次数超限",
+    "ADVERSE_PACE": "逆势加仓超出滚动额度",
+    "MIXED_EXIT_INCREASE": "立即减仓不能同时增仓",
+    "INVENTORY_PENDING": "待减仓或撤增仓单确认",
+    "TRIM_TRIGGERED": "触发防御减仓",
+    "DEFENSIVE_TRIM": "防御减仓",
+    "TRIM_PENDING": "防御减仓执行中",
+    "INVALID_TRIM": "防御触发价或减仓量无效",
     "ADD_PATH_CHANGED": "加仓方向条件已变",
     "PROFIT_FLOOR": "未守住利润底线",
     "PROFIT_REQUIRED": "滚仓需回合及余仓均净赚",
@@ -408,6 +417,10 @@ def _protection(state, live, add_left, adverse_left):
         elif p.tp:
             status = "待挂" if p.tp_refresh or p.first_fill_px is None else "未挂"
             text += f" 预设止盈{_n(p.tp['limit_px'])}{status}"
+    if p.trim_pending:
+        return text + " 防御减仓期间禁增仓"
+    if state.config.strategy and pending_change(live):
+        return text + " 待减仓或撤单确认，暂禁增仓"
     if (not state.manage_paused and state.config.strategy and
             add_left < lot(state.config.sz_decimals) and restore_room(state)):
         text += " 原加仓额度已用或预占"
@@ -445,6 +458,8 @@ def _actions(state, available, reducible, add_left, risk, cancelable, adverse_le
         if a.qty:
             if (
                 increase
+                and not p.trim_pending
+                and not (state.config.strategy and pending_change(state.live()))
                 and not p.protection_hold
                 and risk.approved
                 and (state.config.strategy or risk.used < risk.target + risk.buffer)
@@ -530,7 +545,9 @@ def _changes(state, records, refs):
             text = f"{ref} 抵达时按余仓调整全平量{_n(row['requested'])}→{_n(row['qty'])}"
         elif kind == "REJECTED":
             text = f"{_ACTION.get(row.get('action'), '委托')}被拒({reason})"
-            if "available" in row:
+            if code == "ADVERSE_PACE" and "available" in row:
+                text += f" 申请{_n(row['requested'])} 当时逆势可加至多{_n(row['available'])}BTC"
+            elif "available" in row:
                 text += f" 当时可减{_n(row['available'])}"
             if state.config.strategy and "max_qty" in (row.get("risk") or {}):
                 text += f" 按原方案当时最多{_n(row['risk']['max_qty'])} BTC，重试须复核"
@@ -716,6 +733,18 @@ def _strategy_lines(state, view, increases, item):
             lines.append(stop)
     elif a.qty:
         lines.append(_exit_lines(state, trial, item, view["unrealized"]))
+        if p.trim:
+            status = "执行中" if p.trim_pending else "待触发"
+            lines.append(f"防御减仓{status} 标记{p.trim['mark_px']} 剩余{p.trim['qty']}BTC")
+        if p.adverse and adverse_left and not (p.exit_reason or p.trim_pending) and state.mode == "RUNNING":
+            pace = allowance(state, increases)
+            lines.append(
+                f"近{WINDOW_MS // 60000}分钟逆势已成{_n(pace.filled)} 在途{_n(pace.pending)}"
+                f" 合计限{_n(pace.cap)}(现仓扣除窗口逆势成交后×{FRACTION:.0%})"
+                f" 可新增≤{_n(pace.remaining)}BTC，另受总授权和风险限制"
+            )
+            if not pace.remaining:
+                adverse_left = 0
     if p and (a.qty or increases):
         text = ""
         if a.qty:

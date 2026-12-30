@@ -315,7 +315,11 @@ class Session:
                 key = (reason, event["venue"], event["metric"], event["operator"], event["threshold"])
             elif reason in ("mid_10s_bps", "mid_1m_bps", "binance_shock"):
                 key = (reason, event["venue"], str(event["observed"]).startswith("-"))
-            elif reason.startswith("ALO_") or reason in ("ENTRY_RESULT", "EXIT_INCOMPLETE", "ENTRY_MISSED"):
+            elif reason == "REDUCE_RESULT":
+                key = (reason, event["plan_id"])
+            elif reason.startswith("ALO_") or reason in (
+                "ENTRY_RESULT", "EXIT_INCOMPLETE", "ENTRY_MISSED", "TRIM_RESULT"
+            ):
                 key = (reason, event["order_id"])
             else:
                 continue

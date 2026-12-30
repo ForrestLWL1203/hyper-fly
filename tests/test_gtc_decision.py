@@ -35,7 +35,14 @@ class GtcDecisionTests(TestCase):
         frozen, current = self.case.cuts[10]
         item = render(frozen)
         self.assertEqual(item["execution_plan"], 1)
-        self.assertIn("优先考虑GTC", current)
+        self.assertIn("单笔或分档自选", current)
+        self.assertNotIn("优先考虑GTC", current)
+        self.assertIn("止盈可不预挂", current)
+        old_policy = frozen.facts
+        old_policy["protocol"]["position_policy"] = 1
+        original = render(Frozen(canonical(old_policy)))["messages"][-1]["content"]
+        self.assertIn("优先考虑GTC", original)
+        self.assertIn("最近1~2档", original)
         self.assertIn("未成交不收费", current)
         body = dict(row["reply"], id=item["id"])
         self.assertEqual(decode(choice(body), item), body)

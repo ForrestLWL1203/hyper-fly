@@ -39,13 +39,19 @@ def confirmed_stats(brief):
 def _fills(state):
     """Expiry IOCs carry the old decision. A replacement carries a new decision."""
     ordered, filled, plans = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO), {}
+    trims = set()
     for order in state.orders.values():
-        if order.origin in ("AI", "REPLACE"):
+        # Each IOC retry requests only the residual. The first request is
+        # the full quantity left when this authorization began executing.
+        trim = order.usage == "DEFENSIVE_TRIM"
+        if order.origin in ("AI", "REPLACE") or (trim and order.decision_id not in trims):
             ordered[order.decision_id] += order.qty
             plans[order.decision_id] = order.plan_id
+            if trim:
+                trims.add(order.decision_id)
     for fill in state.fills:
         order = state.orders[fill["order_id"]]
-        if order.origin in ("AI", "REPLACE", "EXPIRY"):
+        if order.origin in ("AI", "REPLACE", "EXPIRY") or order.usage == "DEFENSIVE_TRIM":
             filled[order.decision_id] += fill["qty"]
     return ordered, filled, plans
 

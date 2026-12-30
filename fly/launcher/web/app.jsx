@@ -173,7 +173,7 @@ function initialConfig(meta, mode, target) {
     mode, name: mode === "local" ? "本地" : "", app_dir: mode === "local" ? meta.localDir : meta.vpsDir,
     port: meta.localPort,
   };
-  if (mode === "vps") Object.assign(common, {host: "", user: "root", ssh_port: 22, host_fingerprint: "",
+  if (mode === "vps") Object.assign(common, {host: "", user: "root", ssh_port: 22,
     key_path: "", password: "", domain: "", dash_user: "admin", dash_password: ""});
   return {...common, ...target};
 }
@@ -308,7 +308,6 @@ function Setup({meta, target, run, show, post, busy, error, deploy, clearError})
               {field("ssh_port","SSH 端口",{type:"number",required:true,readOnly:locked})}
               {field("user","SSH 用户",{readOnly:true})}
             </div>
-            {field("host_fingerprint","SSH 主机指纹",{placeholder:"SHA256:…", note:"请与 VPS 控制台独立核对"})}
             <div className="grid">
               {field("key_path","本机 SSH 私钥路径",{placeholder:"绝对路径",note:"可用密码替代"})}
               {field("password","SSH 密码",{type:"password",note:"仅本次连接"})}

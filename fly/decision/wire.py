@@ -136,6 +136,8 @@ def decode(choice, item) -> dict:
         positive(obj.get("stop_mark_px"), "INVALID_STOP")
     elif action == "MANAGE":
         check(item.get("strategy") and item.get("execution_plan") == 1, "NOT_ALLOWED")
+        if "trim" in obj:
+            check(item.get("held") and item.get("defensive_trim") == 1, "NOT_ALLOWED")
         allowed.update(MANAGEMENT_FIELDS.split())
         try:
             validate_management(obj)
