@@ -1,6 +1,6 @@
 # Text-only price estimates per 1,000,000 tokens. Never put keys here.
 selected = "deepseek"
-timeout_ms = 30000
+timeout_ms = 45000
 # If less than this remains affordable, decline the call instead of clipping the answer.
 min_output_tokens = 2048
 

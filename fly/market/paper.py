@@ -21,6 +21,7 @@ from fly.report import summary
 from fly.store import Store
 from fly.valuation import quote_net
 from fly.wake import WakePolicy, WakeScheduler
+from fly.wake.scheduler import IDLE_WAIT, PRICE_METRICS, idle_account
 from .binance_signal import BinanceSignal
 from .core import Market
 from .leadlag import LeadLag
@@ -33,7 +34,7 @@ class _Decision:
     at: int
     response: int
     command: dict
-    next_min: int
+    next_min: int | None
     watch: list
     review_after_cancel: bool
     notes: dict
@@ -42,9 +43,19 @@ class _Decision:
     fixture: dict | None = None
     ticket: object | None = None
     deadline: int | None = None
+    price_cut: dict | None = None
+    market_gap: bool = False
+    book_wait_until: int | None = None
 
-    def bind(self, state, cursor, ticket=None):
+    def bind(self, state, cursor, ticket=None, *, market=None):
         self.outcome = "IN_FLIGHT"
+        if idle_account(state) and market is not None:
+            # A crossing during inference matters. A condition already true at
+            # the original cut must first reset, even after a fresh WAIT.
+            self.price_cut = {
+                (venue, metric): source.metric(metric, state.now)
+                for venue, source in market.venues.items() for metric in PRICE_METRICS
+            }
         if self.fixture is not None:
             self.ticket = ticket
             self.deadline = ticket.frame.facts["protocol"]["deadline_ms"]
@@ -65,6 +76,14 @@ class _Decision:
                 if not state.fresh(stream):
                     self.reason = "STALE_SNAPSHOT_" + stream.upper()
                     break
+
+    def observe_gap(self, state, records, batch):
+        """A silent idle timer may preserve a WAIT, never stale entry authority."""
+        if any(row["kind"] == "GAP" and row["stream"] in ("Book", "Mark", "Trade") for row in records):
+            if idle_account(state) and not any(event.kind == "Gap" for event in batch):
+                self.market_gap = True
+            else:
+                return "MARKET_GAP" if state.config.strategy else "STALE_REQUEST"
 
     def receive(self, gate, state, market, *, superseded):
         # Only the offline fixture format expands $snapshot. Raw choices always
@@ -88,6 +107,24 @@ class _Decision:
         self.command, self.notes = result.command, result.notes
         self.next_min, self.watch = result.next_min, result.watch
         self.review_after_cancel = result.review_after_cancel
+
+    def arm(self, state, scheduler, watch, market, cursor):
+        idle = self.command["action"] == "WAIT" and idle_account(state)
+        oid = self.command["order_id"] if self.review_after_cancel else None
+        if idle:
+            self.next_min = max(IDLE_WAIT.min_minutes, self.next_min)
+        scheduler.arm(state.now, next_min=self.next_min, after_cancel=oid, idle_wait=idle)
+        watch.replace({"conditions": self.watch}, cursor)
+        if not self.watch:
+            return []
+        if idle and self.price_cut:
+            for c in self.watch:
+                price = self.price_cut.get((c.get("venue", "hl"), c["metric"]))
+                if price is not None:
+                    level = decimal(c["value"])
+                    if (price >= level if c["operator"] == ">=" else price <= level):
+                        watch.edge.active[c["id"]] = 1
+        return watch_hits(watch, market, state.now)
 
     def report(self, reviews):
         cid = self.command["command_id"]
@@ -166,8 +203,12 @@ def _script(path, start, wake_policy):
         returns.add(response)
         cmd = dict(payload, decision_id=cid, valid_until_ms=expiry)
         validate_command(dict(cmd, snapshot_id="check", account_version=0, config_version=1))
-        minutes = wake_policy.minutes(row.get("next_min", wake_policy.default_minutes))
-        integer(response + minutes * 60_000)
+        dynamic_wait = first["payload"].get("strategy") and cmd["action"] == "WAIT"
+        minutes = row.get("next_min", None if dynamic_wait else wake_policy.default_minutes)
+        if "next_min" in row or minutes is not None:
+            if not (dynamic_wait and IDLE_WAIT.min_minutes <= integer(minutes) <= IDLE_WAIT.max_minutes):
+                wake_policy.minutes(minutes)
+            integer(response + minutes * 60_000)
         watch = row.get("watch", [])
         validate_watch(dict(conditions=watch), response)
         confirm = row.get("review_after_cancel", False)
@@ -503,6 +544,7 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
     starts = defaultdict(list)
     responses = {}
     timeouts = {}
+    outstanding = {}
     for decision in decisions:
         starts[decision.at].append(decision)
         if decision.fixture is not None:
@@ -562,9 +604,15 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
             append("tick", "Clock", {})
 
         if now in responses:
+            outstanding.pop(now, None)
             decision = responses[now]
-            if decision.fixture is not None:
-                observed, changes = engine.step_group(state, batch)
+            observed, changes = engine.step_group(state, batch)
+            if state.config.strategy and not decision.reason:
+                decision.reason = decision.observe_gap(observed, changes, batch)
+            if decision.fixture is not None and decision.reason:
+                recorder.gate.discard(decision.ticket)
+                decision.ticket = None
+            elif decision.fixture is not None:
                 # Preview the same timers, merge policy, and order lifecycle as
                 # the post-commit scheduler. An old reply must not erase a wake
                 # due on this very tick by canceling the order or rearming.
@@ -582,10 +630,12 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
             # the same millisecond as the response must also invalidate it.
             if decision.reason:
                 decision.outcome = "REJECTED"
+            elif decision.market_gap and cmd["action"] != "WAIT":
+                decision.outcome, decision.reason = "REJECTED", "MARKET_GAP"
             elif (
                 decision.fixture is None
                 and state.version == cmd["account_version"]
-                and (engine.step_group(state, batch)[0].version != state.version)
+                and observed.version != state.version
             ):
                 decision.outcome, decision.reason = "REJECTED", "STALE_DECISION"
             else:
@@ -595,6 +645,11 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
         records = store.apply_group(batch)
         before, state = state, store.state
         _observe(rounds, before, state, records)
+        # Only requests already in flight at this cut can cross the gap. A
+        # fresh request captured below must not inherit the old outage.
+        if outstanding and any(r["kind"] == "GAP" for r in records):
+            for d in outstanding.values():
+                d.reason = d.reason or d.observe_gap(state, records, batch)
         if now in timeouts:
             # Expire even when the provider never returns inside this archive.
             # Never parse its late content or consume a newer request.
@@ -623,21 +678,25 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
                     precheck=decision.reason,
                 )
             if accepted:
-                after_cancel = decision.command["order_id"] if decision.review_after_cancel else None
-                scheduler.arm(now, next_min=decision.next_min, after_cancel=after_cancel)
-                # The response supersedes the old watch even if a crossing
-                # arrived in the same millisecond. Check the new one immediately.
-                conditions.clear()
-                watch.replace({"conditions": decision.watch}, cursor)
-                if decision.watch:
-                    conditions.extend(watch_hits(watch, market, now))
+                conditions[:] = decision.arm(state, scheduler, watch, market, cursor)
         request = scheduler.observe(state, records, hits, conditions=conditions, external=external)
         if request:
             wakeups.append(dict(request, through_cursor=cursor, through_batch=store.last_batch))
             watch.replace({"conditions": []}, cursor)
         ticket = capture(request) if recorder is not None and (request or now in starts) else None
         for decision in starts.get(now, ()):
-            decision.bind(state, cursor, ticket)
+            decision.bind(state, cursor, ticket, market=market)
+            if state.config.strategy and decision.response in responses:
+                outstanding[decision.response] = decision
+            if decision.fixture is None and decision.command["action"] == "WAIT":
+                timer = IDLE_WAIT if idle_account(state) else wake_policy
+                if decision.next_min is None:
+                    decision.next_min = timer.default_minutes
+                if timer is IDLE_WAIT:
+                    decision.next_min = max(timer.min_minutes, decision.next_min)
+                if not timer.min_minutes <= decision.next_min <= timer.max_minutes:
+                    decision.reason = "INVALID_NEXT_MIN"
+                integer(decision.response + decision.next_min * 60_000)
         if now == scheduled:
             scheduled = next(schedule, None)
 

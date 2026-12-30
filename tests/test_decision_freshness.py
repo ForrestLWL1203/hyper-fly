@@ -1,0 +1,195 @@
+"""Time-controlled managed decisions across gaps and consumed paper books."""
+
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from fly.models.catalog import load
+from fly.runtime.session import LiveSession
+from fly.store import Store
+from fly.strategies import payload
+from tests.market.test_paper import T, book, gap, mark, stream, trade
+from tests.test_decision_order_plan import PLAN
+from tests.test_runtime_session import Controlled
+
+
+class DecisionFreshnessTests(TestCase):
+    def start(self, *, strategy="aggressive", timeout=30_000):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.db = self.enterContext(Store(root / "paper.sqlite", compact=True))
+        self.worker = Controlled(self.db)
+        self.actor = LiveSession(
+            self.db, self.worker, start_ms=T, payload=payload(strategy), timeout_ms=timeout
+        )
+        self.feed(mark(0), book(0))
+        self.actor.pulse(T + 1)
+        self.assertIn("OPEN", self.worker.requests[0]["actions"])
+
+    def feed(self, *events):
+        for row in stream(*events):
+            self.assertIsNone(self.actor.add(row)[0])
+
+    def results(self):
+        return [log["result"] for _, log in self.db.decision_log() if "result" in log]
+
+    def finish(self, at):
+        self.actor.close(T + at)
+        self.assertTrue(self.db.verify())
+
+    def silent_mark(self):
+        self.start()
+        self.feed(book(3000))
+        self.actor.pulse(T + 3600)
+        self.assertEqual(self.actor.state.gaps, {"Mark"})
+        self.assertFalse(self.results())
+
+    def test_idle_mark_timeout_still_accepts_wait_and_keeps_watch(self):
+        self.silent_mark()
+        self.worker.answer(
+            "WAIT", next_min=60, watch=[dict(metric="mark", operator=">=", value="48500")]
+        )
+        self.actor.pulse(T + 3700)
+        self.actor.pulse(T + 3701)
+        result, = self.results()
+        self.assertEqual((result["action"], result["outcome"]), ("WAIT", "ACCEPTED"))
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 3700 + 60 * 60_000)
+        self.feed(mark(3900, "48500"), book(3900, "48499", "48501"))
+        self.actor.pulse(T + 3901)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertIn("watch", self.actor.log["wake"]["reasons"])
+        self.assertFalse(self.db.state.orders)
+        self.finish(3910)
+
+    def test_live_profile_allows_40_seconds_if_market_stays_current(self):
+        _, catalog = load()
+        self.start(timeout=catalog["deepseek"].timeout_ms)
+        for at in range(2000, 40000, 2000):
+            self.feed(mark(at), book(at))
+        self.worker.answer("OPEN", plan=PLAN, ttl_ms=44_000, next_min=5)
+        self.actor.pulse(T + 40_000)
+        self.actor.pulse(T + 40_101)
+        result, = self.results()
+        self.assertEqual(result["delay_ms"], 40_000)
+        self.assertEqual(result["outcome"], "APPROVED")
+        self.assertEqual(self.db.state.plan.stop, Decimal("47500"))
+        self.finish(40_110)
+
+    def test_fresh_mark_after_timer_gap_never_revives_old_open(self):
+        self.silent_mark()
+        self.feed(mark(3650))
+        self.worker.answer("OPEN", plan=PLAN)
+        self.actor.pulse(T + 3700)
+        self.actor.pulse(T + 3900)
+        self.assertFalse(self.actor.state.gaps)
+        self.assertEqual(self.results()[0]["reason"], "MARKET_GAP")
+        self.assertFalse(self.db.state.orders)
+        self.finish(3910)
+
+    def test_explicit_stream_gap_supersedes_even_wait_before_reconnect(self):
+        for action in ("WAIT", "OPEN"):
+            with self.subTest(action=action):
+                self.start(strategy="conservative")
+                self.feed(gap(10, "context"), gap(11, "context", False), mark(12), book(12))
+                self.actor.pulse(T + 13)
+                self.assertEqual(self.results()[0]["reason"], "MARKET_GAP")
+                self.assertEqual(len(self.worker.cancelled), 1)
+                self.worker.answer(action, **({"plan": PLAN} if action == "OPEN" else {"next_min": 60}))
+                self.actor.pulse(T + 20)
+                self.actor.pulse(T + 150)
+                self.assertFalse(self.db.state.orders)
+                self.assertEqual(len(self.results()), 1)
+                self.assertEqual(len(self.worker.requests), 2)
+                self.assertNotEqual(self.worker.requests[0]["id"], self.worker.requests[1]["id"])
+                self.finish(160)
+
+    def await_book(self, *, ttl=5000, timeout=30_000):
+        self.start(timeout=timeout)
+        self.feed(trade(10, "consumed", "0.1"))
+        self.worker.answer("OPEN", plan=PLAN, ttl_ms=ttl)
+        self.actor.pulse(T + 20)
+        self.actor.pulse(T + 21)
+        self.assertFalse(self.results())
+        self.assertFalse(self.db.state.orders)
+
+    def test_replacement_book_reprices_once_and_protects_first_fill(self):
+        self.await_book()
+        # A new quote consumed again in the same millisecond cannot be reused.
+        self.feed(book(100), trade(100, "consumed-again", "0.1"))
+        self.actor.pulse(T + 101)
+        self.assertFalse(self.results())
+        self.feed(book(1519, "48001", "48003"))
+        self.actor.pulse(T + 1520)
+        result, = self.results()
+        self.assertEqual((result["action"], result["outcome"]), ("OPEN", "APPROVED"))
+        self.assertEqual(result["response_ms"], T + 20)
+        self.assertEqual(result["valid_until_ms"], T + 5000)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.actor.pulse(T + 1620)
+        fill, = self.actor.state.fills
+        self.assertEqual(fill["px"], Decimal("48003"))
+        self.assertEqual(self.actor.state.plan.stop, Decimal("47500"))
+        self.finish(1630)
+
+    def test_no_book_before_earliest_bound_retires_original_instruction(self):
+        # TTL and model deadline run from dispatch. Quote grace runs from reply.
+        for ttl, timeout, limit in ((5000, 30_000, 1520), (800, 30_000, 800), (5000, 900, 900)):
+            with self.subTest(ttl=ttl, timeout=timeout):
+                self.await_book(ttl=ttl, timeout=timeout)
+                self.actor.pulse(T + limit + 1)
+                result, = self.results()
+                self.assertEqual(result["outcome"], "REJECTED")
+                self.feed(book(limit + 2))
+                self.actor.pulse(T + limit + 200)
+                self.assertFalse(self.db.state.orders)
+                self.assertFalse(self.db.state.fills)
+                self.finish(limit + 210)
+
+    def test_new_book_cannot_bypass_ioc_price_limit(self):
+        self.await_book()
+        self.feed(book(100, "48100", "48102"))
+        self.actor.pulse(T + 201)
+        self.assertFalse(self.db.state.fills)
+        self.assertFalse(self.db.state.live())
+        self.assertFalse(self.db.state.account.qty)
+        self.finish(210)
+
+    def test_silent_mark_during_book_wait_invalidates_before_fresh_quotes(self):
+        self.start()
+        self.feed(book(3000), trade(3030, "late-print", "0.1"))
+        self.worker.answer("OPEN", plan=PLAN)
+        self.actor.pulse(T + 3100)
+        self.actor.pulse(T + 3101)
+        self.assertFalse(self.results())
+        self.feed(mark(3600), book(3601))
+        self.actor.pulse(T + 3800)
+        self.assertEqual(self.results()[0]["reason"], "MARKET_GAP")
+        self.assertFalse(self.db.state.orders)
+        self.finish(3810)
+
+    def test_pause_fences_open_even_on_replacement_book_millisecond(self):
+        self.await_book()
+        self.feed(book(125))
+        self.actor.control("pause", T + 125)
+        self.actor.pulse(T + 1600)
+        self.assertEqual(self.actor.state.mode, "PAUSED")
+        self.assertEqual(self.results()[0]["reason"], "STALE_REQUEST")
+        self.assertFalse(self.db.state.orders)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.finish(1610)
+
+    def test_held_mark_timeout_retains_stop_and_invalidates_pending_review(self):
+        self.start()
+        self.worker.answer("OPEN", plan=PLAN)
+        self.actor.pulse(T + 20)
+        self.actor.pulse(T + 121)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.feed(book(3000))
+        self.actor.pulse(T + 3600)
+        self.assertEqual(self.results()[1]["reason"], "MARKET_GAP")
+        self.assertEqual(self.actor.state.plan.stop, Decimal("47500"))
+        self.feed(mark(3700, "47400"), book(3700, "47399", "47401"))
+        self.actor.pulse(T + 3801)
+        self.assertFalse(self.db.state.account.qty)
+        self.assertEqual(self.db.state.rounds[0]["reason"], "STOP")
+        self.finish(3810)

@@ -159,12 +159,21 @@ def position(detail, index, inventory):
     return result
 
 
-_DECISION = "at trigger action symbol side leverage success tokens latency"
+_DECISION = "at trigger action symbol side leverage tokens latency"
+
+
+def _decision_fields(source, fields):
+    row = pick(source, _DECISION + fields)
+    # Explicit null means the engine skipped execution on stale quotes. It is
+    # distinct from both a completed WAIT and an unsuccessful instruction.
+    if "success" in source and (source["success"] is None or type(source["success"]) is bool):
+        row["success"] = source["success"]
+    return row
 
 
 def decisions(page, index):
     rows = [
-        dict(pick(source, _DECISION + " summary"), id=index.link(source["id"]))
+        dict(_decision_fields(source, " summary"), id=index.link(source["id"]))
         for source in page["rows"]
     ]
     result = dict(
@@ -178,7 +187,7 @@ def decisions(page, index):
 def decision(item, positions):
     if not item:
         return None
-    result = pick(item, _DECISION + " reason result model inputTokens outputTokens")
+    result = _decision_fields(item, " reason result model inputTokens outputTokens")
     if item.get("positionId") in positions:
         result["positionId"] = item["positionId"]
     return result

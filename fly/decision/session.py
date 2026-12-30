@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from fly import diagnostics, engine, execution_plan
 from fly.market.core import Market
 from fly.market.model import canonical, digest
-from fly.market.paper import PaperFeed, _Decision, _Round, _observe, watch_hits
+from fly.market.paper import PaperFeed, _Decision, _Round, _observe
 from fly.market.reviews import MARKET_SHOCKS, STRATEGY_WATCH_METRICS, Watch, priority
 from fly.model import Event, check, integer
 from fly.precision import CONTEXT
@@ -144,7 +144,8 @@ class Session:
             else ("position" in self.scenario.initial.payload)
         )
         return self.calendar.poll(
-            now, exposed=exposed or self.pending is not None, next_review_ms=self.scheduler.next_due_ms
+            now, exposed=exposed or self.pending is not None or self.scheduler.idle_wait,
+            next_review_ms=self.scheduler.next_due_ms
         )
 
     def _update_cooldown(self, state, records):
@@ -397,7 +398,7 @@ class Session:
         self.log["request_id"] = ticket.command_id
         blank = dict(action="REPLY", command_id=None, valid_until_ms=None)
         d = _Decision(now, integer(now + fixture["delay_ms"]), blank, 0, [], False, {}, fixture=fixture)
-        d.bind(self.state, self.feed.cursor, ticket)
+        d.bind(self.state, self.feed.cursor, ticket, market=self.market)
         self.pending = d
 
     def _finish(self, records, conditions):
@@ -428,10 +429,7 @@ class Session:
             if self._sent_recovery:
                 self._recovered = False
             self.unconfirmed.clear()
-            oid = d.command["order_id"] if d.review_after_cancel else None
-            self.scheduler.arm(now, next_min=d.next_min, after_cancel=oid)
-            self.watch.replace(dict(conditions=d.watch), self.feed.cursor)
-            conditions[:] = watch_hits(self.watch, self.market, now)
+            conditions[:] = d.arm(self.state, self.scheduler, self.watch, self.market, self.feed.cursor)
         else:
             # Never resubmit an old command. Every permitted retry takes a new
             # cut. No fast retry after an execution veto or stale reply.
@@ -468,8 +466,13 @@ class Session:
             d.reason = self.recorder.gate.expire(d.ticket, now=now)
         elif "error" in d.fixture:
             d.reason = "TRANSPORT_ERROR"
+        elif observed.config.strategy and (gap := d.observe_gap(observed, changes, batch)):
+            self.recorder.gate.discard(d.ticket)
+            d.reason = gap
         else:
             d.receive(self.recorder.gate, observed, self.market.snapshot(now), superseded=False)
+            if not d.reason and d.market_gap and d.command["action"] != "WAIT":
+                d.reason = "MARKET_GAP"
             self._check_increase(d, changes)
             if not d.reason:
                 seq = batch[-1].seq + 1
@@ -550,6 +553,13 @@ class Session:
                 self.orphan = None
             if finish:
                 self._finish(records, conditions)
+            elif self.pending and state.config.strategy:
+                # Preserve timer-only idle WAITs. An explicit gap retires the
+                # in-flight ticket even if a fresh quote precedes its response.
+                if gap := self.pending.observe_gap(state, records, batch):
+                    self.pending.reason = gap
+                    self.recorder.gate.discard(self.pending.ticket)
+                    self._finish(records, conditions)
             self._exit_evidence(before, state, facts, records)
             if switch:
                 if self.pending:

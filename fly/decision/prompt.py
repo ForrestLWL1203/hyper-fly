@@ -115,8 +115,15 @@ def _contract(f):
     if focus:
         watch = ("可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}。"
                  "仅支持" + "/".join(sorted(STRATEGY_WATCH_METRICS))
-                 + "。price为最新成交，venue_spread_bps=(HL中价/币安中价-1)×10000。"
-                 f"关键条件命中仅提前复核，距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单")
+                 + "。price为最新成交，venue_spread_bps=(HL中价/币安中价-1)×10000。")
+        if f.get("idle_wait"):
+            watch += (
+                "空仓无单WAIT优先按条件复核，next_min仅为最晚复查。"
+                "观察区间从下方接近用>=下沿，从上方接近用<=上沿，多个条件任一即触发。"
+                "price最新成交、mark标记、mid中价首次触及立即复核，同一价位反复触碰合并。"
+                "用对应现价校验方向，进入观察区只重评，不自动下单。其他条件或已有委托时"
+            )
+        watch += f"关键条件命中仅提前复核，距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单"
     else:
         watch = (
             "可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}，仅唤醒。metric="
@@ -243,7 +250,12 @@ def _contract(f):
                     ("。首仓达90%" if single else "。首成档达90%")
                     + "撤余不补，否则首成30秒撤妥尝试一次IOC补差，原到期更早则按原约定。结束即复核"
                 )
-        if p.get("entry_reference"):
+        if p.get("entry_reference") and f.get("idle_wait"):
+            opening += (
+                "。1h/4h/12h/1d中，12h和1d仅作背景。仅OPEN有据时在顶层给basis_tf(主依据选1h或4h)"
+                "、horizon_min(自首笔成交起预计持有分钟，正整数，几十分钟至几小时)。未知省略，不影响唤醒"
+            )
+        elif p.get("entry_reference"):
             opening += (
                 "。仅OPEN可在顶层给basis_tf(主要依据周期，选"
                 + "/".join(TREND_PERIODS if focus else BASIS_PERIODS)
@@ -409,8 +421,12 @@ def _note(value):
 def _body(f, short_id, mode):
     p = f["policy"]
     ledger = f["ledger"]
+    delay = f"next_min={p['min_minutes']}..{p['max_minutes']}"
+    if idle := f.get("idle_wait"):
+        delay = (f"WAIT的next_min={idle['min_minutes']}..{idle['max_minutes']}，"
+                 f"其他动作{delay}（分钟）")
     lines = [
-        f"id={short_id} {f['utc']} next_min={p['min_minutes']}..{p['max_minutes']} "
+        f"id={short_id} {f['utc']} {delay} "
         + "唤醒="
         + "、".join(f["wake"])
     ]
@@ -498,6 +514,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         held=f["held"],
         min_minutes=f["policy"]["min_minutes"],
         max_minutes=f["policy"]["max_minutes"],
+        **({"idle_wait": f["idle_wait"]} if "idle_wait" in f else {}),
         **(
             dict(
                 default_minutes=f["policy"]["default_minutes"],

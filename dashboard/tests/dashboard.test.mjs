@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  compact, direction, money, number, orderType,
+  compact, decisionOutcome, direction, money, number, orderType,
   percent, price, quantity, seconds, stamp,
 } from "../src/data.js";
 import {indexPositions, indexDecisions, simulateManual} from "./fixtureActions.mjs";
@@ -11,6 +11,11 @@ const NOW = Date.parse("2026-12-29T06:30:00Z");
 const DAY = 86_400_000;
 const example = (strategy = "aggressive") => createDemo(strategy, NOW);
 const total = (rows, key) => rows.reduce((sum, row) => sum + (row[key] ?? 0), 0);
+test("a skipped decision remains distinct from success and failure", () => {
+  assert.deepEqual(decisionOutcome(null), {label:"未执行", color:"muted"});
+  assert.deepEqual(decisionOutcome(false), {label:"失败", color:"negative"});
+  assert.deepEqual(decisionOutcome(true), {label:"成功", color:"positive"});
+});
 function close(actual, expected) {
   assert.ok(Number.isFinite(actual) && Math.abs(actual - expected) < 1e-7, `${actual} ≠ ${expected}`);
 }

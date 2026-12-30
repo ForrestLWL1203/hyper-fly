@@ -1,0 +1,196 @@
+"""Managed idle reservations, price edges and interrupts on a synthetic paper actor."""
+
+from unittest.mock import patch
+
+from fly.decision.calendar_alerts import CalendarAlerts, MINUTE
+from fly.decision.context import Texts
+from fly.market.model import digest
+from fly.market.reviews import Watch
+from fly.runtime import continuation
+from fly.runtime.session import LiveSession
+from fly.strategies import payload
+from fly.wake import WakeScheduler
+from tests.market.test_paper import T, book, mark, stream, trade
+from tests.test_calendar_alerts import event
+from tests.test_decision_order_plan import PLAN
+from tests.test_entry_attention import _EntrySession
+from tests.test_runtime_session import Controlled
+
+
+def level(value="48500", metric="price", operator=">="):
+    return dict(metric=metric, operator=operator, value=value)
+
+
+class IdleWakeTests(_EntrySession):
+    strategy = "aggressive"
+
+    def start(self):
+        self.feed(mark(0), book(0), trade(0, "start", "0.01", "48000"))
+        self.actor.pulse(T + 1)
+
+    def wait(self, at, *watch, minutes=60):
+        self.worker.answer("WAIT", next_min=minutes, watch=list(watch))
+        self.actor.pulse(T + at)
+        self.actor.pulse(T + at + 1)
+
+    def tick(self, at, price=48500):
+        self.feed(mark(at, str(price)), book(at, str(price - 1), str(price + 1)),
+                  trade(at, str(at), "0.01", str(price)))
+        self.actor.pulse(T + at + 1)
+
+    def finish(self, at):
+        self.assertFalse(self.actor.state.orders)
+        self.actor.close(T + at)
+        self.assertTrue(self.db.verify())
+
+    def test_first_touch_interrupts_long_timer_and_merges_edges_once(self):
+        self.start()
+        self.wait(10, level(), level(metric="mid"), level(metric="mark"))
+        cp = self.db.decision_checkpoint()
+        restored = WakeScheduler.from_dict(cp["scheduler"])
+        self.assertTrue(restored.idle_wait)
+        self.assertEqual(restored.next_due_ms, T + 10 + 60 * MINUTE)
+        self.assertEqual(len(Watch.from_dict(cp["watch"]).conditions), 3)
+        self.tick(30, 48499)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.tick(50)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        self.assertIn("48500", self.worker.requests[-1]["messages"][-1]["content"])
+        self.assertFalse(self.actor.watch.conditions)
+        self.assertIsNone(self.actor.scheduler.next_due_ms)
+        self.wait(65, level("48500.0"))
+        self.tick(80)
+        self.tick(90, 48499)
+        self.tick(100)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 65 + 3 * MINUTE)
+        cp = self.db.decision_checkpoint()
+        self.assertEqual(WakeScheduler.from_dict(cp["scheduler"]).to_dict(), cp["scheduler"])
+        self.finish(102)
+
+    def test_new_downside_edge_can_interrupt_even_after_an_upside_touch(self):
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        self.wait(50, level("48490", "mark", "<="))
+        self.tick(70, 48480)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        self.finish(72)
+
+    def test_crossing_while_thinking_rechecked_without_submitting_an_order(self):
+        self.start()
+        self.tick(30, 48501)
+        self.wait(50, level())
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        self.finish(52)
+
+    def test_touch_that_consumes_the_quote_is_reported_on_the_next_book(self):
+        self.start()
+        self.wait(10, level("47999", "price", "<="))
+        self.feed(trade(30, "at-bid", "0.01", "47999"))
+        self.actor.pulse(T + 31)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertFalse(self.actor.watch.conditions)
+        self.tick(50, 48005)
+        self.assertEqual(len(self.worker.requests), 2)
+        body = self.worker.requests[-1]["messages"][-1]["content"]
+        self.assertIn("当时47999", body)
+        self.assertIn("48005", body)
+        self.finish(52)
+
+    def test_condition_true_at_snapshot_must_reset_then_cross(self):
+        self.start()
+        self.wait(10, level("48000"), minutes=5)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 15 * MINUTE)
+        self.tick(30, 48001)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.tick(50, 47999)
+        self.tick(70, 48000)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.finish(72)
+
+    def test_open_cannot_borrow_the_long_wait_window(self):
+        self.start()
+        self.worker.answer("OPEN", next_min=60, plan=PLAN)
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        self.assertEqual(self.actor.log["result"]["outcome"], "REJECTED")
+        self.assertFalse(self.actor.scheduler.idle_wait)
+        self.finish(12)
+
+    def test_unfilled_order_cannot_borrow_the_long_wait_window(self):
+        self.submit(execution="ALO", limit_px="48000", rest_ttl_ms=1800000)
+        self.assertTrue(self.actor.state.live())
+        self.assertFalse(self.actor.scheduler.idle_wait)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 15 * MINUTE)
+        self.actor.close(T + 120)
+        self.assertTrue(self.db.verify())
+
+    def test_no_trigger_uses_long_timer(self):
+        self.start()
+        self.wait(10, level())
+        due = 10 + 60 * MINUTE
+        self.tick(due - 2, 48300)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.actor.pulse(T + due + 1)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertIn("SCHEDULED", self.actor.log["wake"]["reasons"])
+        self.finish(due + 2)
+
+    def test_calendar_crossing_breaks_idle_wait(self):
+        row = event(when=T + 20 * MINUTE, known_ms=T - 1)
+        self.enterContext(patch("fly.decision.calendar_alerts._read", return_value=dict(
+            events=[row], checked_ms=T, coverage_missing=False, revision=1, next_change_ms=None
+        )))
+        self.actor.calendar = CalendarAlerts("calendar", start_ms=T)
+        self.start()
+        self.wait(10, level())
+        self.tick(5 * MINUTE, 48000)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertIn("CALENDAR_APPROACHING", self.actor.log["wake"]["reasons"])
+        self.finish(5 * MINUTE + 2)
+
+
+class SeedUpgradeTests(_EntrySession):
+    strategy = "conservative"
+
+    def test_resume_records_only_the_known_unreviewed_seed_upgrade(self):
+        self.submit()
+        self.worker.answer("WAIT", held=True, next_min=5)
+        self.actor.pulse(T + 120)
+        self.actor.close(T + 130)
+        qty = self.actor.state.account.qty
+        stop = self.actor.state.plan.stop
+        self.assertTrue(qty and stop)
+        old = self.actor.recorder.texts
+        new = Texts.read(trader=self.strategy, saved_style="已更新的模拟模板。")
+        self.assertEqual(digest(old.style), continuation._INTRADAY_SEEDS[self.strategy][1])
+        replacement = {self.strategy: (digest(old.style), digest(new.style))}
+        original = Texts.read
+
+        def read(*args, **kwargs):
+            if kwargs.get("trader") == self.strategy and kwargs.get("saved_style") is None:
+                return new
+            return original(*args, **kwargs)
+
+        with patch.dict(continuation._INTRADAY_SEEDS, replacement), patch.object(Texts, "read", side_effect=read):
+            for review in (dict(rollback="saved"), dict(end_ms=T)):
+                self.assertIs(continuation.upgrade_seed(old, self.strategy, review), old)
+            actor = LiveSession(self.db, Controlled(self.db), start_ms=T + 200,
+                                payload=payload(self.strategy), resume=True)
+            self.assertEqual(actor.recorder.texts, new)
+            self.assertEqual(self.db.decision_checkpoint()["style"], new.style)
+            for row in stream(mark(220), book(220)):
+                actor.add(row)
+            actor.pulse(T + 221)
+            self.assertEqual(actor.state.account.qty, qty)
+            self.assertEqual(actor.state.plan.stop, stop)
+            request, = actor.worker.requests
+            self.assertIn(new.style, request["messages"][1]["content"])
+            self.assertTrue(request["held"])
+            self.assertNotIn("idle_wait", request)
+            actor.close(T + 230)
+        self.assertTrue(self.db.verify())

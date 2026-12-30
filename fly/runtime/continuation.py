@@ -11,6 +11,33 @@ from fly.wake import WakePolicy
 from .recovery import commit_gap, handoff
 
 
+# Pin both sides of this upgrade. A later template edit must not replace
+# durable account memory merely because the process restarted.
+_INTRADAY_SEEDS = {
+    "aggressive": (
+        "032f2020824da44dbca08485bbc4630c35be66162ba36cfc1fd858f3989cfebc",
+        "b7eb225a401ef42de34cfa2665231003b0898e257d5305c698ab06ba21647836",
+    ),
+    "conservative": (
+        "bfa42ff4e0a02d574c650ce5cd2b5c65438e2baaafaabe9c771bc7479504cded",
+        "f092aa1d6069f8e8b34dc927526ea9968ca625baa88826f77b3c39144e4f1999",
+    ),
+}
+
+
+def upgrade_seed(texts, trader, review):
+    if (trader not in _INTRADAY_SEEDS or review.get("rollback")
+            or review.get("end_ms") is not None):
+        return texts
+    previous, current = _INTRADAY_SEEDS[trader]
+    if digest(texts.style) != previous:
+        return texts
+    from fly.decision.context import Texts
+
+    candidate = Texts.read(trader=trader)
+    return candidate if digest(candidate.style) == current else texts
+
+
 def checkpoint(store, *, resume, start_ms, payload, model, binding, allow_mock):
     """Check input continuity before the first recovery write, including legacy dry runs."""
     if not resume:

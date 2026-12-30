@@ -159,6 +159,54 @@ class DecisionMarketTests(unittest.TestCase):
         self.assertNotIn("小时路径", view("entry"))
         self.assertNotIn("OPEN", view("entry"))
 
+    def test_strategy_shows_range_location_and_distinct_watch_prices(self):
+        # The market traded between 43k and 46k but the latest hour was narrower.
+        hours = [
+            [T - i * HOUR, "45000", "46000", "43000", "45000", "4"]
+            for i in range(4, 1, -1)
+        ] + [[T - HOUR, "45000", "45100", "44700", "44800", "2"]]
+        self.step(
+            row("seed", 0, dict(interval="1h", rows=hours)),
+            trade(0, px="45002"), book(0, mid=45001), row("context", 0, {"mark": "45000"}),
+        )
+        snap = self.market.snapshot()
+        for focus in ("entry", "manage"):
+            text = "\n".join(market_lines(snap, focus=focus))
+            self.assertIn("中价45001 最新成交45002 标记45000", text)
+            self.assertIn("1h低/高44700/45100 4h低/高43000/46000 标记位置(低0高100)66.7%", text)
+        self.assertNotIn("最新成交45002", render(snap))
+        stale = "\n".join(market_lines(self.market.snapshot(T + 20000), focus="entry"))
+        self.assertNotIn("最新成交45002", stale)
+        self.assertNotIn("中价45001", stale)
+        self.assertIn("标记位置(低0高100)缺", stale)
+        self.step(row("context", 21000, {"mark": "46300"}))
+        outside = "\n".join(market_lines(self.market.snapshot(), focus="entry"))
+        self.assertIn("4h低/高43000/46000 标记位置(低0高100)110%", outside)
+        # A hole in the latest hour must not recycle the prior four-hour range.
+        later = "\n".join(market_lines(self.market.snapshot(T + 4 * HOUR), focus="entry"))
+        self.assertNotIn("4h低/高", later)
+        self.assertNotIn("1h低/高", later)
+
+    def test_strategy_rolling_path_distinguishes_chop_and_one_way_moves(self):
+        def view(chop, omit=None):
+            market = Market()
+            minutes = []
+            for i in range(240):
+                if i == omit:
+                    continue
+                price = str(45000 + (i // 5 % 2 if chop else i))
+                minutes.append([T + (i - 240) * MINUTE, price, price, price, price, "1"])
+            self.assertIsNone(market.step(row("seed", 0, dict(interval="1m", rows=minutes)))[0])
+            snap = market.snapshot()
+            self.assertNotIn("净位移占路程", render(snap))
+            return "\n".join(market_lines(snap, focus="entry"))
+
+        # Opening price and first 5m close coincide, then 11 / 47 unit steps.
+        self.assertIn("净位移占路程(不动记0)=9.1/2.1%", view(True))
+        self.assertIn("净位移占路程(不动记0)=100/100%", view(False))
+        self.assertIn("净位移占路程(不动记0)=100/缺%", view(False, 10))
+        self.assertNotIn("净位移占路程", view(False, 205))
+
     def test_intraday_structure_and_utc_day_are_visible_alongside_the_book(self):
         midnight = T - T % DAY + DAY
         t = midnight - T

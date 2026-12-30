@@ -249,6 +249,7 @@ def _bind(ticket, choice, state, market):
         min_minutes=f["policy"]["min_minutes"],
         default_minutes=f["policy"]["default_minutes"],
         max_minutes=f["policy"]["max_minutes"],
+        idle_wait=f.get("idle_wait"),
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),

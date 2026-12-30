@@ -9,7 +9,7 @@ from fly.model import STRATEGY_FIELDS, Event, check, integer
 from fly.store import Store
 from fly.strategies import STRATEGIES, payload
 from fly.wake import WakePolicy, WakeScheduler
-from .continuation import texts_digest
+from .continuation import texts_digest, upgrade_seed
 from .exit_observations import ExitTracker
 from .risk_settings import risk_preset
 
@@ -24,6 +24,7 @@ def _checkpoint(cp, event, batch):
     # There is at most one inactive profile while the other lives in cp["style"].
     saved = rt.get("strategy_state", {}).get("inactive", {})
     texts = Texts.read(trader=target, saved_style=saved.get(target, {}).get("style"))
+    texts = upgrade_seed(texts, target, saved.get(target, {}))
     retired = dict(style=cp["style"], rollback=rt.get("review", {}).get("rollback"))
     rt.update(
         strategy_state=dict(since_ms=at, inactive={previous: retired}),

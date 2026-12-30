@@ -95,6 +95,13 @@ def _quotes(hl, execution, compact, *, current_only=False):
     else:
         state = "不可执行"
     prices = f" 买卖{bid}/{ask}" if book else ""
+    if current_only:
+        # AI price watches can follow different streams. An executable quote
+        # is not evidence that the last trade or the mark crossed a threshold.
+        if book and _age(hl, "book") is not None:
+            prices += " 中价" + _fmt(book.get("mid"))
+        if not _status(hl, "trade") and _age(hl, "trade") is not None:
+            prices += " 最新成交" + _fmt((hl.get("flow") or {}).get("last_px"))
     if not _status(hl, "mark"):
         prices += f" 标记{mark}"
     if "paper_best" in execution:
@@ -218,6 +225,20 @@ def _trends(hl, compact, *, hourly_at=None):
         paths = hl.get("rolling_paths", {})
         rolling = _series(paths.get(p, {}).get("change_pct") for p in ("1h", "4h"))
         line += f" ATR14占比1h/4h/12h={atr} 滚动1h/4h={rolling}"
+        if hourly_at is not None:
+            # Candles.trends uses five-minute samples and omits an entire
+            # rolling path if any of its closed constituents are missing.
+            ratios = []
+            for name in ("1h", "4h"):
+                path = paths.get(name, {})
+                ratio = _number(path.get("efficiency"))
+                valid = (
+                    _number(path.get("change_pct")) is not None
+                    and ratio is not None and 0 <= ratio <= 1
+                )
+                ratios.append(ratio * 100 if valid else None)
+            if any(r is not None for r in ratios):
+                line += " 同窗5m采样净位移占路程(不动记0)=" + _series(ratios, 1, signed=False)
     if _status(hl, "history") in ("断流", "过期"):
         line += " 历史源" + _status(hl, "history")
     if candles.get("history_conflicts"):
@@ -262,14 +283,29 @@ def _volumes(pair, now):
     return f"截至整分近/前15m量{_fmt(recent, 3)}/{_fmt(prior, 3)}BTC 倍数{_fmt(ratio, 3)}"
 
 
-def _structure(hl, now, *, volume_only=False):
+def _mark_position(hl, low, high):
+    mark = _number(hl.get("context", {}).get("mark"))
+    if (
+        not _status(hl, "mark")
+        and _age(hl, "mark") is not None
+        and mark is not None
+        and mark > 0
+        and low is not None
+        and high is not None
+        and 0 < low < high
+    ):
+        # Keep values outside [0,100] to show breaks beyond the closed range.
+        return (mark - low) * 100 / (high - low)
+
+
+def _structure(hl, now, *, focus=None):
     windows = hl.get("candles", {}).get("windows", {})
     pair = windows.get("15m", {}).get("rolling_volume")
     # Keep the rendering of historical, already frozen projections unchanged.
     if pair is None or type(now) is not int:
         return []
     short = ["已收量价"]
-    for name in (() if volume_only else ("5m", "15m")):
+    for name in (() if focus == "entry" else ("5m", "15m")):
         bar = _latest_bar(windows, name, now)
         if not bar:
             short.append(name + "缺")
@@ -290,28 +326,20 @@ def _structure(hl, now, *, volume_only=False):
                 rank = None
             background.append(f"分位{_fmt(rank, 1, unit='%')}(前{n}根)")
 
-    for name in ("4h", "12h"):
+    for name in (("1h", "4h", "12h") if focus else ("4h", "12h")):
         bar = _latest_bar(windows, name, now)
         if bar:
-            background.append(f"{name}低/高{_fmt(bar.get('low'))}/{_fmt(bar.get('high'))}")
+            low, high = _number(bar.get("low")), _number(bar.get("high"))
+            background.append(f"{name}低/高{_fmt(low)}/{_fmt(high)}")
+            if focus and name == "4h":
+                position = _mark_position(hl, low, high)
+                background.append(f"标记位置(低0高100){_fmt(position, 1, unit='%')}")
     day = _latest_bar(windows, "24h", now)
     if not day:
         background.append("UTC昨日日线缺")
     else:
         low, high = _number(day.get("low")), _number(day.get("high"))
-        mark = _number(hl.get("context", {}).get("mark"))
-        position = None
-        if (
-            not _status(hl, "mark")
-            and _age(hl, "mark") is not None
-            and mark is not None
-            and mark > 0
-            and low is not None
-            and high is not None
-            and 0 < low < high
-        ):
-            # Values outside [0,100] preserve breaks beyond yesterday's range.
-            position = (mark - low) * 100 / (high - low)
+        position = _mark_position(hl, low, high)
         background.append(
             f"UTC昨收{_fmt(day.get('close'))} 涨跌{_fmt(day.get('change_pct'), 2, signed=True, unit='%')}"
             f" 低/高{_fmt(low)}/{_fmt(high)} 标记位置(低0高100){_fmt(position, 1, unit='%')}"
@@ -405,7 +433,7 @@ def _hourly_path(hl, now):
 def _focused_market(snapshot, hl, bn, focus):
     now = snapshot["as_of_ms"]
     quotes = _quotes(hl, snapshot.get("execution", {}), False, current_only=True)
-    structure = _structure(hl, now, volume_only=focus == "entry")
+    structure = _structure(hl, now, focus=focus)
     flows = (hl.get("flow") or {}).get("seconds", {})
     fresh = not _status(hl, "trade") and _age(hl, "trade") is not None
     hour = flows.get("3600", {})

@@ -24,7 +24,10 @@ from fly.review.retention import _read as review_totals
 from fly.runtime.accounting import billing_fields
 from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
-from .decisions import _ACTIONS, _REASON, _WAKE, _bill, _costs, _management, _month, _projected, _text
+from .decisions import (
+    _ACTIONS, _REASON, _WAKE, _bill, _costs, _display_result, _management, _month, _projected,
+    _stale_execution, _text,
+)
 
 
 _PAGE = 20
@@ -50,7 +53,7 @@ class _Row:
     at: int
     trigger: str
     action: str
-    success: bool
+    success: bool | None
     reason: str
     result: str
     position: str | None = None
@@ -85,7 +88,7 @@ class _Row:
             yield "WAIT"
         elif self.action != "ERROR":
             yield "trades"
-        if not self.success:
+        if self.success is False:
             yield "issues"
 
     def render(self, *, detail=False):
@@ -278,7 +281,7 @@ class DecisionIndex:
             item = json.loads(raw)
             # A result, activation and a new request can share a single batch.
             if result := item.get("result"):
-                self._finish(db, batch, result)
+                self._finish(db, batch, _display_result(db, batch, result))
             if late := item.get("late_receipt"):
                 cid = late["command_id"]
                 self._bill(self._rows[cid], late)
@@ -353,6 +356,10 @@ class DecisionIndex:
         code = result.get("reason")
         fail = _REASON.get(code, "指令未通过校验")
         reason = _text(result.get("notes", {}).get("why")) or ("未记录判断依据" if success else fail)
+        if stale := _stale_execution(result):
+            # The model may have requested a trade, but there is no submitted
+            # order to link to a position. Keep billing and the verified intent.
+            action, success = "WAIT", None
         plan = side = leverage = None
         if action not in ("WAIT", "ERROR"):
             if version != self._config:
@@ -381,7 +388,7 @@ class DecisionIndex:
                 # can be cancelled before even its first fill. A flat WAIT,
                 # however, must never inherit the previous round's direction.
                 plan, side = self._plan
-        detail = _RESULTS[action] if success else fail
+        detail = _RESULTS[action] if success else stale or fail
         if success and action == "MANAGE":
             cmd = _command(db, batch, cid)
             if parts := _management(cmd):

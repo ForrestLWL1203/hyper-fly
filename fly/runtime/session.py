@@ -18,6 +18,8 @@ from fly.market.paper import _Decision, _observe
 from fly.market.reviews import priority
 from fly.model import MANUAL_ACTIONS, Config, Event, check, integer, validate_manual
 from fly.review.runtime import activate
+from fly.replay import load_json
+from fly.wake.scheduler import idle_account
 from . import continuation, performance, recovery, totals
 from .accounting import billing_fields
 from .risk_settings import risk_change
@@ -32,6 +34,7 @@ _CONTROL = dict(
     **MANUAL_ACTIONS,
 )
 _RESUME_WAIT_MS = 20_000
+_NEXT_BOOK_MS = 1_500
 
 # A malformed decision is rejected and recorded per request. Only service
 # failures should replace the dashboard's account-wide health indicator.
@@ -66,12 +69,10 @@ class _Group:
         self.facts.append((source, kind, payload, stamp))
 
 
-def _invalidated(d, state, records):
-    # An engine timer can emit GAP without a wire-level disconnect and
-    # without changing the account version. Recovery cannot revive that call.
-    return d.command["account_version"] != state.version or any(
-        row["kind"] == "GAP" and row["stream"] in ("Book", "Mark", "Trade") for row in records
-    )
+def _invalidation(d, state, records, batch):
+    if d.command["account_version"] != state.version:
+        return "STALE_REQUEST"
+    return d.observe_gap(state, records, batch)
 
 
 class LiveSession(Session):
@@ -153,6 +154,8 @@ class LiveSession(Session):
                 "STRATEGY_MISMATCH",
             )
         self.review = cp["runtime"].get("review", {}) if cp else {}
+        if cp and texts.style == cp["style"] and payload.get("strategy"):
+            texts = continuation.upgrade_seed(texts, trader, self.review)
         self.legacy_news = cp["runtime"].get("legacy_news") if cp else None
         self.totals = cp["runtime"].get("totals") if cp else None
         self.performance = cp["runtime"].get("performance") if cp else None
@@ -501,6 +504,11 @@ class LiveSession(Session):
             check(due > self.state.now, "SESSION_TIMER_STALLED")
             self._commit(_Group(due))
 
+    def _response_due(self):
+        if self.pending and self.pending.book_wait_until is not None:
+            return self.pending.book_wait_until
+        return super()._response_due()
+
     def _ready(self, now):
         hl = self.market.venues["hl"]
         return (
@@ -619,7 +627,9 @@ class LiveSession(Session):
             self.control_pending = action = None
         if not action and self._can_retry_control(now):
             action = self.control_pending
-        due = self._response_due() == now
+        due = self._response_due() == now or bool(
+            self.pending and self.pending.book_wait_until is not None and ready
+        )
         can_resume = (
             ready
             and not self.protection_only
@@ -711,8 +721,10 @@ class LiveSession(Session):
             self._update_cooldown(state, records)
             if self.pending:
                 d = self.pending
-                if not d.reason and d.outcome != "SUBMITTED" and _invalidated(d, state, records):
-                    d.reason = "STALE_REQUEST"
+                if not d.reason and d.outcome != "SUBMITTED":
+                    d.reason = _invalidation(d, state, records, batch)
+                    if not d.reason and d.market_gap and d.book_wait_until is not None:
+                        d.reason = "MARKET_GAP"
                 if d.reason or d.outcome == "SUBMITTED":
                     self._finish(records, group.conditions)
             self._exit_evidence(before, state, group.facts, records)
@@ -764,6 +776,8 @@ class LiveSession(Session):
             if self.control_pending or not (state.mode == "RUNNING" or state.manage_paused):
                 self.starting = self.deferred = False
                 self.alarm = None
+                self.watch.replace(dict(conditions=[]), self.feed.cursor)
+                self.scheduler.disarm()
             elif request and not self.stopping:
                 if self.pending:
                     self.pending.reason = "STALE_REQUEST"
@@ -789,12 +803,39 @@ class LiveSession(Session):
             newer = deepcopy(self.scheduler).observe(
                 observed, records, group.hits, conditions=group.conditions, external=external
             )
-            if newer or _invalidated(d, observed, records):
-                d.reason = "STALE_REQUEST"
+            d.reason = "STALE_REQUEST" if newer else _invalidation(d, observed, records, batch)
+            if d.reason:
                 return
+            # Peek only to decide whether to await a replacement quote. The
+            # one-shot gate still validates the original response on admission.
+            if idle_account(observed) and (d.market_gap or self.market.venues["hl"].book_used):
+                try:
+                    proposal = load_json(d.fixture["choice"]["message"]["content"])
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    proposal = None
+                if isinstance(proposal, dict) and proposal.get("action") == "OPEN":
+                    if d.market_gap:
+                        d.reason = "MARKET_GAP"
+                        return
+                    ttl = proposal.get("ttl_ms")
+                    hl = self.market.venues["hl"]
+                    if (d.book_wait_until is None and type(ttl) is int
+                            and "Book" not in observed.gaps and hl.fresh("book", now)
+                            and 0 <= now - hl.stamps["book"].at <= self.feed.stale_ms
+                            and observed.fresh("Mark") and hl.fresh("mark", now)):
+                        # A public trade can consume the displayed best level
+                        # between thinking and admission. Wait for new depth,
+                        # never extend either the AI's TTL or the model deadline.
+                        until = min(now + _NEXT_BOOK_MS, d.deadline - 1, d.at + ttl - 1)
+                        if until > now:
+                            d.book_wait_until = until
+                            return
             d.receive(self.recorder.gate, observed, self.market.snapshot(now), superseded=False)
             self._check_increase(d, records)
             if not d.reason:
+                if d.market_gap and d.command["action"] != "WAIT":
+                    d.reason = "MARKET_GAP"
+                    return
                 # The group remains open until a subsequent pulse. Physical
                 # expiry can win even when the event timestamp is still valid.
                 admission = max(now, self._clock()) if self._clock else now
@@ -827,6 +868,9 @@ class LiveSession(Session):
 
     def _dispatch(self, request):
         now = self.state.now
+        # The crossing is already captured. Even if the worker or HL is not
+        # ready yet, a second tick cannot consume the same decision twice.
+        self.watch.replace(dict(conditions=[]), self.feed.cursor)
         if self.protection_only or self._warming(now):
             self.starting = False
             self.deferred = True
@@ -875,7 +919,7 @@ class LiveSession(Session):
         )
         blank = dict(action="REPLY", command_id=None, valid_until_ms=None)
         d = _Decision(now, now + self.recorder.timeout_ms, blank, 0, [], False, {}, fixture={})
-        d.bind(self.state, self.feed.cursor, ticket)
+        d.bind(self.state, self.feed.cursor, ticket, market=self.market)
         self.pending = d
 
     def _account(self, d, now, cid):
@@ -892,7 +936,7 @@ class LiveSession(Session):
         if self.model != "mock" or self.supervised_model:
             # A completed response proves connectivity even if the decision
             # failed validation. Superseded work says nothing about recovery.
-            if d.reason not in ("STALE_REQUEST", "INTERRUPTED", "STALE_DECISION"):
+            if d.reason not in ("STALE_REQUEST", "INTERRUPTED", "STALE_DECISION", "MARKET_GAP"):
                 code = _CALL_ALERTS.get(d.reason)
                 self.call_alert = dict(code=code) if code else None
         question = getattr(self.recorder, "review_gate", None)
@@ -922,7 +966,7 @@ class LiveSession(Session):
             # this fallback through the usual scheduler.
             self.deferred = False
             self.alarm = (integer(self.state.now + self.policy.stall_ms), "RECOVERY")
-        elif d.reason in ("STALE_REQUEST", "STALE_EXECUTION", "STALE_DECISION"):
+        elif d.reason in ("STALE_REQUEST", "STALE_EXECUTION", "STALE_DECISION", "MARKET_GAP"):
             self.deferred = True
             self.alarm = None
         # Fee exceptions keep the normal recovery timer from Session.

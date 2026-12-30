@@ -11,14 +11,17 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from fly.dashboard import mapper
+from fly.dashboard.board import Board
 from fly.dashboard.decision_index import DecisionIndex
-from fly.dashboard.decisions import _record, _usage_totals, collect
+from fly.dashboard.decisions import _display_result, _record, _usage_totals, collect
 from fly.models.budget import Budget
 from fly.models.catalog import KEYS, load
 from fly.review import history
 from fly.runtime import paired
 from fly.runtime.log_archive import expand
-from fly.store import Store, _digest, _json, _unpack
+from fly.store import Store, _digest, _json, _pack, _unpack
+from tests.market.test_paper import gap, stream
 from tests.test_model_adapters import reply
 from tests.test_model_budget import bill, claim
 from tests.test_review_prompt import PRIOR
@@ -299,6 +302,118 @@ class DecisionFeedTests(TestCase):
                 self.assertIsNone(record["symbol"])
         self.assertNotIn("private.invalid", json.dumps(safe))
         self.assertNotIn("<img", json.dumps(safe))
+
+    def test_stale_quote_is_a_neutral_wait_with_only_verified_intent_and_no_ledger_changes(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            # Older pre-bind rejections can have no admitted action or notes.
+            left.worker.answer(error="STALE_EXECUTION")
+            right.worker.answer(
+                "OPEN", why="回踩后企稳", qty="0.01",
+                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"),
+            )
+            pair.pulse(T + 10)
+            # Accepted wire response, but the current quotes aged out before admission.
+            right._clock = lambda: T + right.feed.stale_ms + 1
+            pair.pulse(T + 11)
+            right._clock = None
+            for actor in (left, right):
+                self.assertEqual(actor.log["result"]["reason"], "STALE_EXECUTION")
+                self.assertEqual(actor.log["result"]["outcome"], "REJECTED")
+                self.assertFalse(actor.state.orders)
+            self.assertEqual(right.log["result"]["action"], "OPEN")
+            pair.close(T + 12)
+        for strategy in (SLOW, FAST):
+            page = self.refresh(strategy)
+            self.assertEqual(page["counts"], dict(all=1, WAIT=1, REVIEW=0, trades=0, issues=0))
+            self.assertEqual(self.index.page("WAIT")["rows"], page["rows"])
+            [row] = mapper.decisions(page, self.index)["rows"]
+            detail = mapper.decision(self.index.detail(row["id"]), {})
+            for item in (row, detail):
+                self.assertEqual(item["action"], "WAIT")
+                self.assertIsNone(item["success"])
+                self.assertNotIn("positionId", item)
+                self.assertNotIn("symbol", item)
+                self.assertEqual(item["tokens"], 0)
+            self.assertIn("行情未对齐或已过期，未执行", detail["result"])
+            self.assertEqual("原计划开仓" in detail["result"], strategy == FAST)
+            self.assertEqual(detail["reason"], "回踩后企稳" if strategy == FAST else "行情未对齐或已过期")
+            [legacy] = self.read(strategy)["decisions"]
+            self.assertEqual((legacy["action"], legacy["outcome"]), ("WAIT", "未执行"))
+            self.assertEqual(legacy["detail"], detail["result"])
+            self.assertEqual(self.index.usage(T)["count"], 1)
+            self.assertEqual(self.refresh(strategy), page)
+            # A fresh dashboard process reprojects even an unchanged old ledger
+            # and changes the SSE epoch so clients refetch the page.
+            before = Board(self.root, strategy=strategy)
+            version = before.get("status", {"view": "decisions"})["versions"]["decisions"]
+            after = Board(self.root, strategy=strategy)
+            self.assertNotEqual(after.get("status", {"view": "decisions"})["versions"]["decisions"], version)
+            self.assertEqual(after.get("decisions", {"kind": "WAIT"})["rows"], [row])
+            self.assertEqual(after.get("decision", {"id": row["id"]}), detail)
+
+    def test_gap_only_rejection_projects_both_old_and_explicit_reasons_as_wait(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            left.worker.answer(error="STALE_REQUEST")
+            right.worker.answer(error="MARKET_GAP")
+            pair.pulse(T + 10)
+            for row in stream(gap(10, "context")):
+                pair.add(row)
+            pair.pulse(T + 11)
+            self.assertEqual(left.log["result"]["reason"], "STALE_REQUEST")
+            self.assertEqual(right.log["result"]["reason"], "MARKET_GAP")
+            pair.close(T + 12)
+        for strategy in (SLOW, FAST):
+            page = self.refresh(strategy)
+            self.assertEqual(page["counts"], dict(all=1, WAIT=1, REVIEW=0, trades=0, issues=0))
+            [row] = self.index.page("WAIT")["rows"]
+            self.assertIsNone(row["success"])
+            self.assertIn("等待行情补齐", row["summary"])
+            detail = self.index.detail(row["id"])
+            self.assertNotIn("原计划", detail["result"])
+            [legacy] = self.read(strategy)["decisions"]
+            self.assertEqual((legacy["action"], legacy["outcome"]), ("WAIT", "未执行"))
+            self.assertEqual(legacy["detail"], detail["result"])
+
+    def test_old_gap_requires_positive_unmixed_evidence_in_the_result_batch(self):
+        previous = dict(outcome="REJECTED", reason="STALE_REQUEST", action=None)
+        with Store(self.root.parent / "events.sqlite") as store:
+            db = store.db
+            db.execute("INSERT INTO batches VALUES(1,1,'','','')")
+            statements = []
+            db.set_trace_callback(statements.append)
+            self.assertIs(_display_result(db, 1, previous), previous)
+            db.set_trace_callback(None)
+            self.assertEqual(len(statements), 1)
+            plan = db.execute("EXPLAIN QUERY PLAN " + statements[0]).fetchall()
+            self.assertTrue(any("SEARCH events" in row[3] and "batch=?" in row[3] for row in plan))
+            for i, stream_name in enumerate(("Book", "Trade", "Mark")):
+                packed = _pack(dict(kind="GAP", stream=stream_name))
+                db.execute("INSERT INTO events VALUES(1,?,'GAP',?)", (i, packed))
+                self.assertEqual(_display_result(db, 1, previous)["reason"], "MARKET_GAP")
+            self.assertEqual(previous["reason"], "STALE_REQUEST")
+            self.assertIs(_display_result(db, 2, previous), previous)
+            for other in (dict(previous, outcome="APPROVED"), dict(previous, reason="REPLY_TIMEOUT")):
+                self.assertIs(_display_result(db, 1, other), other)
+            for other in (dict(kind="GAP", stream="unknown"), dict(kind="FILL"), dict(kind="CONTROL")):
+                db.execute("INSERT OR REPLACE INTO events VALUES(1,3,?,?)", (other["kind"], _pack(other)))
+                self.assertIs(_display_result(db, 1, previous), previous)
+            db.rollback()
+
+    def test_other_stale_requests_do_not_assume_account_changes(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            for actor in pair.sessions.values():
+                actor.worker.answer(error="STALE_REQUEST")
+            pair.pulse(T + 10)
+            pair.pulse(T + 11)
+            pair.close(T + 12)
+        page = self.refresh()
+        self.assertEqual(page["counts"]["issues"], 1)
+        self.assertEqual(page["rows"][0]["summary"], "决策已被新状态或事件取代")
 
     def test_reviews_join_activated_style_and_exact_cost_without_provider_payload(self):
         def settle(pair, now):

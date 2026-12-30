@@ -51,10 +51,16 @@ def inspect_reply(item, choice, *, expired=False):
         return "NOT_ALLOWED", None
     if item.get("held") and obj.get("plan_state") not in ("valid", "invalid", "unknown"):
         return "MISSING_PLAN_STATE", None
-    if "next_min" not in obj and "default_minutes" in item:
-        obj["next_min"] = item["default_minutes"]
+    idle = item.get("idle_wait") if action == "WAIT" and not item.get("held") else None
+    timer = idle or item
+    if "next_min" not in obj and "default_minutes" in timer:
+        obj["next_min"] = timer["default_minutes"]
     delay = obj.get("next_min")
-    if type(delay) is not int or not item.get("min_minutes", 3) <= delay <= item.get(
+    # A legacy short WAIT is harmless; retain its watch and record the actual
+    # longer reservation. Never stretch the review window for a trade action.
+    if idle and type(delay) is int and item.get("min_minutes", 3) <= delay < idle["min_minutes"]:
+        obj["next_min"] = delay = idle["min_minutes"]
+    if type(delay) is not int or not timer.get("min_minutes", 3) <= delay <= timer.get(
         "max_minutes", 15
     ):
         return "INVALID_NEXT_MIN", None

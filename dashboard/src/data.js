@@ -8,6 +8,9 @@ export const price = v => v == null ? "—" : "$" + number(v, 2, 0);
 export const quantity = v => number(v, 5, 0);
 export const percent = v => v == null ? "—" : number(v, 2) + "%";
 export const seconds = ms => ms == null ? "—" : number(ms / 1000, 2) + " s";
+export const decisionOutcome = success => success === null
+  ? { label: "未执行", color: "muted" }
+  : success ? { label: "成功", color: "positive" } : { label: "失败", color: "negative" };
 export const direction = v => v === "LONG" ? "多" : v === "SHORT" ? "空" : "—";
 export const tone = v => v > 0 ? "positive" : v < 0 ? "negative" : "";
 export const orderType = v => ({ ALO: "Maker", IOC: "Taker" }[v] || v || "—");

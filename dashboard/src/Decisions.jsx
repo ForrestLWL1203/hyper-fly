@@ -1,11 +1,14 @@
 import React from "react";
 import {FiArrowUpRight,FiChevronRight} from "react-icons/fi";
 import {Action,Dialog,Side} from "./shared";
-import {number,seconds,stamp} from "./data";
+import {decisionOutcome,number,seconds,stamp} from "./data";
 import {useResource} from "./useBoard";
 
 const time=ms=>ms==null?"—":new Date(Number(ms)+8*3600000).getUTCFullYear()+"/"+stamp(ms,"full");
-const outcome=d=><b className={d.success?"positive":"negative"}>{d.success?"成功":"失败"}</b>;
+function outcome(d) {
+  const {label,color}=decisionOutcome(d.success);
+  return <b className={color}>{label}</b>;
+}
 
 export function Decisions({rows,show}){
   return <table className="main-grid logbook" aria-label="决策记录">

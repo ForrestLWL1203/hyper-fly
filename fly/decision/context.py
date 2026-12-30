@@ -16,6 +16,7 @@ from fly.precision import CONTEXT, decimal
 from fly.replay import load_json
 from fly.strategies import STRATEGIES
 from fly.wake import WakePolicy
+from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
 from .add_preview import preview
 from .ledger import _ACTION, _REASONS, can_cancel, order_refs, project
@@ -388,6 +389,11 @@ def freeze(
         }
         if focus:
             data["market_focus"] = focus
+            if idle_account(state):
+                data["idle_wait"] = dict(
+                    min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
+                    default_minutes=IDLE_WAIT.default_minutes,
+                )
         if calendar_view is not None and events is None:
             # In calendar-only sessions an empty window consumes no prompt tokens.
             data["news"] = []

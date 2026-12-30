@@ -11,7 +11,7 @@ import re
 import sqlite3
 
 from fly.decision.context import TRIGGERS
-from fly.decision.ledger import _REASONS
+from fly.decision.ledger import _ACTION, _REASONS
 from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
@@ -37,8 +37,9 @@ _WAKE = dict(
 _REASON = dict(
     _REASONS,
     REPLY_TIMEOUT="等待模型回复超时",
-    STALE_REQUEST="决策期间账户状态有变化",
-    STALE_EXECUTION="行情已失效",
+    STALE_REQUEST="决策已被新状态或事件取代",
+    STALE_EXECUTION="行情未对齐或已过期",
+    MARKET_GAP="行情中断，等待行情补齐",
     INTERRUPTED="运行中断",
     INPUT_LIMIT="超过输入上限",
     WRONG_ID="回复未通过快照编号校验",
@@ -56,6 +57,33 @@ _REASON = dict(
 )
 _ACTIONS = {"OPEN", "ADD", "REDUCE", "CLOSE", "WAIT", "CANCEL", "PROTECT", "MANAGE"}
 _REVIEWED = {"TRY": "已更新", "KEEP": "已保留", "REVERT": "已回退"}
+
+
+def _display_result(db, batch, result):
+    """Older engines reported quote gaps and account changes as STALE_REQUEST."""
+    if result.get("outcome") != "REJECTED" or result.get("reason") != "STALE_REQUEST":
+        return result
+    # Seek the result's batch via events(batch,ordinal). With no evidence or
+    # a mixed batch (e.g. a fill or control), keep the original rejection.
+    found = False
+    for kind, raw in db.execute("SELECT kind,payload FROM events WHERE batch=?", (batch,)):
+        if kind != "GAP":
+            return result
+        event = _unpack(raw)
+        if event.get("kind") != "GAP" or event.get("stream") not in ("Book", "Mark", "Trade"):
+            return result
+        found = True
+    return dict(result, reason="MARKET_GAP") if found else result
+
+
+def _stale_execution(result):
+    """Only a verified quote veto is a neutral wait. Never infer a missing action."""
+    code = result.get("reason")
+    if result.get("outcome") != "REJECTED" or code not in ("STALE_EXECUTION", "MARKET_GAP"):
+        return None
+    action = result.get("action")
+    prior = f"原计划{_ACTION[action]}。" if action in _ACTIONS else ""
+    return prior + _REASON[code] + "，未执行。"
 
 
 def _text(value, limit=240):
@@ -426,6 +454,10 @@ def _decision(cid, frame, state, locate, result, late, costs):
         latency=result.get("delay_ms") if code != "INTERRUPTED" else None,
         nextMin=result.get("next_min"),
     )
+    if stale := _stale_execution(result):
+        row.update(action="WAIT", outcome="未执行", detail=stale)
+        _bill(row, {"model": frame["model"], **result, **late}, costs)
+        return row
     cmd = json.loads(state.identities.get("command/" + cid, "{}"))
     status = _orders(row, cmd, *locate(row, cmd, frame))
     details = [row["detail"]] if row["detail"] else []
@@ -456,13 +488,13 @@ def collect(store, cp, out, *, state=None):
         state = store.state
     locate = _by_plan(state, store.db)
     frames, results, late, applied, styles = {}, {}, {}, {}, {}
-    for _, entry in store.decision_log():
+    for batch, entry in store.decision_log():
         if item := entry.get("review_applied"):
             applied["review-" + item["id"]] = item
         if receipt := entry.get("late_receipt"):
             late[receipt["command_id"]] = receipt
         if result := entry.get("result"):
-            results[result["command_id"]] = result
+            results[result["command_id"]] = _display_result(store.db, batch, result)
         if cid := entry.get("request_id"):
             frame = entry["frame"]
             if (
