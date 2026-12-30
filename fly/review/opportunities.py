@@ -26,7 +26,12 @@ def _watch_sample(watch):
     for item in watch[:2]:
         if not isinstance(item, dict) or not {"metric", "operator", "value"} <= item.keys():
             return None
-        sample.append(f"{item.get('venue', 'hl')}.{item['metric']}{item['operator']}{item['value']}")
+        hint = f"{item.get('venue', 'hl')}.{item['metric']}{item['operator']}{item['value']}"
+        if item.get("then"):
+            hint += "→" + "→".join(item["then"])
+        if item.get("direction") in ("LONG", "SHORT"):
+            hint += " " + item["direction"]
+        sample.append(hint)
     return sample
 
 

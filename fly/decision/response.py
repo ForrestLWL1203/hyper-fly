@@ -31,6 +31,20 @@ def output_limit(
     return max(space, 0)
 
 
+def effective_ttl_ms(item, proposal):
+    """Resolve command authorization from the frozen snapshot, never from receipt time."""
+    cap = item.get("default_ttl_ms") if item.get("strategy") else None
+    ttl = proposal.get("ttl_ms", cap)
+    if type(ttl) is not int or ttl <= 0:
+        return None
+    if cap is None:
+        # Legacy requests require an explicit TTL and never advertised a cap.
+        return ttl
+    if type(cap) is not int or not 0 < cap < 2**63 or ttl >= 2**63:
+        return None
+    return min(ttl, cap)
+
+
 def inspect_reply(item, choice, *, expired=False):
     """Reject truncation even if its prefix looks valid. No fallback decision."""
     if expired:
@@ -71,8 +85,11 @@ def inspect_reply(item, choice, *, expired=False):
         required.append("invalid_if")
     if any(not isinstance(obj.get(k), str) or not obj[k].strip() for k in required):
         return "MISSING_TEXT", None
-    if action != "WAIT" and (type(obj.get("ttl_ms")) is not int or obj["ttl_ms"] <= 0):
-        return "MISSING_TTL", None
+    if action != "WAIT":
+        ttl = effective_ttl_ms(item, obj)
+        if ttl is None:
+            return "MISSING_TTL", None
+        obj["ttl_ms"] = ttl
     if action == "CANCEL" and not obj.get("order_id"):
         return "MISSING_ORDER", None
     if action == "PROTECT":

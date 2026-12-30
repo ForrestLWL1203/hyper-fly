@@ -25,8 +25,8 @@ from fly.runtime.accounting import billing_fields
 from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
 from .decisions import (
-    _ACTIONS, _REASON, _WAKE, _bill, _costs, _display_result, _management, _month, _projected,
-    _stale_execution, _text,
+    _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
+    _month, _projected, _stale_execution, _text, _wake_detail,
 )
 
 
@@ -167,6 +167,7 @@ class DecisionIndex:
         self._config, self._leverage = 0, None
         self._started = 0
         self._pending = None
+        self._deferred = None
         self._adjustments = {}
         self._plan = (None, None)
         self._rows = {}
@@ -300,7 +301,7 @@ class DecisionIndex:
                     and cid == "d-" + frame["snapshot_hash"],
                     "WRONG_DASHBOARD_SESSION",
                 )
-                trigger = "、".join(dict.fromkeys(_WAKE.get(k, "行情复核") for k in wake["reasons"]))
+                trigger, touch = _display_wake(batch, item, self._deferred)
                 self._pending = (
                     cid,
                     wake["at_ms"],
@@ -308,7 +309,10 @@ class DecisionIndex:
                     frame["held"],
                     item["model"],
                     frame["config_version"],
+                    touch,
+                    not frame["held"] and bool(frame.get("idle_wait")),
                 )
+            self._deferred = _deferred_wake(batch, item)
             self._batch, self._chain = batch, chain
         check(
             (self._pending and self._pending[0]) == (cp.get("in_flight") or {}).get("command_id"),
@@ -339,7 +343,7 @@ class DecisionIndex:
 
     def _finish(self, db, batch, result):
         check(self._pending, "MISSING_DASHBOARD_REQUEST")
-        cid, at, trigger, held, model, version = self._pending
+        cid, at, trigger, held, model, version, touch, idle = self._pending
         self._pending = None
         check(
             result["command_id"] == cid == "d-" + result["snapshot_id"]
@@ -395,6 +399,7 @@ class DecisionIndex:
                 detail = f"已受理调仓指令（{parts}）。"
             if cmd.get("replace") or (cmd.get("cancel") and (cmd.get("add") or cmd.get("reduce"))):
                 self._adjustments[cid] = batch
+        detail += _wake_detail(touch, idle, result)
         row = _Row(
             cid,
             at,

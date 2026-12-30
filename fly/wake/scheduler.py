@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 
 from fly.market.model import canonical, digest
-from fly.market.reviews import MARKET_SHOCKS, priority
+from fly.market.reviews import MARKET_SHOCKS, PRICE_METRICS, idle_price, priority
 from fly.model import check, identifier, integer, keys
 from fly.precision import decimal, positive
 from fly.replay import load_json
@@ -19,7 +19,6 @@ _IOC_RESULTS = ("EXIT_INCOMPLETE", "ENTRY_MISSED")
 _EXIT_GAPS = (5_000, 30_000, 3 * MINUTE)
 _ENTRY_GAPS = (30_000, 3 * MINUTE, 3 * MINUTE)
 _TARGET_ACK_MS = 1_000
-PRICE_METRICS = frozenset(("price", "mid", "mark"))
 
 
 def idle_account(state):
@@ -108,8 +107,14 @@ class WakePolicy:
 IDLE_WAIT = WakePolicy(min_minutes=15, default_minutes=30, max_minutes=60)
 
 
-def _level(hit):
-    return (hit["venue"], hit["metric"], hit["operator"], decimal(hit["threshold"]))
+def _still_met(hit, market, now):
+    # A cooldown is a local observation window. No cached or stale price can
+    # turn a transient crossing into a new request at its end.
+    value = market.venues["hl"].metric(hit["metric"], now) if market is not None else None
+    if value is None:
+        return False
+    level = decimal(hit["threshold"])
+    return value >= level if hit["operator"] == ">=" else value <= level
 
 
 class WakeScheduler:
@@ -126,7 +131,8 @@ class WakeScheduler:
         self._now = self._cursor = 0
         self._scheduled = None
         self.idle_wait = False
-        self._recent_levels = {}
+        self._price_review = False
+        self._price_until = 0
         self._conditions = {}
         self._earliest = 0
         self._jump = None
@@ -147,10 +153,8 @@ class WakeScheduler:
             cursor=self._cursor,
             scheduled=self._scheduled,
             **({"idle_wait": True} if self.idle_wait else {}),
-            **({"recent_levels": [
-                [venue, metric, op, format(px, "f"), at]
-                for (venue, metric, op, px), at in self._recent_levels.items()
-            ]} if self._recent_levels else {}),
+            **({"price_review": True} if self._price_review else {}),
+            **({"price_until": self._price_until} if self._price_until else {}),
             earliest=self._earliest,
             conditions=load_json(canonical(conditions)),
             jump=list(self._jump) if self._jump else None,
@@ -167,7 +171,7 @@ class WakeScheduler:
             data,
             "version policy orders now cursor scheduled earliest conditions jump after_cancel external_seen",
             # Accept and discard the retired strategy alert windows on restore.
-            "reference_only ioc entry shock position_window idle_wait recent_levels",
+            "reference_only ioc entry shock position_window idle_wait recent_levels price_review price_until",
         )
         check(integer(data["version"]) == 1, "INVALID_WAKE_VERSION")
         result = cls(WakePolicy.parse(data["policy"]))
@@ -198,10 +202,24 @@ class WakeScheduler:
         result.idle_wait = data.get("idle_wait", False)
         check(type(result.idle_wait) is bool and (not result.idle_wait or result._scheduled),
               "INVALID_WAKE_STATE")
+        result._price_review = data.get("price_review", False)
+        result._price_until = integer(data.get("price_until", 0))
+        check(type(result._price_review) is bool and not (result._price_review and result.idle_wait)
+              and result._price_until <= result._now + IDLE_WAIT.min_minutes * MINUTE,
+              "INVALID_WAKE_STATE")
+        # Older checkpoints keyed the short debounce by exact price. Migrate
+        # an armed WAIT from the original response time, not the restart time.
         for venue, metric, op, value, at in data.get("recent_levels", []):
             check(venue in ("hl", "binance") and metric in PRICE_METRICS and op in (">=", "<=")
                   and integer(at) <= result._now, "INVALID_WAKE_CONDITION")
-            result._recent_levels[venue, metric, op, decimal(value)] = at
+            decimal(value)
+            if venue != "hl":
+                continue
+            if result.idle_wait:
+                origin = result._earliest - result.policy.min_minutes * MINUTE
+                result._price_until = max(result._price_until, origin + IDLE_WAIT.min_minutes * MINUTE)
+            elif result._scheduled is None:
+                result._price_review = True
         jump = data["jump"]
         if jump is not None:
             check(isinstance(jump, list) and len(jump) == 2 and type(jump[0]) is bool, "INVALID_JUMP")
@@ -238,21 +256,28 @@ class WakeScheduler:
                 key: hit for key, hit in result._conditions.items()
                 if hit.get("metric") in allowed_metrics
             }
+        if result.idle_wait:
+            result._conditions = {
+                key: hit for key, hit in result._conditions.items()
+                if key[0] == "decision" and hit.get("metric") and idle_price(hit)
+            }
+            check(not result._conditions or result._price_until > result._now, "INVALID_WAKE_STATE")
         return result
 
     def _advance(self, now):
         if now != self._now:
             self._external_seen.clear()
             self._now = now
-            if self._recent_levels:
-                self._recent_levels = {
-                    key: at for key, at in self._recent_levels.items()
-                    if now - at < self.policy.min_minutes * MINUTE
-                }
 
     @property
     def fill_review_pending(self):
         return self._entry is not None or self.orders.reduction_due_ms is not None
+
+    @property
+    def next_review_ms(self):
+        # A local price recheck can be discarded. Only the actual reservation
+        # can replace an upcoming calendar reminder while flat.
+        return self._scheduled if self.idle_wait else self.next_due_ms
 
     @property
     def next_due_ms(self):
@@ -262,7 +287,7 @@ class WakeScheduler:
         if self._ioc and self._ioc.pending:
             times.append(self._ioc.due)
         if self._conditions:
-            times.append(self._earliest)
+            times.append(self._price_until if self.idle_wait else self._earliest)
         return min((t for t in times if t is not None), default=None)
 
     def arm(self, now, *, next_min=_DEFAULT, after_cancel=None, idle_wait=False):
@@ -277,6 +302,14 @@ class WakeScheduler:
         self._reference_only = False
         self._advance(now)
         self._earliest = now + self.policy.min_minutes * MINUTE
+        # Start at the accepted reply, not the original crossing. Changing
+        # side, price or metric cannot create another fast slot. An unrelated
+        # calendar review must neither reset nor prolong the active cooldown.
+        if idle_wait and self._price_review:
+            self._price_until = now + IDLE_WAIT.min_minutes * MINUTE
+        elif not idle_wait or self._price_until <= now:
+            self._price_until = 0
+        self._price_review = False
         # The reply supersedes only model watches. An independent stream may
         # have crossed its threshold while that reply was in flight.
         self._conditions = {k: v for k, v in self._conditions.items() if k[0] != "decision"}
@@ -288,7 +321,8 @@ class WakeScheduler:
         self._scheduled = None
         self.idle_wait = False
         self._conditions.clear()
-        self._recent_levels.clear()
+        self._price_review = False
+        self._price_until = 0
 
     def _confirmed(self, state):
         # This opt-in review survives later reservations. An in-flight fill
@@ -334,7 +368,7 @@ class WakeScheduler:
         self._ioc = _IocWindow(owner, now, level, close)
         return feedback
 
-    def observe(self, state, records, hits=(), *, conditions=(), external=()):
+    def observe(self, state, records, hits=(), *, conditions=(), external=(), market=None):
         """Group urgent market edges and order events into one review request."""
         now = state.now
         check(integer(now) >= self._now, "WAKE_CLOCK_REVERSED")
@@ -411,16 +445,15 @@ class WakeScheduler:
                     events.append(deepcopy(item))
 
         due = self._scheduled is not None and now >= self._scheduled
-        # Only AI-authored price edges may interrupt an idle WAIT immediately.
-        # The first touch consumes the reservation. Re-arming the same price in
-        # a choppy market preserves evidence but coalesces repeated crossings.
-        levels = []
-        if self.idle_wait and self._conditions and idle_account(state):
-            levels = [_level(hit) for (scope, _), hit in self._conditions.items()
-                      if scope == "decision" and hit.get("metric") in PRICE_METRICS]
-        condition_due = self._conditions and (
-            now >= self._earliest or any(key not in self._recent_levels for key in levels)
-        )
+        idle = self.idle_wait and idle_account(state)
+        if self.idle_wait and self._conditions:
+            self._conditions = {
+                key: hit for key, hit in self._conditions.items()
+                if idle and key[0] == "decision" and idle_price(hit)
+                and (now < self._price_until or hit["recv_ms"] >= self._price_until
+                     or _still_met(hit, market, now))
+            }
+        condition_due = self._conditions and now >= (self._price_until if idle else self._earliest)
         waking = bool(events or due or condition_due)
         if missed or self._ioc:
             cut = self.orders.reduction_due_ms
@@ -434,9 +467,10 @@ class WakeScheduler:
         urgent = bool(events)
         if not (urgent or due or condition_due):
             return None
-        events.extend(self._conditions.values())
-        for key in levels:
-            self._recent_levels[key] = now
+        if not idle or condition_due:
+            events.extend(self._conditions.values())
+        if idle and condition_due:
+            self._price_review = True
         self._conditions.clear()
         if due:
             events.append(dict(reason="SCHEDULED", at_ms=self._scheduled))

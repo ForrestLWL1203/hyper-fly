@@ -24,6 +24,48 @@ _SECRET = re.compile(
     r"(?<![a-z0-9])sk-[\w-]{12,}|AIza[\w-]{20,}|\bbearer\s+\S+|-----BEGIN [^-]*PRIVATE KEY", re.I
 )
 _ERRORS = {"EMPTY", "TRUNCATED", "WRONG_ID", "NOT_ALLOWED", "NOT_COMPLETE", "SINGLE_ENTRY_REQUIRED"}
+# Wire validators can reject multiple shapes for the same reason. Only these
+# fixed labels may cross into billing, logs and the next trading decision.
+_REPLY_ERRORS = {
+    "NOT_JSON": "REPLY_JSON",
+    "INVALID_FIELDS": "REPLY_FIELDS",
+    "UNKNOWN_FIELD": "REPLY_FIELDS",
+    "MISSING_PLAN_STATE": "REPLY_PLAN_STATE",
+    "INVALID_NEXT_MIN": "REPLY_SCHEDULE",
+    "MISSING_TEXT": "REPLY_TEXT",
+    "INVALID_TEXT": "REPLY_TEXT",
+    "MISSING_TTL": "REPLY_TTL",
+    "MISSING_ORDER": "REPLY_ORDER",
+    "MISSING_OPEN": "REPLY_ORDER",
+    "MISSING_LEG": "REPLY_ORDER",
+    "MISSING_LEG_FIELDS": "REPLY_ORDER",
+    "MISSING_FIELD": "REPLY_ORDER",
+    "INVALID_ORDER": "REPLY_ORDER",
+    "INVALID_INTEGER": "REPLY_ORDER",
+    "INVALID_EXECUTION": "REPLY_ORDER",
+    "INVALID_IOC_EXPIRY": "REPLY_ORDER",
+    "INVALID_TAKE_PROFIT": "REPLY_ORDER",
+    "INVALID_PRICE": "REPLY_SIZE_PRICE",
+    "INVALID_SIZE": "REPLY_SIZE_PRICE",
+    "MUST_BE_POSITIVE": "REPLY_SIZE_PRICE",
+    "INVALID_WATCH": "REPLY_WATCH",
+    "INVALID_CANCEL_WATCH": "REPLY_WATCH",
+    "MISSING_STOP": "REPLY_STOP",
+    "INVALID_STOP": "REPLY_STOP",
+    "MISSING_RISK": "REPLY_RISK",
+    "INVALID_RISK": "REPLY_RISK",
+    "INVALID_MIN_PROFIT": "REPLY_RISK",
+    "EMPTY_PLAN": "REPLY_MANAGE",
+    "INVALID_LEGS": "REPLY_MANAGE",
+    "EXPECTED_OBJECT": "REPLY_MANAGE",
+    "INVALID_TRIM": "REPLY_MANAGE",
+    "INVALID_REPLACEMENT": "REPLY_MANAGE",
+    "DUPLICATE_ORDER": "REPLY_MANAGE",
+    "ADD_REQUIRED": "REPLY_MANAGE",
+    "INVALID_RANGE": "REPLY_RANGE",
+    "INVALID_RANGE_MODE": "REPLY_RANGE",
+    "INVALID_RANGE_TARGET": "REPLY_RANGE",
+}
 
 
 def utc_ms():
@@ -184,6 +226,40 @@ def _isolated_format_error(code, item, choice, secrets):
     )
 
 
+def _diagnose_rejection(code, text, secrets):
+    """Describe a rejected reply without repairing it, keeping it or allowing a retry."""
+    if _sensitive(text, secrets) or _UNSAFE.search(text):
+        return "INVALID_REPLY"
+    try:
+        obj = load_json(text)
+        raw = canonical(obj)
+    except (ValueError, RecursionError) as error:
+        # The strict loader also rejects unquoted decimals. Its exception
+        # includes provider text, so never forward the exception itself.
+        # On malformed input we cannot inspect decoded values. Do not
+        # classify possible escaped ASCII credentials as a plain format error.
+        if code != "NOT_JSON" or r"\u00" in text:
+            return "INVALID_REPLY"
+        if str(error).startswith("DECIMAL_STRING_REQUIRED:"):
+            return "REPLY_SIZE_PRICE"
+        return "REPLY_JSON"
+    if _sensitive(raw, secrets) or _UNSAFE.search(raw) or not isinstance(obj, dict):
+        return "INVALID_REPLY"
+    if code == "INVALID_TEXT" and any(
+        isinstance(obj.get(k), str) and len(obj[k]) > 240 for k in ("why", "review", "invalid_if")
+    ):
+        return "REPLY_TEXT_LIMIT"
+    if code == "MISSING_LEG":
+        legs = obj.get("legs", [obj])
+        if isinstance(legs, list) and any(
+            isinstance(leg, dict) and k in leg and not isinstance(leg[k], str)
+            for leg in legs
+            for k in ("qty", "limit_px")
+        ):
+            return "REPLY_SIZE_PRICE"
+    return _REPLY_ERRORS[code]
+
+
 def _interpret(item, choice, usage, latency, secrets):
     if choice is None:
         return "INVALID_RESPONSE", None
@@ -214,6 +290,13 @@ def _interpret(item, choice, usage, latency, secrets):
             and _isolated_format_error(code, item, choice, secrets)
         ):
             return code, None
+        if (
+            code in _REPLY_ERRORS
+            and usage is not None
+            and item.get("strategy") in STRATEGIES
+            and item.get("execution_plan") == 1
+        ):
+            return _diagnose_rejection(code, choice["message"]["content"], secrets), None
         return (code if code in _ERRORS else "INVALID_REPLY"), None
     # Scan decoded content too, so an escaped credential cannot reach the paper ledger.
     try:

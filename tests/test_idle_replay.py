@@ -58,6 +58,17 @@ class IdleReplayTests(TestCase):
             self.assertFalse(store.state.fills)
         return report
 
+    def test_ordered_price_confirmation_survives_partial_replay(self):
+        condition = dict(metric="mark", operator=">=", value="49100", then=["49000"], direction="SHORT")
+        for session in (False, True):
+            with self.subTest(session=session):
+                result = self.drive(reply(0, watch=[condition]), mark(30, "49100"), mark(40, "49060"),
+                                    mark(50, "48979"), book(50, "48978", "48980"), clock(51),
+                                    session=session, resume=4)
+                hit, = [w for w in result["wakeups"] if "watch" in w["reasons"]]
+                self.assertEqual(hit["at_ms"], T + 50)
+                self.assertEqual(hit["observations"][0]["path"], ["49100", "49000"])
+
     def test_recovered_quotes_cannot_authorize_a_pre_gap_open(self):
         for session in (False, True):
             for delay, events in (

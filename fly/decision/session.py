@@ -145,7 +145,7 @@ class Session:
         )
         return self.calendar.poll(
             now, exposed=exposed or self.pending is not None or self.scheduler.idle_wait,
-            next_review_ms=self.scheduler.next_due_ms
+            next_review_ms=self.scheduler.next_review_ms
         )
 
     def _update_cooldown(self, state, records):
@@ -458,7 +458,7 @@ class Session:
         # Stalls and fills can wake even without a market edge.
         observed, changes = engine.step_group(self.state, batch)
         newer = deepcopy(self.scheduler).observe(
-            observed, changes, hits, conditions=conditions, external=external
+            observed, changes, hits, conditions=conditions, external=external, market=self.market
         )
         if newer:
             d.reason = "STALE_REQUEST"
@@ -569,7 +569,7 @@ class Session:
                 if "style" in switch:
                     self.recorder.texts = Texts(self.recorder.texts.system, switch["style"])
             request = self.scheduler.observe(
-                state, records, hits, conditions=conditions, external=external
+                state, records, hits, conditions=conditions, external=external, market=self.market
             )
             if request:
                 if self.pending:

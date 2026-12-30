@@ -112,7 +112,17 @@ def _contract(f):
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
     focus = f.get("market_focus")
-    if focus:
+    if focus and (f.get("idle_wait") or {}).get("price_path") == 1:
+        watch = (
+            "空仓无单WAIT可给watch数组(≤64项，任一完整命中才提前复核，不下单)。"
+            '仅HL，例{"metric":"price","operator":">=","value":"100","then":["98"],"direction":"SHORT"}。'
+            "metric选price最新成交/mark标记/mid中价，direction为候选LONG/SHORT。"
+            "触价即可决断省略then。需冲高回落(>=再<=)或回踩收回(<=再>=)用then，1～2个价格串依次反向触达，勿拆项。"
+            "已满足的起点须先离开。首次满足立即复核，触价仍WAIT后15分钟内换价换向也不再唤醒。next_min为最晚复查。"
+            "开仓后关键条件命中仅提前复核，"
+            f"距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单"
+        )
+    elif focus:
         watch = ("可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}。"
                  "仅支持" + "/".join(sorted(STRATEGY_WATCH_METRICS))
                  + "。price为最新成交，venue_spread_bps=(HL中价/币安中价-1)×10000。")
@@ -134,7 +144,12 @@ def _contract(f):
         f"{action_label}{'/'.join(actions)}，勿加字段。{p['deadline_ms'] - f['now']}ms内答复",
         watch,
     ]
-    if len(actions) > 1:
+    if len(actions) > 1 and "default_ttl_ms" in p:
+        parts.append(
+            f"省略顶层ttl_ms，程序从本轮快照起给指令最多{p['default_ttl_ms']}ms有效期，包含思考和下单延迟。"
+            "仅需主动缩短时填更短的正整数。挂单存续用rest_ttl_ms，时间均为整数"
+        )
+    elif len(actions) > 1:
         parts.append(f"非WAIT必给ttl_ms(从快照{f['now']}算，交易须长于推理及下单延迟)，时间均整数")
     if f.get("shock"):
         parts.append(
@@ -157,7 +172,12 @@ def _contract(f):
         parts.append(
             holding + "plan_state仅记录判断，WAIT不主动撤单。why写关键证据与反证，WAIT用review说明改变判断的条件"
         )
-        if p.get("entry_reference"):
+        if "default_ttl_ms" in p:
+            parts.append(
+                "所有持仓动作都给plan_state，值为valid、invalid或unknown。仅WAIT给review。"
+                "原basis_tf和horizon_min只读，勿输出开仓字段或因到时、缩量就离场，勿借长周期扛单"
+            )
+        elif p.get("entry_reference"):
             parts.append(
                 "basis_tf为开仓依据周期，horizon_min为首成起预计持有分钟。勿仅因缩量或到时离场，勿借长周期扛单"
             )
@@ -340,6 +360,11 @@ def _contract(f):
         parts.append(
             "CLOSE总量须等于净仓绝对值，盈亏均可。仅单笔非替换CLOSE IOC同时撤冲突单并按抵达时实仓只减，可能未全成"
         )
+        if "default_ttl_ms" in p:
+            parts.append(
+                "立即全平在通用字段外只加execution=IOC、qty、limit_px，减仓改用REDUCE并减少qty。"
+                "不传方向、plan、杠杆、止损或rest_ttl_ms。用十进制字符串填价格和数量"
+            )
     if any(a in ("OPEN", "ADD", "REDUCE", "CLOSE") for a in actions):
         parts.append(
             ("买卖" if protected else "交易")
@@ -435,6 +460,8 @@ def _body(f, short_id, mode):
         lines.append("上次已处理 " + _note(f["prior"]))
     elif not ledger["changes"]:
         lines.append("无上轮")
+    if f.get("recheck_entry"):
+        lines.append("先裁决命中方向与上轮review：已满足且净空间足够就OPEN；仍WAIT须在why写原方向及具体反证或缺口，勿只分析反向、无故挪价或追加确认。")
     if f["opening"]:
         lines.append("原开仓依据 " + _note(f["opening"]["notes"]))
     elif f["held"]:
@@ -515,6 +542,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         min_minutes=f["policy"]["min_minutes"],
         max_minutes=f["policy"]["max_minutes"],
         **({"idle_wait": f["idle_wait"]} if "idle_wait" in f else {}),
+        **({"default_ttl_ms": ttl} if (ttl := f.get("protocol", {}).get("default_ttl_ms")) else {}),
         **(
             dict(
                 default_minutes=f["policy"]["default_minutes"],

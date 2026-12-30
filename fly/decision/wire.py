@@ -2,9 +2,9 @@
 
 import re
 
-from fly.market.reviews import STRATEGY_WATCH_METRICS, validate_watch
+from fly.market.reviews import STRATEGY_WATCH_METRICS, idle_price, validate_watch
 from fly.model import MANAGEMENT_FIELDS, check, validate_management
-from fly.precision import positive
+from fly.precision import decimal, positive
 from fly.strategies import STRATEGIES
 from .response import inspect_reply
 from .ranges import validate_range
@@ -99,14 +99,14 @@ def _trade_fields(obj, allowed, item):
             _fields(leg["on_expiry"], {"action", "limit_px", "until_ms"})
 
 
-def _watch(conditions):
+def _watch(conditions, *, idle):
     check(isinstance(conditions, list), "INVALID_WATCH")
     for i, condition in enumerate(conditions, 1):
         check(isinstance(condition, dict) and "id" not in condition, "INVALID_WATCH")
         condition["id"] = f"w{i}"
     try:
         # The caller owns the lifetime. The wire format has no watch deadline.
-        validate_watch({"conditions": conditions}, now=0)
+        validate_watch({"conditions": conditions}, now=0, idle=idle)
     except (ValueError, TypeError):
         raise ValueError("INVALID_WATCH") from None
 
@@ -171,8 +171,12 @@ def decode(choice, item) -> dict:
                 len(text) <= 240 and text.isprintable() and not _UNSAFE.search(text), "INVALID_TEXT"
             )
     if "watch" in obj:
-        _watch(obj["watch"])
-        if item.get("strategy"):
+        idle = bool(action == "WAIT" and not item.get("held")
+                    and (item.get("idle_wait") or {}).get("price_path") == 1)
+        _watch(obj["watch"], idle=idle)
+        if idle:
+            obj["watch"] = [w for w in obj["watch"] if idle_price(w) and decimal(w["value"]) > 0]
+        elif item.get("strategy"):
             # A removed optional reminder cannot invalidate a protective exit.
             # Never reinterpret a one-minute threshold as a five-minute one.
             obj["watch"] = [w for w in obj["watch"] if w["metric"] in STRATEGY_WATCH_METRICS]

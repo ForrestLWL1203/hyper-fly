@@ -11,6 +11,7 @@ from fly.decision.context import Texts
 from fly.decision.limits import Limits
 from fly.decision.protocol import DEFAULT_TIMEOUT_MS, aligned
 from fly.decision.recorder import Recorder
+from fly.decision.response import effective_ttl_ms
 from fly.decision.scenario import Scenario
 from fly.decision.session import Session
 from fly.market.core import Market
@@ -203,6 +204,7 @@ class LiveSession(Session):
         self.starting = True
         self.deferred = False
         self._resume_reason = "RECOVERY"
+        self._quote_wake = None
         self.closing = self.failed = False
         self.paused_until = 0
         self._now = start_ms
@@ -259,6 +261,9 @@ class LiveSession(Session):
         self.market.seq = self.feed.cursor = integer(cp["cursor"])
         self.orphan = cp["in_flight"]
         for _, entry in self.store.decision_log(after_batch=self.recorder.previous.batch):
+            # The original deferred cut already recorded this observation.
+            if "quote_wake_ms" in entry:
+                continue
             for key in ("wake", "deferred", "suppressed"):
                 if key in entry:
                     self._remember(entry[key])
@@ -643,7 +648,7 @@ class LiveSession(Session):
             and not self._fenced
         )
         external = self._calendar_poll(now)
-        if can_resume:
+        if can_resume and self._quote_wake is None:
             external.append(dict(reason="STARTUP" if self.starting else self._resume_reason, at_ms=now))
         if self.alarm and self.alarm[0] == now:
             external.append(dict(reason=self.alarm[1], at_ms=now))
@@ -658,6 +663,7 @@ class LiveSession(Session):
 
         if not (
             first
+            or can_resume
             or risk_ready
             or group.revoke_increases
             or action
@@ -764,8 +770,20 @@ class LiveSession(Session):
                 # order is no longer resting, so no fill-stall alarm will fire.
                 external.append(dict(reason="RECOVERY", at_ms=now))
             request = self.scheduler.observe(
-                state, records, group.hits, conditions=group.conditions, external=external
+                state, records, group.hits, conditions=group.conditions, external=external,
+                market=self.market,
             )
+            if self._quote_wake is not None and (request or can_resume):
+                delayed, self._quote_wake = self._quote_wake, None
+                if request:
+                    # A newer fill, control or calendar event takes precedence.
+                    self._remember(delayed)
+                else:
+                    # The scheduler already consumed this reservation. Keep its
+                    # observations but capture a completely fresh decision frame.
+                    self.log["quote_wake_ms"] = delayed["at_ms"]
+                    request = dict(delayed, at_ms=now, account_version=state.version,
+                                   config_version=state.config_version)
             if (not request and self.scheduler.fill_review_pending
                     and self.log.get("result", {}).get("reason") == "STALE_REQUEST"):
                 # The expired response cannot execute. Let the receipt window
@@ -801,7 +819,8 @@ class LiveSession(Session):
         else:
             observed, records = self.store.preview(batch)
             newer = deepcopy(self.scheduler).observe(
-                observed, records, group.hits, conditions=group.conditions, external=external
+                observed, records, group.hits, conditions=group.conditions, external=external,
+                market=self.market,
             )
             d.reason = "STALE_REQUEST" if newer else _invalidation(d, observed, records, batch)
             if d.reason:
@@ -817,7 +836,7 @@ class LiveSession(Session):
                     if d.market_gap:
                         d.reason = "MARKET_GAP"
                         return
-                    ttl = proposal.get("ttl_ms")
+                    ttl = effective_ttl_ms(d.ticket.frame.facts["protocol"], proposal)
                     hl = self.market.venues["hl"]
                     if (d.book_wait_until is None and type(ttl) is int
                             and "Book" not in observed.gaps and hl.fresh("book", now)
@@ -896,7 +915,14 @@ class LiveSession(Session):
         if blocked:
             self.log["deferred"] = request
             self.log["deferred_reason"] = blocked
-            self._remember(request)
+            if blocked == "MARKET_NOT_ALIGNED" and set(request["reasons"]) <= {
+                "watch", "SCHEDULED", "CALENDAR_APPROACHING", "CALENDAR_RELEASE"
+            }:
+                # Only passive evidence may wait for a quote. Never retain
+                # order actions or IOC previews across market updates.
+                self._quote_wake = request
+            else:
+                self._remember(request)
             self.deferred = True
             if self._resume_reason != "HANDOVER":
                 self._resume_reason = "RETRY" if request["reasons"] == ["RETRY"] else "RECOVERY"
@@ -1009,6 +1035,9 @@ class LiveSession(Session):
         return cp
 
     def _withdraw(self):
+        if self._quote_wake is not None:
+            self._remember(self._quote_wake)
+            self._quote_wake = None
         if self._cancel:
             self.worker.supersede(self._cancel)
             self._cancel = None

@@ -6,7 +6,7 @@ from copy import deepcopy
 from statistics import median
 
 from fly.model import check, identifier, integer, keys
-from fly.precision import decimal
+from fly.precision import decimal, positive
 from .model import VENUES, change, rounded
 
 # New BTC strategy watches are price levels or execution/risk checks. Keep
@@ -47,7 +47,14 @@ def priority(observations, *, state=None):
     return level
 
 
-def validate_watch(p, now):
+PRICE_METRICS = frozenset(("price", "mid", "mark"))
+
+
+def idle_price(c):
+    return c.get("venue", "hl") == "hl" and c["metric"] in PRICE_METRICS
+
+
+def validate_watch(p, now, *, idle=False):
     keys(p, "conditions", "until_ms")
     conditions = p["conditions"]
     check(type(conditions) is list and len(conditions) <= 64, "INVALID_CONDITIONS")
@@ -55,7 +62,7 @@ def validate_watch(p, now):
         check(integer(p["until_ms"]) > now, "WATCH_EXPIRED")
     seen = set()
     for c in conditions:
-        keys(c, "id metric operator value", "venue")
+        keys(c, "id metric operator value", "venue then direction" if idle else "venue")
         identifier(c["id"])
         check(c["id"] not in seen, "DUPLICATE_WATCH")
         seen.add(c["id"])
@@ -65,7 +72,20 @@ def validate_watch(p, now):
             and c["operator"] in ("<=", ">="),
             "UNSUPPORTED_WATCH",
         )
-        decimal(c["value"])
+        first = decimal(c["value"])
+        if "direction" in c or "then" in c:
+            check(idle_price(c) and first > 0, "UNSUPPORTED_WATCH")
+        if "direction" in c:
+            check(c["direction"] in ("LONG", "SHORT"), "INVALID_WATCH_DIRECTION")
+        if "then" in c:
+            path = c["then"]
+            check(type(path) is list and 1 <= len(path) <= 2, "INVALID_WATCH_PATH")
+            # Each subsequent price is a reversal, not another independent alert.
+            down = c["operator"] == ">="
+            for value in path:
+                level = positive(value)
+                check(level < first if down else level > first, "INVALID_WATCH_PATH")
+                first, down = level, not down
 
 
 class Edge:
@@ -225,17 +245,18 @@ class Watch:
             conditions=conditions,
             until_ms=self.until,
             active=sorted(self.edge.active),
+            **({"steps": dict(self.steps)} if self.steps else {}),
         )
 
     @classmethod
     def from_dict(cls, data, *, allowed_metrics=None):
-        keys(data, "version seq conditions until_ms active")
+        keys(data, "version seq conditions until_ms active", "steps")
         check(integer(data["version"]) == 1, "INVALID_WATCH_VERSION")
         payload = dict(conditions=deepcopy(data["conditions"]))
         if data["until_ms"] is not None:
             payload["until_ms"] = data["until_ms"]
         # An already expired watch stays expired. Do not extend its deadline.
-        validate_watch(payload, now=0)
+        validate_watch(payload, now=0, idle=True)
         watch = cls()
         watch.replace(payload, integer(data["seq"]))
         ids = {c["id"] for c in watch.conditions}
@@ -244,10 +265,18 @@ class Watch:
             identifier(name)
             check(name in ids and name not in watch.edge.active, "INVALID_WATCH_EDGES")
             watch.edge.active[name] = 1
+        steps = data.get("steps", {})
+        check(type(steps) is dict, "INVALID_WATCH_STEPS")
+        paths = {c["id"]: len(c["then"]) for c in watch.conditions if "then" in c}
+        for name, step in steps.items():
+            check(name in paths and name not in watch.edge.active
+                  and integer(step, minimum=1) <= paths[name], "INVALID_WATCH_STEPS")
+            watch.steps[name] = step
         if allowed_metrics is not None:
             watch.conditions = [c for c in watch.conditions if c["metric"] in allowed_metrics]
             keep = {c["id"] for c in watch.conditions}
             watch.edge.active = {k: v for k, v in watch.edge.active.items() if k in keep}
+            watch.steps = {k: v for k, v in watch.steps.items() if k in keep}
         return watch
 
     def replace(self, payload, seq):
@@ -255,6 +284,7 @@ class Watch:
         self.until = payload.get("until_ms")
         self.seq = seq
         self.edge = Edge()
+        self.steps = {}
 
     def enabled(self, t):
         return bool(self.conditions and (self.until is None or t < self.until))
@@ -271,22 +301,37 @@ class Watch:
                 market.spread(now) if name == "venue_spread_bps" else market.venues[v].metric(name, now)
             )
             if value is None:
+                self.steps.pop(c["id"], None)
                 continue
-            level = decimal(c["value"])
-            met = value >= level if c["operator"] == ">=" else value <= level
+            key = c["id"]
+            step = self.steps.get(key, 0)
+            tail = c.get("then", ())
+            threshold = tail[step - 1] if step else c["value"]
+            level = decimal(threshold)
+            above = (c["operator"] == ">=") != bool(step % 2)
+            met = value >= level if above else value <= level
             item = self.edge.hit(
                 c["id"],
                 int(met),
                 value,
                 level,
                 metric=name,
-                operator=c["operator"],
+                operator=">=" if above else "<=",
                 venue=v,
                 watch_seq=self.seq,
             )
             if item:
+                if step < len(tail):
+                    self.steps[key] = step + 1
+                    self.edge.active.pop(key, None)
+                    continue
+                if tail:
+                    self.steps.pop(key, None)
+                    item["path"] = [c["value"], *tail]
+                if "direction" in c:
+                    item["direction"] = c["direction"]
                 item["watch_id"] = item["reason"]
                 item["reason"] = "watch"
-                item["threshold"] = c["value"]
+                item["threshold"] = threshold
                 hits.append(item)
         return hits

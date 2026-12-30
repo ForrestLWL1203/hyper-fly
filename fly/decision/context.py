@@ -222,6 +222,10 @@ def _trigger(request, refs, now):
                 line = _shock(event)
             elif reason == "watch":
                 line += f" {event['metric']}{event['operator']}{event['threshold']} 当时{event['observed']}"
+                if event.get("path"):
+                    line += " 已依次触达" + "→".join(event["path"])
+                if event.get("direction") in ("LONG", "SHORT"):
+                    line += " 原候选" + ("做多" if event["direction"] == "LONG" else "做空")
             else:
                 line += f" {event['observed']}bp"
             if event["recv_ms"] < now:
@@ -393,7 +397,10 @@ def freeze(
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
+                    price_path=1,
                 )
+                if request and any(e["reason"] == "watch" for e in request.get("observations", ())):
+                    data["recheck_entry"] = True
         if calendar_view is not None and events is None:
             # In calendar-only sessions an empty window consumes no prompt tokens.
             data["news"] = []

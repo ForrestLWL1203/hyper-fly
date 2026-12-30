@@ -64,20 +64,134 @@ class IdleWakeTests(_EntrySession):
         self.tick(90, 48499)
         self.tick(100)
         self.assertEqual(len(self.worker.requests), 2)
-        self.assertEqual(self.actor.scheduler.next_due_ms, T + 65 + 3 * MINUTE)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 65 + 15 * MINUTE)
         cp = self.db.decision_checkpoint()
         self.assertEqual(WakeScheduler.from_dict(cp["scheduler"]).to_dict(), cp["scheduler"])
         self.finish(102)
 
-    def test_new_downside_edge_can_interrupt_even_after_an_upside_touch(self):
+    def test_new_downside_price_and_metric_share_the_cooldown_from_wait_reply(self):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48490", "mark", "<="))
-        self.tick(70, 48480)
+        self.wait(1050, level("48490", "mark", "<="))
+        self.tick(1070, 48480)
+        due = 1050 + 15 * MINUTE
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + due)
+        self.tick(due - 2, 48475)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.actor.pulse(T + due + 1)
         self.assertEqual(len(self.worker.requests), 3)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        self.assertEqual(self.actor.log["wake"]["observations"][0]["recv_ms"], T + 1070)
+        self.assertIsNone(self.actor.scheduler.next_due_ms)
+        self.finish(due + 2)
+
+    def test_reversed_touch_drops_at_cooldown_end_and_next_crossing_wakes(self):
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        self.wait(50, level("48520"))
+        self.tick(70, 48521)
+        due = 50 + 15 * MINUTE
+        self.tick(due - 2, 48510)
+        self.actor.pulse(T + due + 1)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 50 + 60 * MINUTE)
+        self.tick(due + 10, 48520)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["observations"][0]["recv_ms"], T + due + 10)
+        self.finish(due + 12)
+
+    def test_stale_trade_cannot_wake_and_original_reservation_still_fires(self):
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        self.wait(50, level("48520"), minutes=30)
+        self.tick(70, 48521)
+        due = 50 + 15 * MINUTE
+        self.feed(mark(due, "48521"), book(due, "48520", "48522"))
+        self.actor.pulse(T + due + 1)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 50 + 30 * MINUTE)
+        self.tick(50 + 30 * MINUTE, 48500)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["SCHEDULED"])
+        self.finish(52 + 30 * MINUTE)
+
+    def test_timer_and_valid_cooled_touch_merge_once(self):
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        self.wait(50, level("48520"), minutes=15)
+        self.tick(70, 48521)
+        due = 50 + 15 * MINUTE
+        self.tick(due, 48522)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch", "SCHEDULED"])
+        self.finish(due + 2)
+
+    def test_only_the_still_valid_side_survives_multiple_crossings(self):
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        self.wait(50, level("48520"), level("48480", "price", "<="))
+        self.tick(70, 48521)
+        self.tick(90, 48479)
+        due = 50 + 15 * MINUTE
+        self.tick(due - 2, 48475)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.actor.pulse(T + due + 1)
+        self.assertEqual(len(self.worker.requests), 3)
+        hit, = self.actor.log["wake"]["observations"]
+        self.assertEqual((hit["threshold"], hit["recv_ms"]), ("48480", T + 90))
+        self.finish(due + 2)
+
+    def test_calendar_overrides_cooldown_but_does_not_restart_or_bypass_it(self):
+        self.calendar_in_20_minutes()
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        self.wait(50, level("48520"))
+        self.tick(70, 48521)
+        at = 5 * MINUTE
+        self.tick(at, 48521)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["CALENDAR_APPROACHING"])
+        self.wait(at + 20, level("48530", "mid"))
+        self.tick(at + 40, 48531)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 50 + 15 * MINUTE)
+        self.finish(at + 42)
+
+    def test_old_level_checkpoint_migrates_and_pending_review_survives_round_trip(self):
+        self.start()
+        self.wait(10, level())
+        self.tick(30)
+        saved = self.db.decision_checkpoint()["scheduler"]
+        self.assertTrue(saved["price_review"])
+        self.actor.scheduler = WakeScheduler.from_dict(saved)
+        self.wait(50, level("48520"))
+        self.tick(70, 48521)
+        saved = self.db.decision_checkpoint()["scheduler"]
+        saved.pop("price_until")
+        saved["recent_levels"] = [["hl", "price", ">=", "48500", T + 30]]
+        restored = WakeScheduler.from_dict(saved)
+        self.assertEqual(restored.next_due_ms, T + 50 + 15 * MINUTE)
+        self.assertNotIn("recent_levels", restored.to_dict())
         self.finish(72)
+
+    def test_legacy_spread_and_reference_hits_do_not_interrupt_idle_wait(self):
+        self.start()
+        self.wait(10, level())
+        saved = self.db.decision_checkpoint()["scheduler"]
+        hits = [
+            dict(reason="watch", venue="hl", metric="spread_bps", watch_id="spread"),
+            dict(reason="watch", venue="binance", metric="price", watch_id="reference"),
+        ]
+        saved["conditions"] = [["decision", hit] for hit in hits]
+        restored = WakeScheduler.from_dict(saved)
+        self.assertFalse(restored.to_dict()["conditions"])
+        self.assertIsNone(restored.observe(self.actor.state, [], conditions=hits))
+        self.assertEqual(restored.next_due_ms, T + 10 + 60 * MINUTE)
+        self.finish(12)
 
     def test_crossing_while_thinking_rechecked_without_submitting_an_order(self):
         self.start()
@@ -140,12 +254,15 @@ class IdleWakeTests(_EntrySession):
         self.assertIn("SCHEDULED", self.actor.log["wake"]["reasons"])
         self.finish(due + 2)
 
-    def test_calendar_crossing_breaks_idle_wait(self):
+    def calendar_in_20_minutes(self):
         row = event(when=T + 20 * MINUTE, known_ms=T - 1)
         self.enterContext(patch("fly.decision.calendar_alerts._read", return_value=dict(
             events=[row], checked_ms=T, coverage_missing=False, revision=1, next_change_ms=None
         )))
         self.actor.calendar = CalendarAlerts("calendar", start_ms=T)
+
+    def test_calendar_crossing_breaks_idle_wait(self):
+        self.calendar_in_20_minutes()
         self.start()
         self.wait(10, level())
         self.tick(5 * MINUTE, 48000)

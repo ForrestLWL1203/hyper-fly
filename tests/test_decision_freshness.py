@@ -5,12 +5,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from fly.decision.context import Frozen
+from fly.decision.prompt import render
+from fly.decision.protocol import Gate
+from fly.decision.wire import decode
+from fly.market.model import canonical
+from fly.models import gateway
 from fly.models.catalog import load
 from fly.runtime.session import LiveSession
+from fly.runtime.worker import Completion
 from fly.store import Store
 from fly.strategies import payload
 from tests.market.test_paper import T, book, gap, mark, stream, trade
 from tests.test_decision_order_plan import PLAN
+from tests.test_decision_protocol import raw, reply
+from tests.test_model_adapters import COUNTS
 from tests.test_runtime_session import Controlled
 
 
@@ -74,6 +83,106 @@ class DecisionFreshnessTests(TestCase):
         self.assertEqual(result["outcome"], "APPROVED")
         self.assertEqual(self.db.state.plan.stop, Decimal("47500"))
         self.finish(40_110)
+
+    @staticmethod
+    def opening_without_ttl(item):
+        data = reply(0, "OPEN", id=item["id"], plan=PLAN)["reply"]
+        del data["ttl_ms"]
+        return data
+
+    def test_managed_ttl_is_snapshot_bound_across_gateway_and_paper_execution(self):
+        timeout = load()[1]["deepseek"].timeout_ms
+        for fields, expected in (
+            ({}, "CANDIDATE"),
+            ({"ttl_ms": 900_000}, "CANDIDATE"),
+            ({"ttl_ms": 40_000}, "EXPIRED"),
+            ({"ttl_ms": 5_000}, "EXPIRED"),
+        ):
+            with self.subTest(fields=fields):
+                self.start(timeout=timeout)
+                item = self.worker.requests[0]
+                cfg = self.actor.state.config
+                cap = timeout + cfg.order_latency_ms + cfg.cancel_latency_ms + 1_000
+                self.assertEqual(item["default_ttl_ms"], cap)
+                proposal = raw(self.opening_without_ttl(item) | fields)
+                # The worker receives the remaining request time. It must not
+                # recalculate the command deadline from that shorter duration.
+                shorter = dict(item, timeout_ms=timeout - 2_000)
+                status, action = gateway._interpret(shorter, proposal, COUNTS, 40_000, ())
+                self.assertEqual(status, expected)
+                self.assertEqual(action, "OPEN" if expected == "CANDIDATE" else None)
+                for at in range(2_000, 40_000, 2_000):
+                    self.feed(mark(at), book(at))
+                # Even if a worker mistakenly forwarded an expired proposal,
+                # the single-writer gate must independently veto it.
+                self.worker.ready = Completion("d-" + item["snapshot_hash"], "CANDIDATE", proposal)
+                self.actor.pulse(T + 40_000)
+                self.actor.pulse(T + 40_101)
+                result, = self.results()
+                if expected == "CANDIDATE":
+                    self.assertEqual(result["outcome"], "APPROVED")
+                    self.assertEqual(result["valid_until_ms"], T + cap)
+                    self.assertEqual(self.db.state.plan.stop, Decimal("47500"))
+                else:
+                    self.assertEqual(result["reason"], "EXPIRED")
+                    self.assertFalse(self.db.state.orders)
+                self.finish(40_110)
+
+    def test_held_protection_uses_its_own_frozen_window_after_a_long_inference(self):
+        self.start(timeout=45_000)
+        self.worker.answer("OPEN", plan=PLAN)
+        self.actor.pulse(T + 20)
+        self.actor.pulse(T + 121)
+        item = self.worker.requests[1]
+        cut = self.actor.pending.at
+        self.assertIn("PROTECT", item["actions"])
+        proposal = raw(dict(id=item["id"], action="PROTECT", plan_state="valid",
+                            stop_mark_px="47800", why="收紧保护", next_min=5))
+        for at in range(2_000, 40_001, 2_000):
+            self.feed(mark(at), book(at))
+        self.assertEqual(self.db.state.plan.stop, Decimal("47500"))
+        self.assertEqual(gateway._interpret(item, proposal, COUNTS, 40_000, ()),
+                         ("CANDIDATE", "PROTECT"))
+        self.worker.ready = Completion("d-" + item["snapshot_hash"], "CANDIDATE", proposal)
+        self.actor.pulse(cut + 40_000)
+        self.actor.pulse(cut + 40_001)
+        _, result = self.results()
+        self.assertEqual(result["outcome"], "APPROVED")
+        self.assertEqual(result["valid_until_ms"], cut + item["default_ttl_ms"])
+        self.assertEqual(self.db.state.plan.stop, Decimal("47800"))
+        self.finish(40_200)
+
+    def test_managed_invalid_ttl_never_defaults_and_resting_lifetime_is_distinct(self):
+        self.start()
+        item = self.worker.requests[0]
+        proposal = self.opening_without_ttl(item)
+        for value in (None, False, 0, -1, "45000", 2**63):
+            with self.subTest(value=value):
+                invalid = raw(dict(proposal, ttl_ms=value))
+                self.assertEqual(gateway._interpret(item, invalid, COUNTS, 20, ()), ("REPLY_TTL", None))
+        limit = raw(dict(proposal, execution="GTC", limit_px="47999", rest_ttl_ms=900_000))
+        data = decode(limit, item)
+        self.assertEqual(data["ttl_ms"], item["default_ttl_ms"])
+        self.assertEqual(data["rest_ttl_ms"], 900_000)
+        self.finish(2)
+
+    def test_archived_managed_frame_still_requires_its_original_explicit_ttl(self):
+        self.start()
+        facts = self.actor.pending.ticket.frame.facts
+        del facts["protocol"]["default_ttl_ms"]
+        archived = Frozen(canonical(facts))
+        item = render(archived)
+        self.assertNotIn("default_ttl_ms", item)
+        proposal = self.opening_without_ttl(item)
+        state = self.actor.state
+        market = self.actor.market.snapshot(state.now)
+        gate = Gate()
+        with self.assertRaisesRegex(ValueError, "MISSING_TTL"):
+            gate.receive(gate.issue(archived), raw(proposal), state=state, market=market)
+        original = raw(dict(proposal, ttl_ms=900_000))
+        decision = gate.receive(gate.issue(archived), original, state=state, market=market)
+        self.assertEqual(decision.command["valid_until_ms"], T + 900_000)
+        self.finish(2)
 
     def test_fresh_mark_after_timer_gap_never_revives_old_open(self):
         self.silent_mark()

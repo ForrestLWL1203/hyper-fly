@@ -132,6 +132,11 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
         entry_reference=True,
         **(
             {"strategy": cfg.strategy, "market_reduce": True, "order_plan": 1,
+             # Default and ceiling for command authorization, independent of
+             # the worker's remaining request time and any resting order TTL.
+             "default_ttl_ms": integer(
+                 timeout_ms + cfg.order_latency_ms + cfg.cancel_latency_ms + 1_000
+             ),
              "entry_completion": 1, "execution_plan": 1,
              # Keep existing rounds on their original entry/completion semantics.
              "position_policy": CURRENT_POSITION_POLICY if not plan or plan.single_entry else 2,
@@ -250,6 +255,7 @@ def _bind(ticket, choice, state, market):
         default_minutes=f["policy"]["default_minutes"],
         max_minutes=f["policy"]["max_minutes"],
         idle_wait=f.get("idle_wait"),
+        default_ttl_ms=p.get("default_ttl_ms"),
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),

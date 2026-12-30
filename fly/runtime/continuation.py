@@ -198,7 +198,7 @@ def restore_boundary(actor, cp, start_ms, *, stalled=False, recovery_close=None)
         if actor.orphan:
             log["result"] = interrupted(actor, actor.orphan, start_ms)
             actor.orphan = None
-        request = actor.scheduler.observe(state, records)
+        request = actor.scheduler.observe(state, records, market=actor.market)
         if request:
             actor._remember(request)
             log["deferred"] = request

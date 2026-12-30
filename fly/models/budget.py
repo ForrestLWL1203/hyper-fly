@@ -28,6 +28,12 @@ _MONEY = Context(prec=110)
 # huge finite spending limit, and leaves older numeric receipts untouched.
 _UNLIMITED = "UNLIMITED"
 FORMAT_ERRORS = frozenset(("NOT_JSON", "MISSING_TEXT", "INVALID_NEXT_MIN", "MISSING_PLAN_STATE"))
+# Rejected managed replies. Keep these separate from the retryable format errors.
+REPLY_DIAGNOSTICS = frozenset(
+    "REPLY_JSON REPLY_FIELDS REPLY_PLAN_STATE REPLY_SCHEDULE REPLY_TEXT REPLY_TEXT_LIMIT "
+    "REPLY_TTL REPLY_ORDER REPLY_SIZE_PRICE REPLY_WATCH REPLY_STOP REPLY_RISK "
+    "REPLY_MANAGE REPLY_RANGE".split()
+)
 _STATUSES = (
     frozenset(
         "CANDIDATE REPLY_TIMEOUT TRANSPORT_ERROR AUTH_ERROR RATE_LIMITED INSUFFICIENT_BALANCE "
@@ -36,6 +42,7 @@ _STATUSES = (
         "WRONG_ID NOT_ALLOWED NOT_COMPLETE SINGLE_ENTRY_REQUIRED EXPIRED INTERRUPTED".split()
     )
     | FORMAT_ERRORS
+    | REPLY_DIAGNOSTICS
     | REPLY_ID_ERRORS
 )
 _TOKENS = ("input_tokens", "output_tokens", "cache_hit_tokens", "reasoning_tokens")

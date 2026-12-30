@@ -16,6 +16,7 @@ from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
 from fly.models.budget import Budget, _usage
+from fly.precision import positive
 from fly.review.history import _path, _tables
 from fly.review.protocol import parse_reply
 from fly.runtime.accounting import billing_fields
@@ -37,6 +38,7 @@ _WAKE = dict(
 _REASON = dict(
     _REASONS,
     REPLY_TIMEOUT="等待模型回复超时",
+    EXPIRED="执行前已超过指令有效期",
     STALE_REQUEST="决策已被新状态或事件取代",
     STALE_EXECUTION="行情未对齐或已过期",
     MARKET_GAP="行情中断，等待行情补齐",
@@ -47,6 +49,25 @@ _REASON = dict(
     REPLY_ID_MISSING="模型回复缺少快照编号",
     REPLY_ID_INVALID="模型回复的快照编号格式错误",
     REPLY_ID_MISMATCH="模型返回了其他快照编号",
+    INVALID_REPLY="模型回复未通过校验",
+    NOT_JSON="模型回复的 JSON 不完整",
+    MISSING_PLAN_STATE="缺少持仓计划有效性判断",
+    INVALID_NEXT_MIN="下次复核间隔无效",
+    MISSING_TEXT="缺少决策理由或复核说明",
+    REPLY_JSON="模型回复的 JSON 格式无效",
+    REPLY_FIELDS="指令字段多余或与动作不符",
+    REPLY_PLAN_STATE="持仓计划有效性判断缺失或无效",
+    REPLY_SCHEDULE="下次复核间隔缺失或无效",
+    REPLY_TEXT="决策说明缺失或格式无效",
+    REPLY_TEXT_LIMIT="单项决策说明超过 240 字",
+    REPLY_TTL="指令有效期缺失或无效",
+    REPLY_ORDER="委托字段缺失或无效",
+    REPLY_SIZE_PRICE="数值格式无效，价量须用十进制字符串",
+    REPLY_WATCH="唤醒条件格式无效",
+    REPLY_STOP="止损价缺失或无效",
+    REPLY_RISK="风险或保底利润金额缺失或无效",
+    REPLY_MANAGE="组合调仓指令无效",
+    REPLY_RANGE="区间委托参数无效",
     TRUNCATED="模型回复不完整",
     EMPTY="模型回复为空",
     FILL_DURING_CANCEL="撤单期间出现新成交，仓位已变化",
@@ -100,6 +121,106 @@ def _text(value, limit=240):
 
 def _amount(value):
     return format(value.normalize(), "f") if isinstance(value, Decimal) else value
+
+
+def _watch_price(item, *, hit):
+    """Render only verified prices. Never pass arbitrary condition text to the UI."""
+    if not isinstance(item, dict):
+        return
+    name = {"price": "成交价", "mark": "标记价", "mid": "中间价"}.get(str(item.get("metric")))
+    venue, op = item.get("venue", "hl"), item.get("operator")
+    if not name or venue not in ("hl", "binance") or op not in (">=", "<="):
+        return
+    if hit:
+        if item.get("reason") != "watch":
+            return
+        values = item.get("path", [item.get("threshold")])
+    else:
+        tail = item.get("then", [])
+        values = [item.get("value"), *tail] if isinstance(tail, list) else None
+    if not isinstance(values, list) or not 1 <= len(values) <= 3:
+        return
+    try:
+        levels = [positive(value) for value in values]
+        if hit:
+            observed = positive(item.get("observed"))
+            crossed = observed >= levels[-1] if op == ">=" else observed <= levels[-1]
+            if not crossed or levels[-1] != positive(item.get("threshold")):
+                return
+    except ValueError:
+        return
+    # A hit describes the final leg. A new reservation starts at the first.
+    up = op == ">="
+    if hit and len(levels) % 2 == 0:
+        up = not up
+    steps = []
+    for price in levels:
+        steps.append(("≥" if up else "≤") + "$" + _amount(price))
+        up = not up
+    side = {"LONG": "候选多 ", "SHORT": "候选空 "}.get(str(item.get("direction")), "")
+    label = side + ("币安" if venue == "binance" else "") + name + " → ".join(steps)
+    if hit:
+        return label + "，实际 $" + _amount(observed)
+    return label + ("（按序确认）" if len(levels) > 1 else "（单次触价）")
+
+
+def _watch_note(rows, *, hit):
+    prices = []
+    for item in rows:
+        if price := _watch_price(item, hit=hit):
+            if len(prices) == 2:
+                prices.append("…")
+                break
+            prices.append(price)
+    if not prices:
+        return ""
+    return ("本次触发 " if hit else "下次提醒 ") + "、".join(prices) + "。"
+
+
+def _wake_info(wake):
+    reasons = wake["reasons"]
+    trigger = "、".join(dict.fromkeys(_WAKE.get(k, "行情复核") for k in reasons))
+    touch = _watch_note(wake.get("observations", ()), hit=True) if "watch" in reasons else ""
+    return trigger, touch
+
+
+def _deferred_wake(batch, entry):
+    """Keep only one compact candidate across incremental reads of legacy journals."""
+    if (entry.get("deferred_reason") != "MARKET_NOT_ALIGNED"
+            or entry.keys() - {"deferred", "deferred_reason", "lead_lag"}):
+        return
+    wake = entry.get("deferred") or {}
+    reasons = wake.get("reasons")
+    if reasons not in (["watch"], ["SCHEDULED"], ["watch", "SCHEDULED"], ["SCHEDULED", "watch"]):
+        return
+    if list(dict.fromkeys(o.get("reason") for o in wake.get("observations", ()))) != reasons:
+        return
+    if any(type(wake.get(k)) is not int for k in ("at_ms", "account_version", "config_version")):
+        return
+    return batch, wake["at_ms"], wake["account_version"], wake["config_version"], _wake_info(wake)
+
+
+def _display_wake(batch, entry, deferred):
+    """Only the immediately following, unambiguous quote recovery inherits a cause."""
+    wake, frame = entry["wake"], entry["frame"]
+    if deferred and wake["reasons"] == ["RECOVERY"]:
+        previous, at, account, config, info = deferred
+        if (
+            batch == previous + 1 and at < wake["at_ms"]
+            and account == wake.get("account_version") == frame.get("account_version")
+            and config == wake.get("config_version") == frame.get("config_version")
+            and [o.get("reason") for o in wake.get("observations", ())] == ["RECOVERY"]
+            and not entry.keys() - {"request_id", "request_context", "wake", "frame", "model",
+                                    "attempt", "lead_lag"}
+        ):
+            return info
+    return _wake_info(wake)
+
+
+def _wake_detail(touch, idle, result):
+    if idle and result.get("action") == "WAIT" and result.get("outcome") in ("ACCEPTED", "APPROVED"):
+        return touch + _watch_note(result.get("watch", ()), hit=False)
+    return touch
 
 
 def _record(uid, when, trigger, action, outcome, reason, *, source="AI", **fields):
@@ -454,8 +575,9 @@ def _decision(cid, frame, state, locate, result, late, costs):
         latency=result.get("delay_ms") if code != "INTERRUPTED" else None,
         nextMin=result.get("next_min"),
     )
+    wake_note = _wake_detail(frame["touch"], frame["idle"], result)
     if stale := _stale_execution(result):
-        row.update(action="WAIT", outcome="未执行", detail=stale)
+        row.update(action="WAIT", outcome="未执行", detail=stale + wake_note)
         _bill(row, {"model": frame["model"], **result, **late}, costs)
         return row
     cmd = json.loads(state.identities.get("command/" + cid, "{}"))
@@ -477,6 +599,8 @@ def _decision(cid, frame, state, locate, result, late, costs):
             details.append("预挂止盈 $" + str(px))
         if levels := cmd.get("plan", {}).get("take_profits"):
             details.append(f"计划分 {len(levels)} 档止盈")
+    if wake_note:
+        details.append(wake_note)
     row["detail"] = "。".join(details) or None
     _bill(row, {"model": frame["model"], **result, **late}, costs)
     return row
@@ -488,7 +612,9 @@ def collect(store, cp, out, *, state=None):
         state = store.state
     locate = _by_plan(state, store.db)
     frames, results, late, applied, styles = {}, {}, {}, {}, {}
+    deferred = None
     for batch, entry in store.decision_log():
+        previous, deferred = deferred, _deferred_wake(batch, entry)
         if item := entry.get("review_applied"):
             applied["review-" + item["id"]] = item
         if receipt := entry.get("late_receipt"):
@@ -505,9 +631,12 @@ def collect(store, cp, out, *, state=None):
             ):
                 raise ValueError("WRONG_DASHBOARD_SESSION")
             wake = entry["wake"]
+            trigger, touch = _display_wake(batch, entry, previous)
             frames[cid] = dict(
                 time=wake["at_ms"],
-                trigger="、".join(_WAKE.get(k, "行情复核") for k in wake["reasons"]),
+                trigger=trigger,
+                touch=touch,
+                idle=not frame["held"] and bool(frame.get("idle_wait")),
                 held=frame["held"],
                 model=entry["model"],
                 config_version=frame["config_version"],

@@ -26,7 +26,7 @@ from .binance_signal import BinanceSignal
 from .core import Market
 from .leadlag import LeadLag
 from .model import canonical
-from .reviews import Watch, priority, validate_watch
+from .reviews import Watch, idle_price, priority, validate_watch
 
 
 @dataclass
@@ -113,6 +113,9 @@ class _Decision:
         oid = self.command["order_id"] if self.review_after_cancel else None
         if idle:
             self.next_min = max(IDLE_WAIT.min_minutes, self.next_min)
+            self.watch = [c for c in self.watch if idle_price(c) and decimal(c["value"]) > 0]
+        else:
+            self.watch = [c for c in self.watch if "then" not in c and "direction" not in c]
         scheduler.arm(state.now, next_min=self.next_min, after_cancel=oid, idle_wait=idle)
         watch.replace({"conditions": self.watch}, cursor)
         if not self.watch:
@@ -210,7 +213,7 @@ def _script(path, start, wake_policy):
                 wake_policy.minutes(minutes)
             integer(response + minutes * 60_000)
         watch = row.get("watch", [])
-        validate_watch(dict(conditions=watch), response)
+        validate_watch(dict(conditions=watch), response, idle=dynamic_wait)
         confirm = row.get("review_after_cancel", False)
         check(
             type(confirm) is bool and (not confirm or cmd["action"] == "CANCEL"), "INVALID_CANCEL_WATCH"
@@ -617,7 +620,7 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
                 # the post-commit scheduler. An old reply must not erase a wake
                 # due on this very tick by canceling the order or rearming.
                 wake = deepcopy(scheduler).observe(
-                    observed, changes, hits, conditions=conditions, external=external
+                    observed, changes, hits, conditions=conditions, external=external, market=market
                 )
                 decision.receive(
                     recorder.gate,
@@ -679,7 +682,9 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
                 )
             if accepted:
                 conditions[:] = decision.arm(state, scheduler, watch, market, cursor)
-        request = scheduler.observe(state, records, hits, conditions=conditions, external=external)
+        request = scheduler.observe(
+            state, records, hits, conditions=conditions, external=external, market=market
+        )
         if request:
             wakeups.append(dict(request, through_cursor=cursor, through_batch=store.last_batch))
             watch.replace({"conditions": []}, cursor)
