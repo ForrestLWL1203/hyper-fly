@@ -12,7 +12,7 @@ VERSION = 1
 
 def capability(p, actions, *, held, resting):
     if not (VERSION and p.get("strategy") and p.get("execution_plan") == 1
-            and p.get("position_policy") == 2 and p.get("order_plan") and resting):
+            and p.get("position_policy") in (2, 3) and p.get("order_plan") and resting):
         return None
     kinds = []
     if "OPEN" in actions:
@@ -28,7 +28,7 @@ def capability(p, actions, *, held, resting):
 def offered(p):
     """Only the capability recorded at issue time can be used or advertised."""
     if (p.get("strategy") and p.get("execution_plan") == 1 and p.get("order_plan") == 1
-            and p.get("position_policy") == 2):
+            and p.get("position_policy") in (2, 3)):
         return p.get("range_plan")
     return None
 

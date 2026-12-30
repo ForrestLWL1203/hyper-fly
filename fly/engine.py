@@ -531,7 +531,7 @@ class Reducer:
             and "replaces_order_id" not in p
             and (
                 (p.get("execution") == "IOC" and "legs" not in p)
-                or (p.get("position_policy") == 2 and "legs" in p
+                or (p.get("position_policy") in (2, 3) and "legs" in p
                     and all(leg["execution"] == "IOC" for leg in p["legs"]))
             )
         )
@@ -697,7 +697,7 @@ class Reducer:
         reducing = orders[0].reduce_only
         active = self.review_inventory(orders)
         immediate = orders[0].usage == "IMMEDIATE_CLOSE"
-        if (s.config.strategy and max(policy, plan.position_policy) == 2
+        if (s.config.strategy and max(policy, plan.position_policy) >= 2
                 and all(o.action == "REDUCE" and o.origin == "AI" and o.execution == "IOC"
                         for o in orders)):
             # All legs share one minimum residual position. Competing fills
@@ -924,7 +924,7 @@ class Reducer:
         if o.reduce_only and plan.position_policy and not plan.exit_reason:
             # A later partial TP can race a fresh, post-reduction authorization.
             self.begin_reduction("FILL_DURING_CANCEL")
-            if plan.position_policy == 2:
+            if plan.position_policy >= 2:
                 # Reconcile after a whole maker print or immediate batch, even
                 # when a late fill came from a target already being canceled.
                 self.recheck_targets = ("DEFENSIVE_TRIM" if o.usage == "DEFENSIVE_TRIM"
@@ -1144,7 +1144,7 @@ class Reducer:
             return
         self.finish(o, "FILLED" if not o.remaining else "IOC_REMAINDER")
         if (o.usage in ("IMMEDIATE_REDUCE", "DEFENSIVE_TRIM") and o.filled
-                and s.plan.position_policy != 2):
+                and s.plan.position_policy < 2):
             # Paper reconciliation policy, not a claim about venue cancellation
             # priority. No fill means the original targets remain intact.
             self.release_reductions(abs(s.account.qty), o.usage)
@@ -1158,7 +1158,7 @@ class Reducer:
             # Neither owns a resting quantity. A triggered stop preempts both.
             if other.usage in ("IMMEDIATE_CLOSE", "IMMEDIATE_REDUCE"):
                 continue
-            if s.plan.position_policy == 2 and other.status == "CANCEL_PENDING":
+            if s.plan.position_policy >= 2 and other.status == "CANCEL_PENDING":
                 # Count until ACK for admission, but don't evict another target
                 # to make room for an order that is already on its way out.
                 continue

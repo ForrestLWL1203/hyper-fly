@@ -94,5 +94,11 @@ def remaining_targets(state, number):
     if pending:
         text += " 已分配待挂" + levels(pending)
     if unused:
-        text += " 未分配" + levels(unused) + "，仅按后续开仓实成依次激活"
+        # After the one entry (including its IOC child) is settled, new ADDs
+        # cannot activate its unused targets. Don't advertise phantom orders.
+        if (p.single_entry and p.started_ms is not None and not state.receipts
+                and not any(o.primary_entry(p) for o in state.live())):
+            text += " 首仓已结束，未分配部分不再激活"
+        else:
+            text += " 未分配" + levels(unused) + "，仅按后续开仓实成依次激活"
     return text

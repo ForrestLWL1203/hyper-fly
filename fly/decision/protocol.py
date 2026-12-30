@@ -132,7 +132,9 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
         entry_reference=True,
         **(
             {"strategy": cfg.strategy, "market_reduce": True, "order_plan": 1,
-             "entry_completion": 1, "execution_plan": 1, "position_policy": 2, "single_entry": 1,
+             "entry_completion": 1, "execution_plan": 1,
+             # Keep existing rounds on their original entry/completion semantics.
+             "position_policy": 3 if not plan or plan.single_entry else 2,
              **({"defensive_trim": 1} if "MANAGE" in actions and pos and not plan.trim_pending else {})}
             if cfg.strategy else {}
         ),
@@ -175,9 +177,7 @@ def _trade(cmd, source, f, now):
     check("complete_entry" not in source, "INVALID_FIELDS")
     if action == "OPEN" and p.get("entry_completion"):
         cmd["complete_entry"] = True
-        if p.get("single_entry") == 1:
-            cmd["single_entry"] = True
-    if p.get("position_policy") in (1, 2):
+    if p.get("position_policy") in (1, 2, 3):
         cmd["position_policy"] = p["position_policy"]
     cmd["plan_id"] = cmd["command_id"] if action == "OPEN" else f["plan_id"]
     if action == "ADD" and p["add_replacement_only"]:
@@ -251,7 +251,7 @@ def _bind(ticket, choice, state, market):
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
-        single_entry=p.get("single_entry"),
+        single_entry=p.get("position_policy") == 3,
         defensive_trim=p.get("defensive_trim"),
         range_plan=offered(p),
     )
@@ -298,7 +298,7 @@ def _bind(ticket, choice, state, market):
         for leg in data.get("replace", []):
             leg["order_id"] = resolve(leg["order_id"])
         cmd.update(data, plan_id=f["plan_id"])
-        if p.get("position_policy") in (1, 2):
+        if p.get("position_policy") in (1, 2, 3):
             cmd["position_policy"] = p["position_policy"]
         validate_command(cmd)
         if not item["held"]:

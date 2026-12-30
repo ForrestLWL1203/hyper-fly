@@ -93,7 +93,7 @@ class ManagementTests(TestCase):
             with self.subTest(row=row):
                 state = self.run_plan(row, plan=targets())
                 self.assertEqual(self.results[1]["outcome"], "APPROVED")
-                self.assertEqual(state.plan.position_policy, 2)
+                self.assertEqual(state.plan.position_policy, 3)
                 self.assertEqual(state.account.qty, D(size))
                 self.assertEqual(state.plan.stop, stop)
                 self.assertEqual([o.remaining for o in state.live()], [D("0.004")])

@@ -175,11 +175,11 @@ class RangeEntryTests(unittest.TestCase):
                 plan = dict(allow_adverse_add=True, max_added_qty="0.01", stop_mark_px=stop,
                             risk_usd="20", take_profits=tps)
                 cmd = trade("OPEN", direction=side, limit_px="49101" if buy else "49000",
-                            plan=plan, single_entry=True, complete_entry=True)
+                            plan=plan, position_policy=3, complete_entry=True)
                 verify(cmd)
                 with self.assertRaisesRegex(ValueError, "SINGLE_ENTRY_REQUIRED"):
                     verify(trade("OPEN", direction=side, legs=bound(entry), plan=plan,
-                                 single_entry=True, complete_entry=True))
+                                 position_policy=3, complete_entry=True))
                 validate_management(dict(add=entry))
                 verify(trade("ADD", legs=bound(entry)), position="0.03" if buy else "-0.03")
                 for override, code in [

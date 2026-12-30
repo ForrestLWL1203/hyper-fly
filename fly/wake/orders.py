@@ -190,7 +190,7 @@ class OrderWatch:
     def _observe(self, state, records):
         now, output, fills, ended = state.now, [], {}, []
         plan = state.plan
-        review = (plan and plan.position_policy == 2 and not plan.exit_reason and state.account.qty
+        review = (plan and plan.position_policy >= 2 and not plan.exit_reason and state.account.qty
                   and (state.mode == "RUNNING" or state.manage_paused))
         window = self._reduction
         if window and (not review or window.plan_id != plan.plan_id

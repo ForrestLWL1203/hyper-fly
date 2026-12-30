@@ -144,6 +144,9 @@ class RangeEntryFlowTests(TestCase):
         self.pulse(231)
         self.assertEqual(len(self.worker.requests), 2)
         self.assertFalse(self.topups())
+        prompt = self.worker.requests[-1]["messages"][-1]["content"]
+        self.assertIn("未分配部分不再激活", prompt)
+        self.assertNotIn("仅按后续开仓实成依次激活", prompt)
         # A reply based on pending targets arrives after they started resting.
         self.worker.answer("ADD", held=True, qty="0.001", limit_px="48002")
         self.pulse(320, 321)

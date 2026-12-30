@@ -161,7 +161,8 @@ class RangeDecisions(TestCase):
                     self.assertNotIn("OPEN.legs", item["messages"][-1]["content"])
                     if isinstance(legs, list) and not quotes:
                         facts = frame.facts
-                        del facts["protocol"]["single_entry"], facts["protocol"]["range_plan"]
+                        facts["protocol"]["position_policy"] = 2
+                        del facts["protocol"]["range_plan"]
                         legacy = render(Frozen(canonical(facts)))
                         self.assertIn("多档OPEN", legacy["messages"][-1]["content"])
                         self.assertEqual(decode(raw(dict(obj, id=legacy["id"])), legacy)["legs"], legs)

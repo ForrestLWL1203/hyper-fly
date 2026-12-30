@@ -125,7 +125,7 @@ def validate_trade(
             check(planned <= total, "REDUCE_LIMIT")
         if action == "REDUCE":
             check(total < abs(pos), "REDUCE_LIMIT")
-            batch_ioc = (command.get("position_policy") == 2 and "legs" in command
+            batch_ioc = (command.get("position_policy") in (2, 3) and "legs" in command
                          and all(leg["execution"] == "IOC" for leg in command["legs"]))
             if not (command.get("release_reductions") or batch_ioc):
                 check(total <= decimal(reducible), "REDUCE_LIMIT")

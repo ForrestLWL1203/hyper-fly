@@ -85,7 +85,7 @@ def inspect_reply(item, choice, *, expired=False):
             if not isinstance(obj["plan"].get("risk_usd"), str):
                 return "MISSING_RISK", None
         legs = obj.get("legs", [obj])
-        if action == "OPEN" and item.get("single_entry") == 1 and (
+        if action == "OPEN" and item.get("single_entry") and (
             not isinstance(legs, list) or len(legs) != 1
         ):
             return "SINGLE_ENTRY_REQUIRED", None
