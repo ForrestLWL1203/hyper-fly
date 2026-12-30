@@ -9,7 +9,9 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
-from fly import control, deployed
+from fly import control, deployed, model_access as access
+from fly.models import catalog
+from fly.dashboard.accounts import _model_result
 from fly.dashboard.reader import account_snapshot
 from fly.runtime import __main__ as cli
 from fly.runtime.session import LiveSession
@@ -48,7 +50,9 @@ class ServiceTest(TestCase):
             control.submit(self.root, action, row["revision"])
 
     def owner(self, mode="STOPPED"):
-        return control.owner(self.root, mode=mode, strategy="aggressive", model="本地模拟")
+        profile = catalog.load()[1]["deepseek"]
+        return control.owner(self.root, mode=mode, strategy="aggressive", model=profile.model,
+                             model_ref=access.identity(profile, "test-only"))
 
     def test_only_one_owner_pending_intent_survives_exit_but_stale_actions_cannot(self):
         with self.assertRaises(ValueError):
@@ -329,6 +333,8 @@ class ServiceTest(TestCase):
             self.assertEqual(source.session.worker.requests, [])
             await asyncio.Future()
 
+        _model_result(self.root, catalog.load()[1]["deepseek"], "test-only", True, True)
+        access.write(self.root.parent / "runtime.json", dict(mode="api", provider="deepseek"))
         with patch.object(cli, "LiveSession", side_effect=make_session):
             with (
                 self.owner() as mailbox,
@@ -341,6 +347,10 @@ class ServiceTest(TestCase):
             shutdown = Event()
             with ExitStack() as stack:
                 stack.enter_context(patch.object(cli, "collect", side_effect=second))
+                stack.enter_context(patch.object(cli, "Worker"))
+                stack.enter_context(patch.object(LiveSession, "wait_for_history"))
+                stack.enter_context(patch("fly.models.balance.monitor", return_value=None))
+                stack.enter_context(patch("fly.runtime.availability.Availability.run", return_value=None))
                 stack.enter_context(patch.object(shutdown, "wait", side_effect=lambda _: shutdown.set()))
 
                 # Advance the deterministic clock on the handoff to a new actor.

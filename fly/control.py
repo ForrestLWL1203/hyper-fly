@@ -23,6 +23,7 @@ _ALLOWED = {
     "STOPPING": (),
 }
 _OFFLINE = "交易服务离线，请在 Launcher 检查模拟引擎"
+MODEL_REQUIRED = "请先在账户设置中验证 API Key 并启用模型"
 # The read side also understands pre-switch services (no target column).
 _SELECT = "SELECT * FROM control WHERE id=1"
 
@@ -125,6 +126,8 @@ def submit(root, action, revision, *, strategy=None, plan_id=None, account_versi
                 raise ValueError("当前状态不允许该操作")
             if not _online(lock):
                 raise ValueError(_OFFLINE)
+            if action in ("start", "resume") and ("model_ref" not in row.keys() or not row["model_ref"]):
+                raise ValueError(MODEL_REQUIRED)
             if action in MANUAL_ACTIONS:
                 if "manual" not in row.keys() or row["manual"] is None:
                     raise ValueError("请先更新交易引擎")

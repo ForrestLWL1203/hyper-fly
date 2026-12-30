@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from fly import deployed, control
 from fly.dashboard import __main__ as dashboard
-from fly.models.catalog import DEFAULT
+from fly.dashboard.accounts import _model_result
+from fly.models.catalog import DEFAULT, load
 from fly.runtime import __main__ as cli
 
 
@@ -39,6 +40,49 @@ class Runtime(TestCase):
         self.assertFalse(self.root.exists())
         self.assertFalse(control.view(self.root)["online"])
 
+    def test_standby_requires_verified_selection_and_never_starts_by_itself(self):
+        from threading import Event
+
+        shutdown = Event()
+        profile = load()[1]["deepseek"]
+        self.config.write_text('{"mode":"mock"}')
+        steps = iter(("legacy", "unverified", "enabled", "revoked", "ready"))
+
+        def check_standby(_):
+            step = next(steps)
+            row = control.view(self.root)
+            self.assertEqual((row["mode"], row["pending"]), ("STOPPED", None))
+            self.assertFalse(self.root.exists())
+            if step in ("legacy", "unverified", "revoked"):
+                self.assertIsNone(row["model_ref"])
+                with self.assertRaisesRegex(ValueError, control.MODEL_REQUIRED):
+                    control.submit(self.root, "start", row["revision"])
+                if step == "legacy":
+                    self.config.write_text('{"mode":"api","provider":"deepseek"}')
+                    _model_result(self.root, profile, "offline-only", True, False)
+                else:
+                    _model_result(self.root, profile, "offline-only", False, True)
+            else:
+                self.assertEqual(row["model"], profile.model)
+                control.submit(self.root, "start", row["revision"])
+                if step == "enabled":
+                    # The receipt disappeared after the POST but before execution.
+                    _model_result(self.root, profile, "offline-only", False, False)
+
+        with (
+            patch.object(deployed, "time") as clock,
+            patch.object(shutdown, "wait", side_effect=check_standby),
+            patch.object(cli, "execute", return_value={"market": {"stopped": "SIGTERM"}}) as run,
+            patch("fly.models.transport.post") as post,
+        ):
+            clock.monotonic.side_effect = range(50)
+            deployed.serve(self.root, shutdown)
+            post.assert_not_called()
+            run.assert_called_once()
+            self.assertTrue(run.call_args.args[0].send)
+            self.assertEqual(run.call_args.kwargs["controller"].profile.model, profile.model)
+            self.assertIsNone(next(steps, None))
+
     def test_missing_root_and_paid_mode_never_pass_credentials_as_arguments(self):
         self.config.write_text(
             '{"mode":"api","provider":"deepseek","config":"local.toml","strategy":"aggressive"}'
@@ -46,6 +90,7 @@ class Runtime(TestCase):
         key = self.run / "deepseek.key"
         key.write_text("offline-placeholder\n")
         key.chmod(0o600)
+        _model_result(self.root, load()[1]["deepseek"], "offline-placeholder", False, True)
         (self.run / "local.toml").write_bytes(DEFAULT.read_bytes())
 
         def inspect(root, mailbox, strategy, options, shutdown, *, profile, exit_only):
@@ -63,12 +108,16 @@ class Runtime(TestCase):
         ):
             self.assertEqual(deployed.main(self.argv), 0)
             self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "original")
+            run.assert_called_once()
+            run.side_effect = run.return_value = None
             key.chmod(0o644)
-            self.assertEqual(deployed.main(self.argv), 1)
+            self.assertEqual(deployed.main(self.argv), 0)
+            self.assertIsNone(run.call_args.kwargs["profile"])
             key.unlink()
             key.symlink_to(self.config)
-            self.assertEqual(deployed.main(self.argv), 1)
-            run.assert_called_once()
+            self.assertEqual(deployed.main(self.argv), 0)
+            self.assertIsNone(run.call_args.kwargs["profile"])
+            self.assertIsNone(control.view(self.root)["model_ref"])
         self.assertNotIn("offline-placeholder", self.err.getvalue())
 
     def test_bad_config_lost_api_settings_or_unknown_directory_never_reinitialize(self):
@@ -93,8 +142,7 @@ class Runtime(TestCase):
             self.assertNotIn("private-value", self.err.getvalue())
             self.config.unlink()
             (self.root / "costs.sqlite").touch()
-            with self.assertRaises(ValueError):
-                deployed._settings(self.root, "conservative")
+            self.assertEqual(deployed._settings(self.root, "conservative"), ("conservative", [], None))
             self.config.write_text('{"mode":"mock","strategy":"aggressive"}')
             self.assertEqual(deployed._settings(self.root, "conservative")[0], "conservative")
 

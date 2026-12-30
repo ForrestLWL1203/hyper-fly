@@ -27,7 +27,7 @@ def _settings(root, saved):
     strategy = saved or settings.get("strategy", "conservative")
     provider = settings.get("provider")
     if not provider:
-        return strategy, ["--mock"], None
+        return strategy, [], None
     args = ["--send", "--provider", provider]
     if "config" in settings:
         args.extend(["--config", str(root.parent / settings["config"])])
@@ -123,6 +123,8 @@ def _finish_switch(root, mailbox, row):
 
 def _serve(root, mailbox, strategy, options, shutdown, *, profile=None, exit_only=False):
     fresh = not (root / "paper.sqlite").exists()
+    watch = getattr(mailbox, "availability", None)
+    next_check = 0
     while not shutdown.is_set():
         row = mailbox.read()
         if row["pending"] == "switch" and (row["mode"] == "STOPPED" or row["strategy"] == row["target"]):
@@ -131,9 +133,23 @@ def _serve(root, mailbox, strategy, options, shutdown, *, profile=None, exit_onl
             if exit_only:
                 return True
             continue
-        if row["mode"] == "STOPPED" and row["pending"] != "start":
-            shutdown.wait(0.1)
-            continue
+        if row["mode"] == "STOPPED":
+            starting = row["pending"] == "start"
+            if watch and (starting or time.monotonic() >= next_check):
+                # Only the resident owner can acknowledge a new selection.
+                # Recheck even between two background checks on every start.
+                current = watch.standby_ref()
+                if current != row["model_ref"]:
+                    if starting:
+                        mailbox.publish(row["revision"], "STOPPED", "模型配置已变化，请重新确认启动")
+                    return True
+                next_check = time.monotonic() + 0.5
+            if not starting:
+                shutdown.wait(0.1)
+                continue
+            if not profile and not options:
+                mailbox.publish(row["revision"], "STOPPED", control.MODEL_REQUIRED)
+                continue
         if fresh:
             check(
                 row["mode"] == "STOPPED" and row["pending"] == "start",
@@ -145,7 +161,8 @@ def _serve(root, mailbox, strategy, options, shutdown, *, profile=None, exit_onl
             return
         args = _args(root, options)
         run = TradingRun(mailbox, profile, shutdown)
-        run.availability = getattr(mailbox, "availability", None)
+        run.availability = watch
+        run.protection_only = exit_only or bool(watch and watch.offline)
         result = cli.execute(args, controller=run)
         if result["market"]["stopped"] != "CONTROL":
             # OS stop/restart never creates a flatten instruction.
@@ -155,7 +172,7 @@ def _serve(root, mailbox, strategy, options, shutdown, *, profile=None, exit_onl
             _finish_switch(root, mailbox, row)
         elif row["mode"] == "STOPPING":
             mailbox.publish(row["revision"], "STOPPED")
-        if exit_only or (run.availability and run.availability.changed):
+        if exit_only or watch:
             return True
 
 
@@ -166,69 +183,71 @@ def serve(root, shutdown=None):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous = signal.signal(sig, lambda *_: shutdown.set())
                 stack.callback(signal.signal, sig, previous)
-        while True:
-            connection = stack.enter_context(ExitStack())
-            saved, mode, rejected = _ledger(root)
-            last = control.view(root)
-            pending = last["pending"]
-            exiting = (
-                mode == "STOPPING" or (mode == "PAUSED" and pending == "stop") or pending == "switch"
-            )
-            offline = False
-            if exiting:
-                # Neither a missing key nor a broken profile can block an accepted exit.
-                strategy, options, provider = saved or last["strategy"], ["--mock"], None
-                profile = model_ref = None
-            else:
-                provider = None
-                try:
-                    with access.locked(root, shared=True):
-                        strategy, options, provider = _settings(root, saved)
-                        secret = _credentials(connection, root, provider) if provider else None
-                        profile = cli._profile(_args(root, options))
-                        model_ref = access.loaded_ref(root, profile, secret) if profile else None
-                        if model_ref and rejected and rejected["ref"] == model_ref:
-                            proof = access.verification(root, provider, model_ref)
-                            check(
-                                proof and proof["verified"] and proof["at"] > rejected["at"],
-                                "MODEL_VERIFICATION_REQUIRED",
-                            )
-                except (ValueError, OSError, TypeError, KeyError, RecursionError, ArithmeticError) as exc:
-                    # A completed manual stop must still leave the service in
-                    # standby. A brand-new installation has no ledger to recover.
-                    if not saved or mode not in ("RUNNING", "PAUSED", "STOPPED"):
-                        raise
-                    # No substitute model or synthetic WAIT decisions. Still open and
-                    # verify the original paper and cost ledgers in cli.execute.
-                    connection.close()
-                    strategy, options, profile, model_ref = saved, ["--mock"], None, None
-                    offline = True
-                    diagnostics.failure("MODEL_PROTECTION_ONLY", exc)
-            with control.owner(
-                root,
-                mode=mode,
-                strategy=strategy,
-                model=PROTECTION_ONLY if offline else profile.model if profile else "本地模拟",
-                held=held,
-                model_ref=model_ref,
-            ) as mailbox:
-                if offline or profile:
-                    mailbox.availability = Availability(
-                        root, mailbox, connection, provider=provider,
-                        ref=model_ref or (rejected and rejected["ref"]), offline=offline,
-                    )
-                if not _serve(
-                    root,
-                    mailbox,
-                    strategy,
-                    options,
-                    shutdown,
-                    profile=profile,
-                    exit_only=exiting,
-                ):
+        while not shutdown.is_set():
+            with ExitStack() as connection:
+                if not _resident(root, held, shutdown, connection):
                     return
+
+
+def _resident(root, held, shutdown, connection):
+    saved, mode, rejected = _ledger(root)
+    last = control.view(root)
+    pending = last["pending"]
+    exiting = (
+        mode == "STOPPING" or (mode == "PAUSED" and pending == "stop") or pending == "switch"
+    )
+    offline = False
+    if exiting:
+        # Neither a missing key nor a broken profile can block an accepted exit.
+        strategy, options, provider = saved or last["strategy"], [], None
+        profile = model_ref = None
+    else:
+        provider = None
+        try:
+            with access.locked(root, shared=True):
+                strategy, options, provider = _settings(root, saved)
+                secret = _credentials(connection, root, provider) if provider else None
+                profile = cli._profile(_args(root, options))
+                model_ref = access.loaded_ref(root, profile, secret) if profile else None
+                if model_ref and rejected and rejected["ref"] == model_ref:
+                    proof = access.verification(root, provider, model_ref)
+                    check(
+                        proof and proof["verified"] and proof["at"] > rejected["at"],
+                        "MODEL_VERIFICATION_REQUIRED",
+                    )
+        except (ValueError, OSError, TypeError, KeyError, RecursionError, ArithmeticError) as exc:
+            if not saved and not provider:
+                raise
+            # A missing or invalid key cannot strand existing positions,
+            # nor prevent a new operator from fixing the account settings.
             connection.close()
-            # Restore the configured model before the next trade, after a recovered exit.
+            strategy, options, profile, model_ref = saved or strategy, [], None, None
+            offline = True
+            diagnostics.failure("MODEL_PROTECTION_ONLY", exc)
+    if mode != "STOPPED" and not profile:
+        offline = True
+    with control.owner(
+        root,
+        mode=mode,
+        strategy=strategy,
+        model=PROTECTION_ONLY if offline else profile.model if profile else "未启用模型",
+        held=held,
+        model_ref=model_ref,
+    ) as mailbox:
+        if not exiting:
+            mailbox.availability = Availability(
+                root, mailbox, connection,
+                ref=model_ref or (rejected and rejected["ref"]), offline=offline, rejected=rejected,
+            )
+        return _serve(
+            root,
+            mailbox,
+            strategy,
+            options,
+            shutdown,
+            profile=profile,
+            exit_only=exiting,
+        )
 
 
 def main(argv=None):

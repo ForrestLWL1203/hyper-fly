@@ -31,7 +31,7 @@ function Health({data,stale,preview}) {
     <span className={"wide-status "+statusClass(ai)}>AI · {ai}</span>
   </>}>
     <strong><FiActivity/>系统健康状态</strong>
-    <div className="health-item">模型<b className="model-info">{data?.model==="本地模拟"?"本地 WAIT · 不调用 API":data?.model||"—"}</b></div>
+    <div className="health-item">模型<b className="model-info">{data?.model||"—"}</b></div>
     <div className="health-item">模拟引擎<b className={tone}>{status}</b></div>
     {Object.entries(healthLabels).map(([key,name])=><div className="health-item" key={key}>{name}
       <b className={statusClass(offline?"未知":health[key])}>{offline?"未知":(health[key]||"未知")}</b></div>)}
@@ -85,8 +85,7 @@ function ConfirmCommand({data,action,target,changed,close,confirm}) {
     </> : stop ? <>
       <p>程序将停止发送新的 AI 请求，直接撤单并按最新盘口市价平掉所有模拟持仓。</p>
       <p className="muted">成交可能有滑点。若未能全部成交，系统将继续尝试清仓，直至确认仓位和挂单已清零。</p>
-    </> : data.model==="本地模拟" ?
-      <p>将启动行情监听和模拟风控。当前使用本地 WAIT 模式，模型不会主动交易，也不会产生 API 费用。</p> :
+    </> :
       <p>将按当前配置监听行情、管理已有仓位并调用模型。API 调用可能产生费用。</p>}
     {changed && <p className="negative" role="alert">账户状态或连接已变化，请关闭弹窗后重新核对。</p>}
   </Dialog>
@@ -106,6 +105,7 @@ export function TradingControls({account,preview,logout,exiting}) {
     } else request(action);
   };
   const command=action=><RunButton kind={action==="resume"?"start":action}
+    title={["start","resume"].includes(action)&&c?.online&&!c.canStart?"请先在账户设置验证 API Key 并启用模型":undefined}
     disabled={disabled || !canRequest(c,action)} onClick={()=>begin(action)}>
     {actionLabels[action]}
   </RunButton>;

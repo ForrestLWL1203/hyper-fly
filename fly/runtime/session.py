@@ -348,7 +348,7 @@ class LiveSession(Session):
     def _apply_change(self, now):
         change = self._change
         self.handoff = recovery.handoff(self.state, "MODEL", previous=self.handoff)
-        self.recorder.review_gate = self.review_vote = None
+        self.recorder.review_gate = self.review_vote = self.pending_review = None
         previous = continuation.signature(self)
         self.model = change["model"]
         self.binding = change["binding"]
@@ -424,7 +424,8 @@ class LiveSession(Session):
                 # backdate a completion to the beginning of a slow pulse.
                 d.response = max(now, self._clock()) if self._clock else now
                 d.fixture = dict(status=done.status, receipt=done.receipt, choice=done.choice)
-                if self.supervised_model and done.status in ("AUTH_ERROR", "MISSING_OR_INVALID_KEY"):
+                if (self.supervised_model and not self.switching
+                        and done.status in ("AUTH_ERROR", "MISSING_OR_INVALID_KEY")):
                     self.auth_failure_ms = now
                     if self.credential_ref:
                         # Commit the rejection with the decision. The separate
@@ -546,14 +547,17 @@ class LiveSession(Session):
             if self._next_worker is not None and not self.worker.busy and self._change is None:
                 self.worker.close()
                 self.worker, self._next_worker = self._next_worker, None
-                if self.protection_only:
+                if self.protection_only or self.supervised_model:
+                    was_offline = self.protection_only
                     self.protection_only = False
                     self.auth_failure_ms = None
                     self.rejected_credential = None
                     self.call_alert = self.balance_alert = None
+                    self.review_cancel.set()
                     self.review_cancel = ThreadEvent()
                     self.settings.model_changed()
-                    self.deferred = self.state.mode == "RUNNING" or self.state.manage_paused
+                    if was_offline:
+                        self.deferred = self.state.mode == "RUNNING" or self.state.manage_paused
             if "transition" in self.log:
                 diagnostics.emit(
                     "MODEL_HANDOVER",
@@ -592,6 +596,9 @@ class LiveSession(Session):
             facts.insert(0, ("risk", "ConfigChanged", self._risk_change, None))
         ready = self._ready(now)
         action = group.control
+        if self.protection_only and self.control_pending in ("start", "resume"):
+            # Key revocation can race an accepted command waiting for fresh quotes.
+            self.control_pending = action = None
         if not action and self._can_retry_control(now):
             action = self.control_pending
         due = self._response_due() == now

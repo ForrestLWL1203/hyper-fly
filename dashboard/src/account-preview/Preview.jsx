@@ -102,14 +102,14 @@ function Accounts(){
       <AccountRows models={models} active={active} pending={pending} id={id} select={id=>dispatch({type:"select",id})}
         wallet={wallet&&{...wallet,verified:true}} checking={checking} open={open} recheck={recheck}
         pendingAction={pending&&<button className="link" disabled={!!checking||!keys[pending]?.verified}
-          onClick={()=>{dispatch({type:"restart"});notify("已模拟重启，当前使用 "+catalog[pending].name)}}>模拟重启</button>}/>
+          onClick={()=>{dispatch({type:"restart"});notify("当前使用 "+catalog[pending].name)}}>模拟切换</button>}/>
       {(modal==="key"||modal==="wallet")&&<CredentialDialog wallet={wallet} existing={modal==="key"?key:wallet}
         provider={modal==="key"?provider:null} close={close} save={modal==="key"?saveKey:saveWallet}/>}
       {modal==="enable"&&<Dialog small title={"启用 "+provider.name+"？"} close={close} footer={<>
         <button className="subtle push" onClick={close}>取消</button>
         <button className="primary" disabled={!canEnable(state,id)||!!checking} onClick={()=>{dispatch({type:"enable",id});close()}}>确认启用</button>
       </>}>
-        <p>模拟引擎重启后将使用 {provider.model}，重启前仍由 {catalog[active].name} 决策。</p>
+        <p>确认后，引擎将自动切换至 {provider.model} 进行决策和复盘，交易状态保持不变。</p>
         {pending&&<p className="fine">将替换之前待生效的 {catalog[pending].name} 设置。</p>}
       </Dialog>}
       {message&&<div role="status" className="toast">{message}</div>}

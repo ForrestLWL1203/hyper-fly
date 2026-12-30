@@ -7,7 +7,20 @@ import {strategyName} from "../src/data.js";
 const sample = (mode = "PAUSED") => ({
   versions:{positions:"p",inventory:"i"},strategy:"aggressive",model:"mock",now:123,
   accountVersion:9,quote:{row:{price:48000,pnl:42}},
-  control:{mode,online:true,revision:18,pending:null,error:null,token:"test-session"},
+  control:{mode,canStart:true,online:true,revision:18,pending:null,error:null,token:"test-session"},
+});
+
+test("start requires a verified active model even on a connected service",()=>{
+  const c=sample("STOPPED").control;
+  assert.equal(canRequest(c,"start"),true);
+  for(const canStart of [undefined,false,null,"true"]) {
+    const blocked={...c,canStart,canSwitch:true};
+    assert.equal(canRequest(blocked,"start"),false);
+    assert.equal(canRequest(blocked,"switch"),true);
+    assert.equal(canRequest({...blocked,mode:"PAUSED"},"resume"),false);
+    assert.equal(canRequest({...blocked,mode:"PAUSED"},"stop"),true);
+    assert.equal(canRequest({...blocked,mode:"PAUSED",canManage:true},"close"),true);
+  }
 });
 
 test("model warnings clear on SSE recovery without locking manual exits or switching page versions",()=>{

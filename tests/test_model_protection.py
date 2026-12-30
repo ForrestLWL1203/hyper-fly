@@ -115,6 +115,8 @@ class ModelProtectionTests(TestCase):
             s = run.session
             self.assertTrue(s.protection_only)
             self.assertEqual(s.state.mode, "PAUSED")
+            with self.assertRaisesRegex(ValueError, control.MODEL_REQUIRED):
+                control.submit(self.root, "resume", control.view(self.root)["revision"])
             control.submit(self.root, "close", control.view(self.root)["revision"],
                            plan_id=s.state.plan.plan_id, account_version=s.state.version)
             self.tick(run, 610)
@@ -175,6 +177,50 @@ class ModelProtectionTests(TestCase):
             self.assertEqual(len(worker.requests), 1)
             self.assertTrue(worker.requests[0]["held"])
             self.assertNotIn("OPEN", worker.requests[0]["actions"])
+            return {"stopped": "SIGTERM"}
+
+        self.serve(feed)
+
+    def test_active_key_rotation_and_provider_change_keep_protection_and_fence_old_reply(self):
+        self.stage(paused=True, missing=True)
+        accounts._model_result(self.root, self.profile, self.key, True, True)
+
+        async def feed(run, **_):
+            s, watch = run.session, run.availability
+            old = s.worker
+            old.close()
+            s.worker = old = Controlled(s.store)
+            self.tick(run, 601, mark(600), book(600))
+            self.assertTrue(old.busy)
+            previous = s.review_cancel
+            for index, provider in enumerate(("deepseek", "qwen")):
+                profile = catalog.load()[1][provider]
+                secret = f"local-replacement-{index}"
+                accounts._model_result(self.root, profile, secret, True, True)
+                access.write(self.root.parent / "runtime.json", dict(mode="api", provider=provider))
+                worker = Controlled(s.store)
+                with patch("fly.runtime.availability.Worker", return_value=worker):
+                    await watch.poll(s, cli.wall_ms)
+                self.assertTrue(s.switching)
+                self.assertTrue(old.cancelled)
+                old.answer("CLOSE", execution="TAKER")
+                t = 605 + index * 100
+                self.tick(run, t)
+                self.tick(run, t + 1)
+                await watch.poll(s, cli.wall_ms)
+                self.tick(run, t + 12, mark(t + 11), book(t + 11))
+                self.assertTrue(old.closed)
+                self.assertTrue(previous.is_set())
+                self.assertFalse(s.review_cancel.is_set())
+                self.assertIs(s.worker, worker)
+                self.assertEqual(s.model, provider)
+                self.assertEqual(s.binding["model_name"], profile.model)
+                self.assertEqual(control.view(self.root)["model_ref"], access.identity(profile, secret))
+                self.assertEqual((s.state.mode, s.state.plan.stop), ("PAUSED", Decimal("47500")))
+                self.assertEqual(s.state.account.qty, Decimal("0.01"))
+                self.assertTrue(worker.busy)
+                old, previous = worker, s.review_cancel
+            self.assertTrue(s.store.verify())
             return {"stopped": "SIGTERM"}
 
         self.serve(feed)
@@ -324,7 +370,7 @@ class ModelProtectionTests(TestCase):
             accounts._model_result(self.root, self.profile, self.key, True, True)
         ref = access.identity(self.profile, self.key)
         watch = Availability(self.root, x.owner, self.enterContext(ExitStack()),
-                             provider="deepseek", ref=ref, offline=False)
+                             ref=ref, offline=False)
         x.advance(1, mark(0), book(0))
         x.worker.answer(error="AUTH_ERROR")
         x.advance(10)

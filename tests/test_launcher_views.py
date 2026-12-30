@@ -71,7 +71,7 @@ class LauncherViews(TestCase):
         versions = dict(dashboard="release1", runtime="release2")
         info = dict(
             ok=True,
-            runtimeMode="模拟 WAIT",
+            runtimeMode="未启用模型",
             dashboardHttp=200,
             url="http://localhost:8820",
             tunnel="ssh command",

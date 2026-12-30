@@ -11,14 +11,14 @@ def _mode(ex, cfg):
     if not ex.exists(cfg.app_dir + "/run/runtime.json"):
         if ex.exists(f"{cfg.app_dir}/run/account/costs.sqlite"):
             return "配置缺失"
-        return "模拟 WAIT"
+        return "未启用模型"
     probe = f"""import json
 with open('{cfg.app_dir}/run/runtime.json') as f:
     obj=json.load(f)
-print(obj['mode'] if obj['mode'] in ('api','mock') else 'invalid')
+print(obj['mode'] if obj['mode'] in ('api','mock','disabled') else 'invalid')
 """
     result = ex.run(f"{environment.python(cfg)} -B -c {_q(probe)}")
-    return {"api": "API · 按配置计费", "mock": "模拟 WAIT"}.get(
+    return {"api": "API · 按配置计费", "mock": "未启用模型", "disabled": "未启用模型"}.get(
         result.out.strip(), "配置异常"
     )
 

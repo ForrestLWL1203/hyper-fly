@@ -305,7 +305,7 @@ def _resume_path(path):
         )
 
 
-def _restore_options(store, args, payload):
+def _restore_options(store, args, payload, *, protection_only=False):
     check(store.session_mode and store.state is not None, "NOT_LIVE_SESSION")
     cp = store.decision_checkpoint()
     runtime = cp.get("runtime")
@@ -316,7 +316,7 @@ def _restore_options(store, args, payload):
     budget_id = runtime.get("binding", {}).get("budget_id")
     if cp["model"] != "mock":
         check(budget_id, "MISSING_BUDGET_IDENTITY")
-        check(args.send or args.mock, "EXPLICIT_MODE_REQUIRED")
+        check(args.send or args.mock or protection_only, "EXPLICIT_MODE_REQUIRED")
     check(args.send or budget_id or args.db is None, "API_OPTIONS_REQUIRE_SEND")
     trader = args.trader or runtime.get("trader", "proactive")
     if initial.payload.get("strategy"):
@@ -349,6 +349,7 @@ def execute(args, *, controller=None):
             _ask_key(args, stack)
         profile = _profile(args) if controller is None else controller.profile
         availability = getattr(controller, "availability", None)
+        protection_only = bool(getattr(controller, "protection_only", False))
         if controller is not None:
             check(args.resume and bool(profile) == args.send, "INVALID_CONTROL_STATE")
         payload = _payload(args.init) if args.init else None
@@ -375,7 +376,9 @@ def execute(args, *, controller=None):
         store = stack.enter_context(Store(path, compact=True))
         budget_id = None
         if args.resume:
-            payload, budget_id, trader, texts = _restore_options(store, args, payload)
+            payload, budget_id, trader, texts = _restore_options(
+                store, args, payload, protection_only=protection_only,
+            )
         costs = None
         if args.news_db:
             diagnostics.emit("NEWS_DB_IGNORED", "WARNING")
@@ -437,10 +440,11 @@ def execute(args, *, controller=None):
                 resume=args.resume,
                 binding=binding,
                 trader=trader,
-                allow_mock=args.mock,
+                allow_mock=args.mock or protection_only,
                 recovery_close=controller.recovery_close() if controller else None,
             )
             session.costs_path = db if costs is not None else None
+            session.protection_only = protection_only
             if availability:
                 session.supervised_model = True
                 session.protection_only = availability.offline

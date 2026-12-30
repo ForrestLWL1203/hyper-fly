@@ -23,22 +23,18 @@ class _Ready:
 class Availability:
     """Check local receipts only. Never probe a provider on the trading thread."""
 
-    def __init__(self, root, mailbox, stack, *, provider, ref, offline):
+    def __init__(self, root, mailbox, stack, *, ref, offline, rejected=None):
         self.root, self.mailbox, self.stack = root, mailbox, stack
-        self.provider, self.ref, self.offline = provider, ref, offline
-        self.changed = False
+        self.ref, self.offline = ref, offline
         self._recovering = None
+        self.rejected = rejected
+        self._managed_vars = set()
 
-    def _inspect(self, offline, failed_at):
+    def _inspect(self, failed_at):
         with access.locked(self.root, shared=not failed_at):
-            if not offline:
-                # Replacing a healthy key is still staged until operator restart.
-                # Only explicit revocation of the loaded key suspends it here.
-                proof = access.verification(self.root, self.provider, self.ref)
-                return bool(proof and not proof["verified"])
             config = access.runtime_config(self.root)
             provider = config.get("provider")
-            if not provider or (self.provider and provider != self.provider):
+            if not provider:
                 return None
             path = self.root.parent / config["config"] if "config" in config else catalog.DEFAULT
             profile = catalog.load(path)[1][provider]
@@ -56,6 +52,18 @@ class Availability:
                 return _Ready(profile, ref, secret)
             return None
 
+    def _selected(self, failed_at):
+        try:
+            return self._inspect(failed_at)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError) as exc:
+            diagnostics.failure("MODEL_SETTINGS_UNAVAILABLE", exc, throttle=True)
+            return None
+
+    def standby_ref(self):
+        failed_at = self.rejected["at"] if self.rejected and self.rejected["ref"] == self.ref else None
+        selected = self._selected(failed_at)
+        return selected.ref if selected else None
+
     def _publish(self, model, ref):
         row = self.mailbox.read()
         if (row["model"], row["model_ref"]) == (model, ref):
@@ -70,35 +78,35 @@ class Availability:
             if not self._publish(model, ref):
                 return
             self._recovering = None
+            self.offline = False
             diagnostics.emit("MODEL_RESTORED", model=actor.model, time_ms=clock())
         offline = actor.protection_only
         if offline:
-            self.offline = self.changed = True
+            self.offline = True
             self._publish(PROTECTION_ONLY, None)
-        try:
-            result = await asyncio.to_thread(self._inspect, offline, actor.auth_failure_ms)
-        except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError) as exc:
-            diagnostics.failure("MODEL_SETTINGS_UNAVAILABLE", exc, throttle=True)
-            return
+        result = await asyncio.to_thread(self._selected, actor.auth_failure_ms)
         if actor.stopping or actor.failed or actor.switching or actor.protection_only != offline:
             return
-        if not offline:
-            if result:
+        if not result:
+            if not offline:
                 actor.suspend_model("MODEL_VERIFICATION_REQUIRED")
-                self.offline = self.changed = True
+                self.offline = True
                 self._publish(PROTECTION_ONLY, None)
             return
         if (
-            not result or actor.worker.busy or actor.pending or actor.control_pending
+            (not offline and result.ref == self.ref) or actor.control_pending
+            or (offline and (actor.worker.busy or actor.pending))
             or self.mailbox.read()["pending"] or actor.state.mode not in ("RUNNING", "PAUSED")
         ):
             return
         profile = result.profile
         var = KEYS[profile.provider]
-        if var in os.environ:
-            self.stack.callback(os.environ.__setitem__, var, os.environ[var])
-        else:
-            self.stack.callback(os.environ.pop, var, None)
+        if var not in self._managed_vars:
+            if var in os.environ:
+                self.stack.callback(os.environ.__setitem__, var, os.environ[var])
+            else:
+                self.stack.callback(os.environ.pop, var, None)
+            self._managed_vars.add(var)
         os.environ[var] = result.secret
         identity = actor.binding["budget_id"]
         worker = Worker(profile, actor.costs_path, expected_identity=identity)
@@ -113,9 +121,7 @@ class Availability:
             worker.close()
             raise
         self._recovering = profile.model, result.ref
-        self.provider, self.ref = profile.provider, result.ref
-        actor.credential_ref = result.ref
-        self.changed = True
+        self.ref = actor.credential_ref = result.ref
 
     async def run(self, actor, clock):
         while True:
@@ -125,4 +131,4 @@ class Availability:
                 if actor.failed:
                     raise
                 diagnostics.failure("MODEL_WATCH_FAILED", exc, throttle=True)
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.1 if self._recovering else 2)

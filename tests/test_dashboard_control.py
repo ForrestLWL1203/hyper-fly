@@ -173,9 +173,15 @@ class DashboardControl(TestCase):
         offline = self.request()["control"]
         self.assertFalse(offline["online"])
         self.request({"action": "start", "revision": offline["revision"]}, expected=409)
-        with control.owner(self.root, mode="STOPPED", strategy=FAST, model="本地模拟") as owner:
+        with control.owner(self.root, mode="STOPPED", strategy=FAST, model="未启用模型"):
+            blocked = self.request()["control"]
+            self.assertFalse(blocked["canStart"])
+            self.request({"action": "start", "revision": blocked["revision"]}, expected=409)
+            self.assertIsNone(control.view(self.root)["pending"])
+        with control.owner(self.root, mode="STOPPED", strategy=FAST, model="test", model_ref="test:id") as owner:
             initial = self.request()["control"]
             self.assertTrue(initial["online"])
+            self.assertTrue(initial["canStart"])
             command = {"action": "start", "revision": initial["revision"]}
             ack = self.request(command, expected=202)["control"]
             self.assertEqual((ack["mode"], ack["pending"]), ("STOPPED", "start"))

@@ -250,11 +250,6 @@ def update(root, body, wrapper):
                     ref and ref == access.identity(profiles[active], access.provider_key(root, active)),
                     "UNVERIFIED",
                 )
-            else:
-                check(
-                    control.view(root)["model"] == "本地模拟" or not (root / "costs.sqlite").exists(),
-                    "UNVERIFIED",
-                )
         elif action == "verifyKey":
             check("tail" in dto["models"][provider], "MISSING_KEY")
             secret = access.provider_key(root, provider)
@@ -296,7 +291,7 @@ def update(root, body, wrapper):
         if action == "enable":
             access.write(root.parent / "runtime.json", dict(cfg, mode="api", provider=provider))
         elif action == "cancelEnable":
-            restored = dict(cfg, provider=active) if active else dict(mode="mock")
+            restored = dict(cfg, provider=active) if active else dict(mode="disabled")
             if "strategy" in cfg:
                 restored["strategy"] = cfg["strategy"]
             access.write(root.parent / "runtime.json", restored)

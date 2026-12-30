@@ -26,7 +26,7 @@ export function AccountRows({
   return <>
     <section aria-label="AI 模型">
       <div className="section-head"><h2>AI 模型</h2>
-        <span className="section-note">{offline?"引擎离线":protecting?"AI 不可用":"当前使用"} <b>{protecting?"":models[active]?.name||(offline?"":"本地 WAIT")}</b></span>
+        <span className="section-note">{offline?"引擎离线":protecting?"AI 不可用":"当前使用"} <b>{protecting?"":models[active]?.name||(offline?"":"未启用模型")}</b></span>
       </div>
       <dl className="account-row">
         <Field title="服务商">
@@ -51,7 +51,7 @@ export function AccountRows({
       </dl>
       {!verified&&<p className="account-guide" id="key-help">{!item.tail?"设置 API Key 并验证通过后，才可启用该模型。":item.at?"密钥验证失败，请更换 API Key 后重新验证。":"API Key 通过验证后才可启用。"}</p>}
       {pending&&<div className="pending-note" role="status">
-        <span>{models[pending].name}{pending===active?" 的新密钥":" 模型"}{!models[pending].verified?"需要重新验证。":protecting?"已验证。原服务商可在运行中自动恢复，跨服务商切换需重启引擎。":pendingAction?"将在模拟引擎重启后生效。":"待生效，请在 Launcher 重启模拟引擎。"}</span>
+        <span>{models[pending].name}{pending===active?" 的新密钥":" 模型"}{!models[pending].verified?"需要重新验证。":offline?"将在引擎上线后自动生效。":"已验证，等待引擎切换。"}</span>
         {pendingAction}
         {withdraw&&<button className="link" disabled={busy} onClick={withdraw}>撤回切换</button>}
       </div>}

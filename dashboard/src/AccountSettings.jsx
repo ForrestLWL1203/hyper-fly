@@ -71,8 +71,8 @@ function EnableDialog({dialog,close,busy,blocked,failure,submit}){
     <button className="primary" disabled={blocked||busy||!allowed}
       onClick={()=>submit(action)}>{busy?"提交中…":withdraw?"确认撤回":"确认启用"}</button>
   </>}>
-    {withdraw?<p>撤回切换到 {data.models[data.pending].name} 的计划。下次重启模拟引擎时，将继续使用 {data.models[data.active]?.name||"本地 WAIT"}。已保存的密钥会保留。</p>:<>
-      <p>在 Launcher 重启模拟引擎后，将使用 {item.model} 决策和复盘。模型调用可能产生费用。</p>
+    {withdraw?<p>撤回切换到 {data.models[data.pending].name} 的计划。保留当前配置和已保存的密钥。</p>:<>
+      <p>确认后，引擎将自动切换至 {item.model} 进行决策和复盘，交易状态保持不变。模型调用可能产生费用。</p>
       {data.pending&&<p className="fine">将替换之前待生效的 {data.models[data.pending].name} 设置。</p>}
     </>}
     {failure?<Problem>{failure}</Problem>:blocked&&!busy&&<Problem>{conflict}</Problem>}

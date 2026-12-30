@@ -46,6 +46,7 @@ export function modelAlert(data) {
 
 export function canRequest(c, action) {
   return c?.online === true && c.pending === null &&
+    (!["start","resume"].includes(action) || c.canStart===true) &&
     (action!=="switch" || c.canSwitch===true) &&
     (!["close","cancel"].includes(action)||c.canManage===true) &&
     Object.hasOwn(allowed,c.mode) && allowed[c.mode].includes(action);

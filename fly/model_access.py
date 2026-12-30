@@ -36,14 +36,14 @@ def runtime_config(root):
     try:
         settings = load_json(read(root.parent / "runtime.json"))
     except FileNotFoundError:
-        if (root / "costs.sqlite").exists():
-            raise ValueError("MISSING_RUNTIME_CONFIG")
-        settings = {"mode": "mock"}
+        settings = {"mode": "disabled"}
     keys(settings, "mode", "provider config strategy")
     initial = settings.get("strategy", "conservative")
     check(initial in STRATEGIES, "STRATEGY_MISMATCH")
-    if settings["mode"] == "mock":
+    if settings["mode"] in ("disabled", "mock"):
         keys(settings, "mode", "strategy")
+        # Read old deployment files without granting synthetic trading authority.
+        settings["mode"] = "disabled"
     else:
         provider = settings.get("provider")
         check(
@@ -148,8 +148,6 @@ def verification(root, provider, ref):
 
 def loaded_ref(root, profile, secret):
     ref = identity(profile, secret)
-    # Operator-provisioned legacy credentials keep their existing boot path.
-    if proof_path(root, profile.provider).parent.exists():
-        record = verification(root, profile.provider, ref)
-        check(record and record["verified"], "MODEL_VERIFICATION_REQUIRED")
+    record = verification(root, profile.provider, ref)
+    check(record and record["verified"], "MODEL_VERIFICATION_REQUIRED")
     return ref

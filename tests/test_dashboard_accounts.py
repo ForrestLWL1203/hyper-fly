@@ -166,11 +166,10 @@ class AccountAPI(TestCase):
         )
         custom.write_text(DEFAULT.read_text().replace("deepseek-flash", "different-model"))
         self.assertFalse(self.request(path=ACCOUNT)["models"]["deepseek"].get("verified"))
-        with (
-            patch.object(deployed, "_serve", return_value=None),
-            self.assertRaisesRegex(ValueError, "MODEL_VERIFICATION_REQUIRED"),
-        ):
+        with patch.object(deployed, "_serve", return_value=None) as standby:
             deployed.serve(self.root)
+            self.assertIsNone(standby.call_args.kwargs["profile"])
+            self.assertIsNone(standby.call_args.args[1].availability.ref)
         custom.write_bytes(DEFAULT.read_bytes())
         key.write_text(SAMPLE + "-other")
         self.assertFalse(self.request(path=ACCOUNT)["models"]["deepseek"].get("verified"))
@@ -242,13 +241,13 @@ class AccountAPI(TestCase):
         self.assertEqual(self.request(path=ACCOUNT), verified)
         self.save("enable", provider="qwen", confirmed=True, expected=422)
 
-    def test_cancel_rejected_pending_before_engine_restart(self):
+    def test_cancel_rejected_pending_before_engine_load(self):
         self.save("saveKey", SAMPLE, provider="gpt")
         self.save("enable", provider="gpt", confirmed=True)
         self.save("cancelEnable", confirmed=False, expected=400)
         restored = self.save("cancelEnable", confirmed=True)
         self.assertIsNone(restored["pending"])
-        self.assertEqual(deployed._settings(self.root, None)[1], ["--mock"])
+        self.assertEqual(deployed._settings(self.root, None)[1], [])
         self.save("enable", provider="gpt", confirmed=True)
         with patch.object(deployed, "_serve", return_value=None):
             deployed.serve(self.root)
@@ -278,11 +277,10 @@ class AccountAPI(TestCase):
         with patch.object(deployed, "_serve", return_value=None):
             deployed.serve(self.root)
         model_access.proof_path(self.root, "gpt").unlink()
-        with (
-            patch.object(deployed, "_serve", return_value=None),
-            self.assertRaisesRegex(ValueError, "MODEL_VERIFICATION_REQUIRED"),
-        ):
+        with patch.object(deployed, "_serve", return_value=None) as standby:
             deployed.serve(self.root)
+            self.assertIsNone(standby.call_args.kwargs["profile"])
+            self.assertIsNone(standby.call_args.args[1].availability.ref)
         self.assertNotIn("verified", self.request(path=ACCOUNT)["models"]["gpt"])
 
     def test_no_dashboard_downgrade_or_credential_leak_in_sse(self):
