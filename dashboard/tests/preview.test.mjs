@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {createDemo} from "../scripts/fixtures.mjs";
+import {demoApi, previewPlugin, readOnlyProxy} from "../scripts/preview.mjs";
+
+const now = Date.parse("2026-12-29T12:00:00Z");
+const api = demoApi(createDemo("aggressive", now));
+const host = "127.0.0.1:5173";
+const request = (url, headers = {}, method = "GET") => ({
+  url, method, headers:{host, ...headers}, socket:{localPort:5173},
+});
+
+test("preview pages match the small read contract and omit withdrawn entries", () => {
+  const status = api("/demo-api/status");
+  assert.equal(status.now, now);
+  assert.equal(status.control, undefined);
+  const page = api("/demo-api/positions");
+  assert.equal(page.rows.length, 8);
+  assert.deepEqual(page.counts, {all:21, active:1, closed:20});
+  assert.equal(page.summary.opens, page.counts.all);
+  assert.ok(!page.rows.some(p => p.orders || p.detail || p.events));
+  const detail = api("/demo-api/position?id=" + page.rows[0].id);
+  assert.equal(detail.orders.length, 2);
+  assert.equal(detail.fills.length, 3);
+  assert.ok(detail.fills.every(f => !("source" in f) && !("note" in f)));
+  const last = api("/demo-api/positions?page=99");
+  assert.equal(last.page, 3);
+  assert.deepEqual(api("/demo-api/positions?focus=" + last.rows.at(-1).id), last);
+  const shorts = api("/demo-api/positions?side=SHORT&kind=active");
+  assert.deepEqual(shorts.counts, {all:9, active:0, closed:9});
+  assert.equal(shorts.rows.length, 0);
+});
+
+test("preview decisions support stable history, filters and bidirectional links", () => {
+  const page = api("/demo-api/decisions");
+  assert.equal(page.rows.length, 20);
+  assert.ok(page.rows.every(d => d.summary.length <= 24 && !("reason" in d) && !("qty" in d)));
+  const until = page.rows.at(-1).at;
+  const rest = api("/demo-api/decisions?until=" + until);
+  assert.equal(rest.counts.all, page.counts.all - 20);
+  assert.ok(rest.rows.every(d => d.at < until));
+  const waiting = api("/demo-api/decisions?kind=WAIT&days=1").rows;
+  assert.ok(waiting.some(d => d.action === "HOLD" && d.symbol === "BTC"));
+  assert.ok(waiting.some(d => d.action === "WAIT" && d.symbol == null));
+  const failures = api("/demo-api/decisions?kind=issues").rows;
+  assert.ok(failures.length && failures.every(d => !d.success));
+  const {id} = api("/demo-api/positions").rows[0];
+  const {decisionId} = api("/demo-api/position?id=" + id).fills[0];
+  const d = api("/demo-api/decision?id=" + decisionId);
+  assert.equal(d.positionId, id);
+  assert.ok(d.reason && d.result);
+  assert.equal(d.inputTokens + d.outputTokens, d.tokens);
+});
+
+test("Vite preview middleware has no SSE, write, or live fallback", () => {
+  let middleware;
+  previewPlugin().configureServer({middlewares:{use(handler) { middleware = handler; }}});
+  function run(req) {
+    let status;
+    middleware(req, {writeHead(code){status = code;}, end() {}}, () => {status = "next";});
+    return status;
+  }
+  assert.equal(run(request("/demo-api/status")), 200);
+  assert.equal(run(request("/demo-api/settings")), 200);
+  assert.equal(run(request("/demo-api/settings", {}, "POST")), 404);
+  assert.equal(run(request("/demo-api/root-prompt?strategy=aggressive")), 404);
+  assert.equal(run(request("/demo-api/position?id=unknown")), 404);
+  assert.equal(run(request("/demo-api/events")), 404);
+  assert.equal(run(request("/demo-api/status", {}, "POST")), 404);
+  assert.equal(run(request("/api/status")), "next");
+});
+
+test("settings preview has a separate version and no paper controls or prompt text", () => {
+  const status = api("/demo-api/status?view=settings");
+  const page = api("/demo-api/settings");
+  assert.deepEqual(status.versions, {settings:0});
+  assert.equal(status.control, undefined);
+  assert.equal(status.versions.settings, page.revision);
+  assert.equal(page.equity, String(api("/demo-api/positions").summary.equity));
+  assert.deepEqual(Object.keys(page).sort(), ["equity","general","revision","risk"]);
+});
+
+test("development proxy forwards only local same-origin GETs, including the SSE stream", () => {
+  for (const path of ["status", "dashboard", "positions", "position", "decisions", "decision", "events", "exposure", "settings", "root-prompt?strategy=conservative"]) {
+    const req = request("/api/" + path, {origin:"http://" + host, cookie:"local", authorization:"local"});
+    assert.equal(readOnlyProxy.bypass(req), undefined);
+    assert.equal(req.headers.origin, readOnlyProxy.target);
+    assert.equal(req.headers.cookie, undefined);
+    assert.equal(req.headers.authorization, undefined);
+  }
+  for (const req of [
+    request("/api/control"), request("/api/status", {}, "POST"),
+    request("/api/settings", {}, "POST"),
+    request("/api/root-prompt?strategy=conservative", {origin:"http://localhost:4999"}),
+    request("/api/events", {origin:"http://localhost:4999"}),
+    request("/api/status", {host:"other.test:5173"}),
+    request("/api/status", {"sec-fetch-site":"cross-site"}),
+    request("/api/status", {"x-hyperfly-origin":"https://example.com"}),
+  ]) assert.equal(readOnlyProxy.bypass(req), false);
+});

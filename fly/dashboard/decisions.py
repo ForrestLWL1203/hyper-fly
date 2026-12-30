@@ -1,0 +1,505 @@
+"""Read-only dashboard projection. Never expose system/market prompts or provider envelopes."""
+
+from bisect import bisect_right
+from collections import defaultdict
+from contextlib import ExitStack, closing
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+from fly.decision.context import TRIGGERS
+from fly.decision.ledger import _REASONS
+from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
+from fly.decision.wire import _UNSAFE, valid_entry_reference
+from fly.market.model import digest
+from fly.models.budget import Budget, _usage
+from fly.review.history import _path, _tables
+from fly.review.protocol import parse_reply
+from fly.runtime.accounting import billing_fields
+from fly.store import _unpack
+
+_ZONE = timezone(timedelta(hours=8))
+_DAY = 86_400_000
+_WAKE = dict(
+    TRIGGERS,
+    SCHEDULED="定时唤醒",
+    STARTUP="启动检查",
+    RECOVERY="恢复复核",
+    CALENDAR_APPROACHING="日历预警",
+    CALENDAR_RELEASE="经济数据公布",
+    binance_shock="币安异动",
+    watch="条件触发",
+    HANDOVER="模型或准则变更",
+)
+_REASON = dict(
+    _REASONS,
+    REPLY_TIMEOUT="等待模型回复超时",
+    STALE_REQUEST="决策期间账户状态有变化",
+    STALE_EXECUTION="行情已失效",
+    INTERRUPTED="运行中断",
+    INPUT_LIMIT="超过输入上限",
+    WRONG_ID="回复与快照不匹配",
+    TRUNCATED="模型回复不完整",
+    EMPTY="模型回复为空",
+    FILL_DURING_CANCEL="撤单期间出现新成交，仓位已变化",
+    RESTORE_LIMIT="超出可恢复的加仓额度",
+    CANCEL_UNCONFIRMED="未确认原委托的撤单结果",
+    PLAN_PENDING="上次调仓尚未完成",
+    NOT_CANCELABLE="委托已失效或正在撤销",
+)
+_ACTIONS = {"OPEN", "ADD", "REDUCE", "CLOSE", "WAIT", "CANCEL", "PROTECT", "MANAGE"}
+_REVIEWED = {"TRY": "已更新", "KEEP": "已保留", "REVERT": "已回退"}
+
+
+def _text(value, limit=240):
+    if (
+        isinstance(value, str)
+        and len(value) <= limit
+        and value.isprintable()
+        and not _UNSAFE.search(value)
+        and not re.search(r"AIza[\w-]{20,}|https?://|[<>]", value, re.I)
+    ):
+        return value
+    return ""
+
+
+def _amount(value):
+    return format(value.normalize(), "f") if isinstance(value, Decimal) else value
+
+
+def _record(uid, when, trigger, action, outcome, reason, *, source="AI", **fields):
+    row = dict.fromkeys(
+        (
+            "side",
+            "qty",
+            "price",
+            "stop",
+            "leverage",
+            "execution",
+            "detail",
+            "planId",
+            "tokens",
+            "inputTokens",
+            "outputTokens",
+            "latency",
+            "model",
+            "nextMin",
+            "fee",
+            "currency",
+            "before",
+            "after",
+        )
+    )
+    row.update(
+        id=uid,
+        time=when,
+        trigger=trigger,
+        action=action,
+        outcome=outcome,
+        reason=reason,
+        source=source,
+        **fields,
+    )
+    return row
+
+
+def _bill(row, result, costs):
+    # The paper result is authoritative. Only a missing or unfinished bill and
+    # a review need an indexed receipt lookup, never a scan across sessions.
+    bill = result
+    if result.get("model") == "mock":
+        row.update(tokens=0, inputTokens=0, outputTokens=0, model="本地模拟", fee="0")
+        return
+    if costs and result.get("billing_status") in (None, "NO_RECEIPT", "RESERVED"):
+        try:
+            receipt = costs.receipt(row["id"])
+            if receipt and (not result.get("model") or receipt["provider"] == result["model"]):
+                bill = billing_fields(receipt)
+        except (sqlite3.Error, ValueError, KeyError):
+            # An unreadable auxiliary receipt must not hide a committed order.
+            pass
+    row["model"] = _text(bill.get("model_name") or result.get("model"), 100) or None
+    if row["action"] == "REVIEW":
+        row["latency"] = bill.get("latency_ms")
+    if bill.get("currency") in ("CNY", "USD"):
+        row["currency"] = bill["currency"]
+    if usage := _usage(bill.get("usage")):
+        # Cached inputs and hidden reasoning are already included in these totals.
+        i, o = usage["input_tokens"], usage["output_tokens"]
+        row.update(inputTokens=i, outputTokens=o, tokens=i + o, fee=bill.get("actual"))
+    elif bill.get("billing_status") in ("DENIED", "NOT_SENT"):
+        row.update(inputTokens=0, outputTokens=0, tokens=0, fee="0")
+
+
+def _costs(stack, cp, out):
+    identity = cp.get("runtime", {}).get("binding", {}).get("budget_id")
+    file = out / "costs.sqlite"
+    if identity and not file.is_symlink() and file.is_file() and file.stat().st_nlink == 1:
+        try:
+            return stack.enter_context(Budget(file, expected_identity=identity, readonly=True))
+        except (sqlite3.Error, ValueError, OSError):
+            return None
+
+
+def _review_history(out, session):
+    path = _path(out)
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        return {}
+    reviews = {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("BEGIN")
+        tables = _tables(db)
+        if "attempts_v1" in tables:
+            for rid, end in db.execute(
+                "SELECT request_id,end_ms FROM attempts_v1 WHERE session=?", (session,)
+            ):
+                if re.fullmatch("review-[0-9a-f]{64}", rid):
+                    reviews[rid] = dict(end=end)
+        if "reviews_v1" in tables:
+            for rid, end, at, raw in db.execute(
+                "SELECT request_id,end_ms,recorded_ms,reply FROM reviews_v1 WHERE session=?", (session,)
+            ):
+                if not re.fullmatch("[0-9a-f]{64}", rid):
+                    continue
+                item = reviews.setdefault("review-" + rid, dict(end=end))
+                if item["end"] == end:
+                    try:
+                        reply = parse_reply(raw, review_id=rid)
+                    except ValueError:
+                        # Preserve the attempt for billing, never expose the failed payload.
+                        continue
+                    item.update(recorded=at, reply=reply)
+    return reviews
+
+
+def _reviews(out, cp, applied, styles, costs):
+    try:
+        history = _review_history(out, cp["recorder"]["session"])
+    except (sqlite3.Error, ValueError, OSError):
+        history = {}
+    for rid, change in applied.items():
+        history.setdefault(rid, dict(end=change["end_ms"]))
+    for rid, item in history.items():
+        change = applied.get(rid)
+        reply = item.get("reply", {})
+        action = change["action"] if change else reply.get("action")
+        if change:
+            outcome = _REVIEWED.get(action, "已处理")
+        else:
+            outcome = "未生效" if reply else "待核实"
+        reason = reply.get("evidence") or ("复盘准则已处理" if change else "尚无有效复盘结果")
+        when = (change or {}).get("at_ms", item.get("recorded", item["end"]))
+        row = _record(rid, when, "交易复盘", "REVIEW", outcome, reason, detail=reply.get("check"))
+        if change:
+            # Activation may precede the first trading wake using this version.
+            guidance = reply.get("guidance")
+            if guidance and digest(ROOT_PROMPT_HEADER + guidance) == change["after"]:
+                styles[change["after"]] = guidance
+            row.update(before=styles.get(change["before"]), after=styles.get(change["after"]))
+        elif reply.get("guidance"):
+            row["detail"] = "建议调整为" + reply["guidance"] + " " + reply["check"]
+        _bill(row, {}, costs)
+        yield row
+
+
+def _by_plan(state, db):
+    """Keep decision-time prices and position direction, including already closed rounds."""
+    windows = [(r["opened_ms"], r["closed_ms"], r["plan_id"]) for r in state.rounds]
+    if state.plan and state.plan.started_ms is not None:
+        windows.append((state.plan.started_ms, state.now + 1, state.plan.plan_id))
+    opened = [r[0] for r in windows]
+    held = {}
+    volume = defaultdict(Decimal)
+    for fill in state.fills:
+        held.setdefault(fill["plan_id"], "LONG" if fill["side"] > 0 else "SHORT")
+        volume[fill["order_id"]] += fill["qty"] * fill["px"]
+    stops, aborted = defaultdict(list), {}
+    for (data,) in db.execute(
+        "SELECT payload FROM events WHERE kind IN ('STOP_LOCKED','PROTECTION_TIGHTENED','PLAN_ABORTED') "
+        "ORDER BY batch,ordinal"
+    ):
+        item = _unpack(data)
+        if item["kind"] == "PLAN_ABORTED":
+            aborted[item["command_id"]] = item["reason"]
+        else:
+            stops[item["plan_id"]].append((item["time_ms"], item["stop"]))
+    by_request = defaultdict(list)
+    for order in state.orders.values():
+        if order.origin in ("AI", "REPLACE", "EXPIRY"):
+            by_request[order.decision_id].append(order)
+    configs = {}
+    leverage = None
+    for version, data in db.execute(
+        "SELECT c.version,i.payload FROM config_versions c JOIN inputs i USING(event_id) ORDER BY c.version"
+    ):
+        leverage = _unpack(data).payload.get("leverage", leverage)
+        configs[version] = leverage
+
+    def locate(row, cmd, frame):
+        cid, at = row["id"], row["time"]
+        orders = by_request[cid]
+        cancel = state.orders.get(cmd.get("order_id"))
+        if cmd.get("action") == "MANAGE":
+            if ids := cmd.get("cancel"):
+                cancel = state.orders.get(ids[0])
+            if cid in aborted:
+                row["outcome"] = "调仓未完成"
+                row["detail"] = _REASON.get(aborted[cid], "后续委托未提交")
+        pid = orders[0].plan_id if orders else cancel.plan_id if cancel else None
+        if not pid and frame.get("held"):
+            i = bisect_right(opened, at) - 1
+            if i >= 0 and at < windows[i][1]:
+                pid = windows[i][2]
+        side = cmd.get("direction") or held.get(pid)
+        if not side and cancel and not cancel.reduce_only:
+            side = "LONG" if cancel.side > 0 else "SHORT"
+        stop = cmd.get("stop_mark_px") or cmd.get("plan", {}).get("stop_mark_px")
+        if not stop and pid:
+            stop = next((p for ts, p in reversed(stops[pid]) if ts <= at), None)
+        row.update(
+            side=side,
+            planId=pid,
+            stop=_amount(stop),
+            leverage=configs.get(frame.get("config_version")) if side else None,
+        )
+        return orders, cancel, sum(volume[o.order_id] for o in orders)
+
+    return locate
+
+
+def _management(cmd):
+    parts = []
+    for key, label, unit in (
+        ("cancel", "撤单", "笔"),
+        ("replace", "改价", "笔"),
+        ("add", "加仓", "档"),
+        ("reduce", "减仓", "档"),
+    ):
+        if legs := cmd.get(key):
+            parts.append(f"{label} {len(legs)} {unit}")
+    if cmd.get("stop_mark_px"):
+        parts.append("收紧止损")
+    if cmd.get("restore_qty"):
+        parts.append("申请恢复加仓额度")
+    return "、".join(parts)
+
+
+def _orders(row, cmd, orders, cancel, volume):
+    if cmd.get("action") == "MANAGE":
+        # Never average entry and exit prices or imply acceptance equals a fill.
+        detail = [_management(cmd)]
+        for action, name in (("ADD", "加仓"), ("REDUCE", "减仓")):
+            qty = sum(o.filled for o in orders if o.action == action)
+            if qty:
+                detail.append(f"{name}实成 {_amount(qty)} BTC")
+        if active := sum(o.active for o in orders):
+            detail.append(f"{active} 笔委托仍有效")
+        return "。".join(detail)
+    if cmd.get("action") == "CANCEL" and cancel:
+        # Report the observed canceled remainder, not the entire original size.
+        row.update(price=_amount(cancel.limit_px), execution=cancel.execution)
+        if row["outcome"] == "已执行":
+            row["outcome"] = {"CANCEL_PENDING": "撤单中", "CANCELED": "已撤销", "FILLED": "已成交"}.get(
+                cancel.status, "已执行"
+            )
+            if cancel.status == "CANCELED":
+                row["qty"] = _amount(cancel.canceled)
+        return ""
+    if cmd.get("action") not in ("OPEN", "ADD", "REDUCE", "CLOSE"):
+        return ""
+    legs = cmd.get("legs", [cmd])
+    qty = sum(Decimal(leg["qty"]) for leg in legs)
+    routes = {leg["execution"] for leg in legs}
+    row.update(
+        qty=_amount(qty),
+        execution=routes.pop() if len(routes) == 1 else None,
+        price=legs[0]["limit_px"] if len(legs) == 1 else None,
+    )
+    detail = []
+    if len(legs) > 1:
+        detail.append(
+            "分笔委托 "
+            + "、".join(f"{leg['execution']} {leg['qty']} BTC @ ${leg['limit_px']}" for leg in legs)
+        )
+    if not orders:
+        return "。".join(detail)
+    filled = sum(o.filled for o in orders)
+    if any(o.status == "CANCEL_PENDING" for o in orders):
+        row["outcome"] = "撤单中"
+    elif any(o.active for o in orders):
+        row["outcome"] = (
+            "部分成交"
+            if filled
+            else "待提交"
+            if all(o.status == "PENDING" for o in orders)
+            else "已挂单"
+        )
+    elif filled:
+        enough = (
+            cmd.get("complete_entry") and len(legs) == 1
+            and filled * 10 >= qty * 9
+        )
+        row["outcome"] = "已成交" if filled >= qty else "建仓完成" if enough else "部分成交"
+    else:
+        row["outcome"] = "已撤销" if any(o.can_rest for o in orders) else "未成交"
+    if any(o.origin == "EXPIRY" for o in orders):
+        detail.append("撤单确认后按余量转 IOC 补单")
+    if filled:
+        avg = round(volume / filled, 2)
+        detail.append(f"实成 {_amount(filled)} BTC，均价 ${avg:,.2f}")
+    detail.extend(dict.fromkeys(_REASONS[o.reason] for o in orders if o.reason in _REASONS))
+    return "。".join(detail)
+
+
+def _month(now):
+    date = datetime.fromtimestamp(now / 1000, _ZONE)
+    month = date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    next_month = (month + timedelta(days=32)).replace(day=1)
+    return int(month.timestamp()) * 1000, int(next_month.timestamp()) * 1000
+
+
+def _projected(used, start, now):
+    first, through = _month(now)
+    elapsed = now - max(first, start)
+    if used is not None and elapsed >= _DAY:
+        return used + round(used * (through - now) / elapsed)
+
+
+def _usage_totals(rows, start, now):
+    first, _ = _month(now)
+    complete = [r for r in rows if r["action"] != "PENDING" and r["source"] == "AI"]
+    reviews = sum(r["action"] == "REVIEW" for r in complete)
+    delayed = [r["latency"] for r in complete if r["action"] != "REVIEW" and r["latency"] is not None]
+
+    def total(key, since=0):
+        values = [r[key] for r in complete if r["time"] >= since]
+        return sum(values) if None not in values else None
+
+    used = total("tokens", first)
+    return dict(
+        count=len(complete) - reviews,
+        reviews=reviews,
+        tokens=total("tokens"),
+        inputTokens=total("inputTokens"),
+        outputTokens=total("outputTokens"),
+        monthTokens=used,
+        projected=_projected(used, start, now),
+        avgLatency=round(sum(delayed) / len(delayed)) if delayed else None,
+    )
+
+
+def _decision(cid, frame, state, locate, result, late, costs):
+    pending = not result
+    action = result.get("action")
+    if action not in _ACTIONS:
+        action = "PENDING" if pending else "ERROR"
+    code = result.get("reason")
+    label = _REASON.get(code)
+    rejected = result.get("outcome") == "REJECTED"
+    if pending:
+        outcome = "思考中"
+    elif rejected:
+        outcome = "超时" if code == "REPLY_TIMEOUT" else "已拒绝"
+    else:
+        outcome = "已执行"
+    notes = result.get("notes", {})
+    why = _text(notes.get("why")) or label or ("等待模型回复" if pending else "未记录判断依据")
+    row = _record(
+        cid,
+        frame["time"],
+        frame["trigger"],
+        action,
+        outcome,
+        why,
+        latency=result.get("delay_ms") if code != "INTERRUPTED" else None,
+        nextMin=result.get("next_min"),
+    )
+    cmd = json.loads(state.identities.get("command/" + cid, "{}"))
+    status = _orders(row, cmd, *locate(row, cmd, frame))
+    details = [row["detail"]] if row["detail"] else []
+    if rejected and why != label:
+        details.append(label or "指令未通过校验")
+    if status:
+        details.append(status)
+    for key, title in (("invalid_if", "失效条件"), ("review", "复核条件")):
+        if value := _text(notes.get(key)):
+            details.append(title + "为" + value)
+    if row["action"] == "OPEN":
+        if valid_entry_reference("basis_tf", notes.get("basis_tf")):
+            details.append("判断周期 " + notes["basis_tf"])
+        if valid_entry_reference("horizon_min", notes.get("horizon_min")):
+            details.append(f"计划持有 {notes['horizon_min']} 分钟")
+        if px := cmd.get("plan", {}).get("take_profit", {}).get("limit_px"):
+            details.append("预挂止盈 $" + str(px))
+        if levels := cmd.get("plan", {}).get("take_profits"):
+            details.append(f"计划分 {len(levels)} 档止盈")
+    row["detail"] = "。".join(details) or None
+    _bill(row, {"model": frame["model"], **result, **late}, costs)
+    return row
+
+
+def collect(store, cp, out, *, state=None):
+    """Join compact decision evidence, execution, activation and receipts on stable IDs."""
+    if state is None:
+        state = store.state
+    locate = _by_plan(state, store.db)
+    frames, results, late, applied, styles = {}, {}, {}, {}, {}
+    for _, entry in store.decision_log():
+        if item := entry.get("review_applied"):
+            applied["review-" + item["id"]] = item
+        if receipt := entry.get("late_receipt"):
+            late[receipt["command_id"]] = receipt
+        if result := entry.get("result"):
+            results[result["command_id"]] = result
+        if cid := entry.get("request_id"):
+            frame = entry["frame"]
+            if (
+                frame.get("session") != cp["recorder"]["session"]
+                or not re.fullmatch(r"d-[0-9a-f]{64}", cid)
+                or cid != "d-" + frame["snapshot_hash"]
+                or cid in frames
+            ):
+                raise ValueError("WRONG_DASHBOARD_SESSION")
+            wake = entry["wake"]
+            frames[cid] = dict(
+                time=wake["at_ms"],
+                trigger="、".join(_WAKE.get(k, "行情复核") for k in wake["reasons"]),
+                held=frame["held"],
+                model=entry["model"],
+                config_version=frame["config_version"],
+            )
+            # Only the dedicated, hashed user guidance slot can supply prior
+            # and revised text. Never emit the system or market messages.
+            messages = frame.get("messages") or []
+            if (
+                len(messages) == 3
+                and messages[1].get("role") == "user"
+                and frame["style_hash"] not in styles
+            ):
+                raw = messages[1]["content"]
+                for header in (ROOT_PROMPT_HEADER, LEGACY_STYLE_HEADER):
+                    if raw.startswith(header) and digest(raw) == frame["style_hash"]:
+                        styles[frame["style_hash"]] = _text(raw[len(header) :], 8192) or None
+    rows = []
+    out = Path(out)
+    with ExitStack() as stack:
+        costs = _costs(stack, cp, out)
+        for cid, frame in frames.items():
+            result = results.get(cid, {})
+            if not result and cid != (cp.get("in_flight") or {}).get("command_id"):
+                raise ValueError("MISSING_DASHBOARD_RESULT")
+            if result and (
+                cid != "d-" + result["snapshot_id"]
+                or frame["model"] != result["model"]
+                or frame["time"] != result["snapshot_ms"]
+            ):
+                raise ValueError("MISMATCHED_DASHBOARD_RESULT")
+            row = _decision(cid, frame, state, locate, result, late.get(cid, {}), costs)
+            rows.append(row)
+        rows.extend(_reviews(out, cp, applied, styles, costs))
+    rows.sort(key=lambda item: item["time"], reverse=True)
+    first = store.db.execute("SELECT recv_ms FROM batches ORDER BY id LIMIT 1").fetchone()[0]
+    return dict(decisions=rows, usage=_usage_totals(rows, first, cp["now"]))

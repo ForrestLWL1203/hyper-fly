@@ -1,0 +1,23 @@
+{
+  "decision_id": "d-001",
+  "command_id": "open-001",
+  "account_version": 7,
+  "config_version": 1,
+  "snapshot_id": "s-17",
+  "valid_until_ms": 1735689605000,
+  "action": "OPEN",
+  "direction": "LONG",
+  "qty": "0.02000",
+  "execution": "ALO",
+  "limit_px": "84500",
+  "rest_ttl_ms": 120000,
+  "on_expiry": {
+    "action": "IOC_REMAINDER",
+    "limit_px": "84510",
+    "until_ms": 1735689722000
+  },
+  "plan": {
+    "allow_adverse_add": false,
+    "max_added_qty": "0"
+  }
+}

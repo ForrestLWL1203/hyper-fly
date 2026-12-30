@@ -1,0 +1,361 @@
+"""A single-use, version-bound path from a complete model reply to paper commands."""
+
+from dataclasses import dataclass
+from decimal import localcontext
+import re
+from typing import TYPE_CHECKING
+
+from fly.execution_plan import increases, restore_room
+from fly.model import check, integer, validate_command
+from fly.precision import CONTEXT, ZERO, decimal
+from .ledger import can_cancel
+from .legs import validate_stop, validate_trade
+from .wire import ENTRY_NOTES, decode
+
+if TYPE_CHECKING:
+    from .context import Frozen
+
+SCHEMA = "decision.2"
+DEFAULT_TIMEOUT_MS = 30_000
+
+
+def aligned(state, market, *, after=0):
+    """Only a current in-process projection may authorize increased exposure."""
+    if not isinstance(market, dict) or market.get("source") == "cached_observation":
+        return False
+    try:
+        hl = market["venues"]["hl"]
+        execution = market["execution"]
+        return bool(
+            market["as_of_ms"] == state.now
+            and integer(market["through_cursor"]) >= after
+            and execution["fresh_book_and_mark"] is True
+            and execution.get("executable", True) is True
+            and state.fresh("Book")
+            and state.fresh("Mark")
+            and hl["book"]["book_id"] == state.book.book_id
+            and decimal(hl["context"]["mark"]) == state.mark
+        )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def permissions(state, refs, records, actions, *, executable, timeout_ms):
+    """Bind only visible, confirmed remainders. A new order never inherits them by inference."""
+    cfg, pos, plan = state.config, state.account.qty, state.plan
+    live = state.live()
+    reserved = sum((o.remaining for o in live if o.reduce_only), ZERO)
+    cancel = {refs[o.order_id]: o.order_id for o in state.orders.values() if can_cancel(o)}
+    replacements = {}
+    add_only = "ADD" not in actions
+    used = {o.parent for o in state.orders.values() if o.parent}
+    for row in records:
+        if row["kind"] != "ORDER_END" or row["reason"] != "USER":
+            continue
+        oid = row["order_id"]
+        o = state.orders[oid]
+        if (
+            oid in used
+            or oid in state.receipts
+            or not o.can_rest
+            or o.status != "CANCELED"
+            or o.reason != "USER"
+            or not o.canceled
+        ):
+            continue
+        if plan and plan.plan_id == o.plan_id and pos:
+            if o.reduce_only:
+                routes = [a for a in ("REDUCE", "CLOSE") if a in actions]
+            else:
+                # A partial entry or a previously counted adverse intent can
+                # still be completed. Never grant a new independent add here.
+                if (
+                    add_only
+                    and state.mode == "RUNNING"
+                    and (
+                        o.intent_id == plan.primary_intent
+                        or (cfg.strategy and (o.opening or o.intent_id in plan.adverse_intents))
+                    )
+                    and executable
+                    and "CLOSE" in actions
+                    and not plan.protection_hold
+                    and state.band == "NORMAL"
+                ):
+                    if "ADD" not in actions:
+                        actions.append("ADD")
+                    routes = ["ADD"]
+                else:
+                    routes = [] if add_only else ["ADD"]
+        elif (
+            not plan
+            and "OPEN" in actions
+            and o.action == "OPEN"
+            and not o.filled
+            and not any(r["plan_id"] == o.plan_id for r in state.rounds)
+        ):
+            routes = ["OPEN"]
+        else:
+            continue
+        if routes:
+            old = dict(
+                order_id=oid,
+                plan_id=o.plan_id,
+                side=o.side,
+                qty=format(o.canceled, "f"),
+                actions=routes,
+            )
+            if cfg.strategy and "OPEN" in routes:
+                old.update(entry_stop=format(o.entry_stop, "f"), entry_risk=format(o.entry_risk, "f"))
+            replacements[refs[oid]] = old
+    management = {}
+    if cfg.strategy and plan and not plan.exit_reason and not plan.adjustment:
+        if ("CLOSE" in actions and (state.mode == "RUNNING" or cancel)) or (not pos and len(cancel) > 1):
+            actions.append("MANAGE")
+            if (pos and executable and state.mode == "RUNNING" and state.band == "NORMAL"
+                    and not plan.protection_hold):
+                management["can_increase"] = True
+                room = restore_room(state)
+                if room:
+                    management["restore_room"] = format(room, "f")
+    return dict(
+        **management,
+        # Version the decision input, leaving archived v2 frames reproducible.
+        entry_reference=True,
+        **(
+            {"strategy": cfg.strategy, "market_reduce": True, "order_plan": 1,
+             "entry_completion": 1, "execution_plan": 1}
+            if cfg.strategy else {}
+        ),
+        deadline_ms=integer(state.now + integer(timeout_ms, minimum=1)),
+        position=format(pos, "f"),
+        reducible=format(max(ZERO, abs(pos) - reserved), "f"),
+        sz_decimals=cfg.sz_decimals,
+        order_latency_ms=cfg.order_latency_ms,
+        cancel_latency_ms=cfg.cancel_latency_ms,
+        cancel=cancel,
+        replacements=replacements,
+        add_replacement_only=add_only and "ADD" in actions,
+    )
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """Private request handle. Only the short snapshot reference is echoed on the wire."""
+
+    frame: "Frozen"
+    blocked: bool
+    snapshot_id: str
+
+    @property
+    def command_id(self):
+        return "d-" + self.snapshot_id
+
+
+@dataclass(frozen=True)
+class Decision:
+    command: dict
+    notes: dict
+    watch: list
+    next_min: int
+    review_after_cancel: bool
+
+
+def _trade(cmd, source, f, now):
+    p, action = f["protocol"], cmd["action"]
+    check("complete_entry" not in source, "INVALID_FIELDS")
+    if action == "OPEN" and p.get("entry_completion"):
+        cmd["complete_entry"] = True
+    cmd["plan_id"] = cmd["command_id"] if action == "OPEN" else f["plan_id"]
+    if action == "ADD" and p["add_replacement_only"]:
+        check("replaces_order_id" in source, "REPLACEMENT_REQUIRED")
+    if "replaces_order_id" in source:
+        check("legs" not in source, "INVALID_REPLACEMENT")
+        old = p["replacements"].get(source.pop("replaces_order_id"))
+        check(old and action in old["actions"], "INVALID_REPLACEMENT")
+        if action == "OPEN":
+            check(
+                source["direction"] == ("LONG" if old["side"] > 0 else "SHORT"),
+                "INVALID_REPLACEMENT",
+            )
+            cmd["plan_id"] = old["plan_id"]
+        check(decimal(source.get("qty")) <= decimal(old["qty"]), "REPLACEMENT_TOO_LARGE")
+        cmd["replaces_order_id"] = old["order_id"]
+    if "legs" in source:
+        cmd["batch_id"] = cmd["command_id"]
+        for i, leg in enumerate(source["legs"], 1):
+            leg["intent_id"] = f"{cmd['command_id']}.{i}"
+    elif (
+        action == "REDUCE"
+        and p.get("market_reduce")
+        and source.get("execution") == "IOC"
+        and "replaces_order_id" not in cmd
+    ):
+        # Generated by the server, never an extra field accepted from the AI.
+        cmd["release_reductions"] = True
+    cmd.update(source)
+    validate_command(cmd)
+    validate_trade(
+        cmd,
+        now=now,
+        allow_alo=f["alo"],
+        **{
+            k: p[k]
+            for k in (
+                "sz_decimals",
+                "position",
+                "reducible",
+                "order_latency_ms",
+                "cancel_latency_ms",
+            )
+        },
+    )
+
+
+def _bind(ticket, choice, state, market):
+    f = ticket.frame.facts
+    p = f["protocol"]
+    now = state.now
+    check(not ticket.blocked, "INPUT_LIMIT")
+    check("command/" + ticket.command_id not in state.identities, "ALREADY_PROCESSED")
+    check(f["now"] <= now < p["deadline_ms"], "REPLY_TIMEOUT")
+    check(
+        state.execution_version == 2
+        and state.version == f["account_version"]
+        and state.config_version == f["config_version"]
+        and state.config.strategy == p.get("strategy")
+        and (state.plan.plan_id if state.plan else None) == f["plan_id"]
+        and state.account.qty == decimal(p["position"]),
+        "STALE_DECISION",
+    )
+    item = dict(
+        id=ticket.snapshot_id[:12],
+        actions=f["ledger"]["actions"],
+        held=f["held"],
+        min_minutes=f["policy"]["min_minutes"],
+        default_minutes=f["policy"]["default_minutes"],
+        max_minutes=f["policy"]["max_minutes"],
+        review_gate=f.get("review_gate", {}).get("id"),
+        strategy=p.get("strategy"),
+        execution_plan=p.get("execution_plan"),
+    )
+    data = decode(choice, item)
+    data.pop("id")
+    action = data.pop("action")
+    minutes = data.pop("next_min")
+    integer(now + minutes * 60_000)
+    notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
+    if item["review_gate"]:
+        notes["review_window"] = item["review_gate"]
+        if "review_vote" in data:
+            notes["review_vote"] = data.pop("review_vote")
+    watch = data.pop("watch", [])
+    review = data.pop("review_after_cancel", False)
+    expiry = (
+        p["deadline_ms"]
+        if action == "WAIT"
+        else integer(f["now"] + integer(data.pop("ttl_ms"), minimum=1))
+    )
+    check(now < expiry, "EXPIRED")
+    cmd = dict(
+        command_id=ticket.command_id,
+        decision_id=ticket.command_id,
+        snapshot_id=ticket.snapshot_id,
+        account_version=f["account_version"],
+        config_version=f["config_version"],
+        action=action,
+        valid_until_ms=expiry,
+    )
+    if action == "MANAGE":
+        def resolve(ref):
+            oid = p["cancel"].get(ref)
+            o = state.orders.get(oid)
+            check(o and o.active and o.can_rest and o.status != "CANCEL_PENDING", "NOT_CANCELABLE")
+            return oid
+
+        if "cancel" in data:
+            data["cancel"] = [resolve(ref) for ref in data["cancel"]]
+        for leg in data.get("replace", []):
+            leg["order_id"] = resolve(leg["order_id"])
+        cmd.update(data, plan_id=f["plan_id"])
+        validate_command(cmd)
+        if not item["held"]:
+            check(set(data) == {"cancel"}, "FLAT")
+        if "stop_mark_px" in data:
+            check("PROTECT" in item["actions"], "NOT_ALLOWED")
+            validate_stop(cmd, state)
+        if increases(cmd, state):
+            check(p.get("can_increase"), "INCREASE_BLOCKED")
+            check(aligned(state, market, after=f["cut"]["market"]), "STALE_EXECUTION")
+        if "restore_qty" in data:
+            check(decimal(data["restore_qty"]) <= decimal(p.get("restore_room", "0")), "RESTORE_LIMIT")
+        if "add" in data and ("ADD" not in item["actions"] or p["add_replacement_only"]):
+            check("restore_qty" in data or any(not state.orders[o].reduce_only
+                                               for o in data.get("cancel", [])), "ADD_LIMIT")
+        for group in ("add", "reduce", "replace"):
+            for leg in data.get(group, []):
+                check(leg["execution"] == "IOC" or f["alo"], "TRADE_GAP")
+    elif action == "PROTECT":
+        # No trade leg, quantity, client-supplied plan identity or order latency.
+        # The active ticket already binds the position, round and ledger version.
+        cmd["stop_mark_px"] = data.pop("stop_mark_px")
+        check(not data, "INVALID_FIELDS")
+        validate_command(cmd)
+        validate_stop(cmd, state)
+    elif action in ("WAIT", "CANCEL"):
+        if action == "CANCEL":
+            oid = p["cancel"].get(data.pop("order_id"))
+            check(oid and oid in state.orders and can_cancel(state.orders[oid]), "NOT_CANCELABLE")
+            order = state.orders[oid]
+            if review:
+                check(
+                    order.can_rest and order.active and order.status != "CANCEL_PENDING",
+                    "INVALID_CANCEL_WATCH",
+                )
+            cmd["order_id"] = oid
+        check(not data, "INVALID_FIELDS")
+        validate_command(cmd)
+    else:
+        if action in ("OPEN", "ADD"):
+            check(aligned(state, market, after=f["cut"]["market"]), "STALE_EXECUTION")
+        _trade(cmd, data, f, now)
+        if p.get("strategy") and action in ("OPEN", "ADD"):
+            validate_stop(cmd, state)
+    return Decision(cmd, notes, watch, minutes, review)
+
+
+class Gate:
+    """Called serially by the ledger writer. No model call or engine mutation here."""
+
+    def __init__(self):
+        self._active = None
+
+    def issue(self, frame, *, blocked=False):
+        check(frame.facts["schema"] == SCHEMA, "PROTOCOL_VERSION")
+        self._active = Ticket(frame, blocked, frame.fingerprint)
+        return self._active
+
+    def expire(self, ticket, *, now):
+        if ticket is None or ticket is not self._active:
+            return "STALE_REQUEST"
+        check(now >= ticket.frame.facts["protocol"]["deadline_ms"], "EARLY_TIMEOUT")
+        self._active = None
+        return "INPUT_LIMIT" if ticket.blocked else "REPLY_TIMEOUT"
+
+    def discard(self, ticket):
+        """Retire a failed or superseded call without decoding a late reply."""
+        if ticket is self._active:
+            self._active = None
+
+    def receive(self, ticket, choice, *, state, market, superseded=False):
+        check(ticket is not None and ticket is self._active, "STALE_REQUEST")
+        self._active = None
+        check(not superseded, "STALE_REQUEST")
+        try:
+            with localcontext(CONTEXT):
+                return _bind(ticket, choice, state, market)
+        except ValueError as exc:
+            # Schema validators can append untrusted field names. Never reflect them.
+            code = str(exc).partition(":")[0]
+            raise ValueError(
+                code if re.fullmatch("[A-Z][A-Z0-9_]*", code) else "INVALID_REPLY"
+            ) from None

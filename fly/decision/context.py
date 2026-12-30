@@ -1,0 +1,376 @@
+"""Freeze the decision boundary after commit. No model or execution capabilities."""
+
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from decimal import localcontext
+from functools import lru_cache
+from pathlib import Path
+import re
+
+from fly.market.model import canonical, digest
+from fly.model import check, integer
+from fly.news.snapshot import snapshot as news_snapshot
+from fly.precision import CONTEXT, decimal
+from fly.replay import load_json
+from fly.strategies import STRATEGIES
+from fly.wake import WakePolicy
+from . import protocol
+from .ledger import _ACTION, _REASONS, can_cancel, order_refs, project
+from .market import market_lines
+from .news import _TOPIC, news_lines
+from .prompt import MAX_ROOT_BYTES
+
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMA = "decision.1"
+TRIGGERS = {
+    "ALO_FILLED": "挂单全成",
+    "ALO_NEAR_MISS": "挂单接近后跑开",
+    "ALO_STALLED": "部分成交停滞",
+    "ALO_CANCELED": "撤单确认",
+    "ENTRY_RESULT": "首仓执行结束",
+    "EXIT_INCOMPLETE": "退出未完成",
+    "ENTRY_MISSED": "开仓未成交",
+    "PLAN_ABORTED": "组合调仓后续未执行",
+    "mid_10s_bps": "10秒中价异动",
+    "mid_1m_bps": "1分钟中价异动",
+    "binance_shock": "中价急变",
+    "SCHEDULED": "预约到期",
+    "STARTUP": "实验启动",
+    "RETRY": "重取最新快照",
+    "HANDOVER": "模型或root prompt调整",
+    "BUDGET_RESET": "每日预算重置",
+    "RECOVERY": "恢复后复核",
+    "CALENDAR_APPROACHING": "临近",
+    "CALENDAR_RELEASE": "官方公布",
+    "NEWS_URGENT": "重大突发",
+    "NEWS_CORRECTION": "新闻更正或来源变化",
+    "watch": "条件命中",
+}
+
+
+@lru_cache(maxsize=len(STRATEGIES))
+def _strategy_system(trader):
+    """Only package-owned templates set the protocol and fixed experiment identity."""
+    check(trader in STRATEGIES, "INVALID_TRADER")
+    folder = ROOT / "prompts/btc"
+    return "\n".join(
+        (folder / name).read_text(encoding="utf-8").strip()
+        for name in ("protected.md", f"{trader}.md")
+    )
+
+
+@dataclass(frozen=True)
+class Texts:
+    system: str
+    style: str
+
+    def __post_init__(self):
+        check(self.system.strip(), "EMPTY_SYSTEM_PROMPT")
+        check(
+            type(self.style) is str
+            and self.style.strip()
+            and self.style.isprintable()
+            and len(self.style.encode("utf-8")) <= MAX_ROOT_BYTES,
+            "INVALID_STYLE",
+        )
+        check(
+            not re.search(r"https?://|[<>\x60]|sk-[\w-]{12,}|\]\(", self.style, re.I),
+            "UNSAFE_STYLE",
+        )
+
+    @classmethod
+    def read(cls, style_path=None, *, trader="baseline", saved_style=None):
+        check(trader in ("baseline", "proactive", *STRATEGIES), "INVALID_TRADER")
+        folder = ROOT / "prompts/btc"
+        system = (
+            _strategy_system(trader)
+            if trader in STRATEGIES
+            else (folder / "system.md").read_text(encoding="utf-8").strip()
+        )
+        if trader == "proactive":
+            # Only the project template has authority. The optional style stays user data.
+            system += "\n" + (folder / "proactive.md").read_text(encoding="utf-8").strip()
+        # Restoring a checkpoint must not silently pick up a changed local file.
+        style = saved_style
+        if style_path is not None or style is None:
+            name = f"{trader}.md" if trader in STRATEGIES else "current.md"
+            style = Path(style_path or ROOT / "memory" / name).read_text(encoding="utf-8").strip()
+        return cls(system, style)
+
+
+@dataclass(frozen=True)
+class Cut:
+    batch: int = 0
+    market: int = 0
+    news: int = 0
+
+
+@dataclass(frozen=True)
+class Frozen:
+    """Canonical data is detached even from nested mutable input projections."""
+
+    body: str
+
+    @property
+    def facts(self):
+        return load_json(self.body)
+
+    @property
+    def fingerprint(self):
+        return digest(self.facts)
+
+
+def _shock(event):
+    # A busy worker can delay dispatch. Preserve the trigger's evidence separately
+    # from the new snapshot, even if the reference has already recovered or gone offline.
+    move = decimal(event["observed"])
+    seconds = decimal(str(event["span_ms"])) / 1000
+    parts = [f"Binance {seconds:f}s{TRIGGERS['binance_shock']}{move:+.1f}bp"]
+    if "depth_loss_pct" in event:
+        side = "买" if move < 0 else "卖"
+        parts.append(f"{side}侧前5档金额10s降{decimal(event['depth_loss_pct']):.1f}%")
+    if "volume_multiple" in event:
+        side = "卖" if move < 0 else "买"
+        share = 50 + abs(decimal(event["flow_imbalance_pct"])) / 2
+        parts.append(f"60s成交额{decimal(event['volume_multiple']):.1f}倍 主{side}{share:.1f}%")
+    return " ".join(parts)
+
+
+def _trigger(request, refs, now):
+    if not request:
+        return ["主动复核"]
+    check(request["at_ms"] == now, "WAKE_TIME_MISMATCH")
+    lines = []
+    for event in request["observations"]:
+        reason = event["reason"]
+        label = TRIGGERS[reason]
+        if reason.startswith("ALO_"):
+            name = refs[event["order_id"]]
+            line = f"{name}{label} 已成{event['filled']}"
+            if reason == "ALO_CANCELED":
+                line += f" 实撤{event['canceled']}"
+            if reason == "ALO_NEAR_MISS":
+                line += f" 对手价最近{event['closest_px']}→{event['current_px']}"
+            if reason == "ALO_STALLED":
+                line += f" 已停{now - event['last_fill_ms']}ms"
+            if "ioc_preview" in event:
+                p = event["ioc_preview"]
+                if p is None:
+                    line += " 暂无可靠吃单报价"
+                else:
+                    line += (
+                        f" 试吃{p['fillable_btc']}@{p['avg_px'] or '未知'} 缺{p['shortfall_btc']}"
+                        f" 相对原价多付{p['adverse_usd']}USD 费{p['taker_fee_usd']}"
+                        f" 多付费{p['extra_fee_usd']}USD"
+                    )
+        elif reason == "ENTRY_RESULT":
+            line = f"{label} 实成{event['filled']}/{event['requested']}BTC 含吃单{event['taker']}，按实仓管理"
+            if decimal(event["filled"]) < decimal(event["requested"]):
+                line += "，余量已撤勿重复补单"
+        elif reason in ("EXIT_INCOMPLETE", "ENTRY_MISSED"):
+            at = integer(event["at_ms"])
+            check(at <= now, "FUTURE_OBSERVATION")
+            action = _ACTION[event["action"]]
+            causes = "、".join(_REASONS.get(c, "其他") for c in event["causes"])
+            line = (
+                f"{action}IOC实成{event['filled']}/{event['requested']}BTC 余量已撤({causes})"
+                f" 当时净仓{event['position']}BTC，按最新仓位和盘口复核，不自动补单"
+            )
+            if at < now:
+                line = f"({now - at}ms前)" + line
+        elif reason in {"SCHEDULED", "STARTUP", "RETRY", "HANDOVER", "BUDGET_RESET", "RECOVERY", "PLAN_ABORTED"}:
+            check(integer(event["at_ms"]) <= now, "FUTURE_OBSERVATION")
+            line = label
+        elif reason.startswith(("CALENDAR_", "NEWS_")):
+            check(
+                integer(event["available_ms"]) <= integer(event["at_ms"]) <= now,
+                "FUTURE_OBSERVATION",
+            )
+            # The event itself comes from the frozen snapshot. Never interpolate
+            # external story text, source names or receipt IDs into the trigger.
+            if reason.startswith("CALENDAR_"):
+                if event.get("change") == "REVISION":
+                    label = "官方修订"
+                line = _TOPIC.get(event["topic"], "日历事件") + label
+            else:
+                line = label
+            if line in lines:
+                continue
+        else:
+            check(event["recv_ms"] <= now, "FUTURE_OBSERVATION")
+            line = f"{event['venue']} {label}"
+            if reason == "binance_shock":
+                line = _shock(event)
+            elif reason == "watch":
+                line += f" {event['metric']}{event['operator']}{event['threshold']} 当时{event['observed']}"
+            else:
+                line += f" {event['observed']}bp"
+            if event["recv_ms"] < now:
+                line += f" ({now - event['recv_ms']}ms前)"
+        lines.append(line)
+    for event in request.get("unconfirmed", ()):
+        # These are past observations, never a new wake or a current IOC quote.
+        at = integer(event["at_ms"] if "at_ms" in event else event["recv_ms"])
+        check(at <= now, "FUTURE_OBSERVATION")
+        detail = _trigger(dict(at_ms=at, observations=[event]), refs, at)[0]
+        count = event["count"]
+        times = f"同类{count}次末次" if count > 1 else ""
+        lines.append(f"未确认历史{times}({now - at}ms前){detail}")
+    return lines
+
+
+def freeze(
+    store,
+    market,
+    *,
+    texts,
+    news=None,
+    news_view=None,
+    calendar_view=None,
+    risk_note=None,
+    block_increase=False,
+    previous=Cut(),
+    intercepted=(),
+    request=None,
+    excursions=(),
+    prior=None,
+    opening=None,
+    policy=None,
+    session="paper",
+    timeout_ms=protocol.DEFAULT_TIMEOUT_MS,
+):
+    """Supply the in-process market projection at the ledger clock, never a saved cache."""
+    with localcontext(CONTEXT):
+        batch = store.last_batch
+        state = store.state
+        now = state.now
+        check(market.get("source") != "cached_observation", "CACHED_MARKET")
+        check(market["as_of_ms"] == now, "MARKET_TIME_MISMATCH")
+        cursor = integer(market["through_cursor"], minimum=previous.market)
+        if request:
+            check(
+                request["account_version"] == state.version
+                and request["config_version"] == state.config_version,
+                "WAKE_VERSION_MISMATCH",
+            )
+            check(
+                request.get("through_batch", batch) == batch
+                and request.get("through_cursor", cursor) == cursor,
+                "WAKE_CURSOR_MISMATCH",
+            )
+        if news_view is not None:
+            check(
+                news is not None
+                and news_view["as_of_ms"] == now
+                and news_view["after_cursor"] == previous.news
+                and news_view["through_cursor"] >= previous.news,
+                "NEWS_CUT_MISMATCH",
+            )
+            events = news_view
+        elif news is None:
+            check(previous.news == 0, "NEWS_CURSOR_LOST")
+            events = None
+        else:
+            events = news_snapshot(news, as_of=now, after_cursor=previous.news, current=True)
+        cut = Cut(batch, cursor, events["through_cursor"] if events else 0)
+        records = list(store.records(after_batch=previous.batch))
+        check(store.last_batch == batch, "LEDGER_MOVED")
+        view = project(state, records, excursions)
+        feedback = (
+            Counter(intercepted).items()
+            if state.execution_version == 2
+            else ((item, 1) for item in intercepted)
+        )
+        for (action, reason), count in feedback:
+            why = {
+                "STALE_SNAPSHOT_MARK": "标记过期",
+                "STALE_SNAPSHOT_BOOK": "盘口过期",
+                "STALE_DECISION": "账户已变更",
+            }.get(reason, reason)
+            label = "回复" if action == "REPLY" else action
+            view["changes"].append(f"{label}提交前被拒({why})" + (f"×{count}" if count > 1 else ""))
+        aligned = protocol.aligned(state, market)
+        if not aligned:
+            view["actions"] = [a for a in view["actions"] if a not in ("OPEN", "ADD")]
+            view["lines"].append("执行盘口或标记缺失、过期或未对齐，禁增风险")
+            market = {**market, "execution": {**market["execution"], "executable": False}}
+        elif state.execution_version == 2 and any(
+            fill["role"] == "taker" and fill["source"] == state.book.book_id
+            for fill in reversed(state.fills)
+        ):
+            # The public depth snapshot has no knowledge of our local fills.
+            # Retain its flow statistics but explicitly show the executable remainder.
+            best = [
+                next(([price, qty] for price, qty in levels if qty), None)
+                for levels in (state.book.bids, state.book.asks)
+            ]
+            market = {**market, "execution": {**market["execution"], "paper_best": best}}
+        if risk_note:
+            view["lines"].append(risk_note)
+        if block_increase:
+            view["actions"] = [a for a in view["actions"] if a not in ("OPEN", "ADD")]
+        refs = order_refs(state)
+        reasons = _trigger(request, refs, now)
+        owner = state.plan.plan_id if state.plan else None
+        if not owner or not opening or opening["plan_id"] != owner:
+            opening = None
+        data = {
+            "schema": SCHEMA,
+            "session": session,
+            "now": now,
+            "utc": datetime.fromtimestamp(now // 1000, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            + f".{now % 1000:03d}Z",
+            "previous": asdict(previous),
+            "cut": asdict(cut),
+            "account_version": state.version,
+            "config_version": state.config_version,
+            "market_id": market["snapshot_id"],
+            "news_id": digest(events) if events else None,
+            "plan_id": owner,
+            "policy": asdict(policy or WakePolicy()),
+            "order_ids": {
+                short: oid
+                for oid, short in refs.items()
+                if state.orders[oid].active or can_cancel(state.orders[oid])
+            },
+            "wake": reasons,
+            "ledger": view,
+            "prior": prior,
+            "opening": opening,
+            "held": bool(state.account.qty),
+            "alo": "Trade" not in state.gaps,
+            "market": market_lines(market),
+            "news": news_lines(events),
+            # Keep the historical decision.1 fingerprint reproducible. Decision
+            # messages always use the full market projection above.
+            "market_short": market_lines(market, compact=True),
+            "news_short": news_lines(events, compact=True),
+            "system": _strategy_system(state.config.strategy)
+            if state.config.strategy
+            else texts.system,
+            "style": texts.style,
+        }
+        if calendar_view is not None and events is None:
+            # In calendar-only sessions an empty window consumes no prompt tokens.
+            data["news"] = []
+            data["news_short"] = []
+        if calendar_view and calendar_view["lines"]:
+            check(calendar_view["as_of_ms"] == now, "CALENDAR_CUT_MISMATCH")
+            data["calendar"] = calendar_view
+        if state.execution_version == 2:
+            if request and any(
+                e["reason"] in ("mid_10s_bps", "mid_1m_bps", "binance_shock")
+                for e in request.get("observations", ())
+            ):
+                data["shock"] = True
+            data["schema"] = protocol.SCHEMA
+            data["protocol"] = protocol.permissions(
+                state,
+                refs,
+                records,
+                view["actions"],
+                executable=aligned and not block_increase,
+                timeout_ms=timeout_ms,
+            )
+        return Frozen(canonical(data))

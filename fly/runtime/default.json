@@ -1,0 +1,35 @@
+{
+  "kind": "Init",
+  "payload": {
+    "initial_cash": "5000",
+    "sz_decimals": 5,
+    "min_notional": "10",
+    "maker_rate": "0.00015",
+    "taker_rate": "0.00045",
+    "leverage": "5",
+    "tiers": [
+      {
+        "lowerBound": "0",
+        "maxLeverage": "20"
+      }
+    ],
+    "exposure_target": "5",
+    "exposure_hard": "5.5",
+    "risk_target": {
+      "mode": "fixed_usd",
+      "value": "100"
+    },
+    "risk_buffer": {
+      "mode": "fixed_usd",
+      "value": "0"
+    },
+    "stress_bps": "0",
+    "funding_reserve": "0",
+    "order_latency_ms": 100,
+    "cancel_latency_ms": 30,
+    "stale_ms": 3500,
+    "exit_slippage_bps": "30",
+    "stop_distance_usd": "500",
+    "execution_version": 2
+  }
+}

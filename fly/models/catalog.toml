@@ -1,0 +1,45 @@
+# Text-only price estimates per 1,000,000 tokens. Never put keys here.
+selected = "deepseek"
+timeout_ms = 30000
+# If less than this remains affordable, decline the call instead of clipping the answer.
+min_output_tokens = 2048
+
+[deepseek]
+model = "deepseek-flash"
+thinking = "low"
+review_thinking = "auto"
+context_tokens = 1000000
+output_tokens = 393216
+currency = "CNY"
+rates = { input = "2", cached = "0.04", output = "8" }
+off_peak = { input = "1", cached = "0.02", output = "4" }
+
+[qwen]
+model = "qwen3.8-flash"
+thinking = "low"
+review_thinking = "auto"
+context_tokens = 1000000
+output_tokens = 131072
+currency = "CNY"
+rates = { input = "0.8", cached = "0.1", output = "2.7" }
+
+[gpt]
+model = "gpt-5.4-mini"
+thinking = "low"
+review_thinking = "auto"
+context_tokens = 400000
+output_tokens = 128000
+currency = "USD"
+rates = { input = "0.75", cached = "0.075", output = "4.5" }
+
+[gemini]
+model = "gemini-3.6-flash"
+thinking = "low"
+review_thinking = "auto"
+context_tokens = 1048576
+output_tokens = 65536
+currency = "USD"
+rates = { input = "0.75", cached = "0.075", output = "3.75" }
+# Use UTC as the local estimate's cutover. This is not the provider invoice.
+effective_utc = 2027-01-01T00:00:00Z
+new_rates = { input = "1.50", cached = "0.15", output = "7.50" }

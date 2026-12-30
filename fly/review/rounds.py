@@ -1,0 +1,143 @@
+"""Whole-round evidence known at a review cut. Never infer an entry from current settings."""
+
+from collections import defaultdict
+from decimal import localcontext
+
+from fly.precision import CONTEXT, ZERO
+from fly.state import State
+
+
+def _entry(order, openings):
+    if not order or order.origin not in ("AI", "REPLACE") or order.action != "OPEN":
+        order = None
+    cid = order.command_id if order else None
+    result = openings.get(cid, {})
+    notes = result.get("notes") or {}
+    return dict(
+        entry_command_id=cid,
+        entry_why=notes.get("why"),
+        invalid_if=notes.get("invalid_if"),
+        model=result.get("model"),
+        model_name=result.get("model_name"),
+        style_hash=result.get("style_hash"),
+        template_hash=result.get("template_hash"),
+        config_version=order.config_version if order else None,
+    )
+
+
+def _exit(reason, last):
+    if reason != "FLAT":
+        return reason
+    if not last:
+        return None
+    if last.origin in ("TP", "TP_LADDER"):
+        return "TP"
+    if last.origin == "GUARD":
+        return last.usage or None
+    if last.origin in ("AI", "REPLACE") and last.reduce_only:
+        return "AI_" + last.action
+    return None
+
+
+def _additions(item, orders, seeded, decisions):
+    """Count an executed intent once, even across partial fills and replacements."""
+    commands = sum(action == "ADD" for action, _ in decisions)
+    if "adverse_adds" not in item:
+        # Old ledgers only tracked explicit ADD commands, not adverse intent use.
+        return dict(add_count=commands)
+    # The first actually filled OPEN leg owns the entry. Any other filled
+    # entry leg counts against the same limits as an ADD (Plan.counts_as_add).
+    primary = None if seeded or not orders else orders[0].intent_id
+    intents = {
+        o.intent_id for o in orders if o.action in ("OPEN", "ADD") and o.intent_id != primary
+    }
+    return dict(add_count=len(intents), add_decisions=commands, adverse_adds=item["adverse_adds"])
+
+
+def summarize_rounds(state: State, results, *, start_ms, end_ms, excursions) -> list[dict]:
+    """Select closes in [start_ms, end_ms) and open inventory at the cut.
+
+    State and excursions must already be cut before end_ms. The amounts and
+    counts span each entire round, including any portion before start_ms.
+    Entry metadata belongs to the original filled OPEN, even after a switch.
+    """
+    selected = {r["plan_id"]: r for r in state.rounds if start_ms <= r["closed_ms"] < end_ms}
+    plan = state.plan
+    if plan and state.account.qty and plan.started_ms is not None and plan.started_ms < end_ms:
+        selected[plan.plan_id] = dict(
+            opened_ms=plan.started_ms, closed_ms=None, reason=None, uncertain=plan.uncertain
+        )
+        if state.config.strategy:
+            selected[plan.plan_id]["adverse_adds"] = len(plan.adverse_intents)
+    if not selected:
+        return []
+
+    openings = {
+        r["command_id"]: r
+        for r in results
+        if r["at_ms"] < end_ms and r["action"] == "OPEN" and r["outcome"] == "APPROVED"
+    }
+    # Use the root to count original decisions, but attribute actual entry
+    # and exit to the last decision that authorized the fill. Only expiry
+    # children inherit their immediate parent's instructions automatically.
+    roots = {}
+    for oid, order in state.orders.items():
+        if order.plan_id in selected:
+            roots[oid] = roots.get(order.parent) if order.parent else order
+    fills, funding = defaultdict(list), defaultdict(list)
+    for f in state.fills:
+        if f["plan_id"] in selected:
+            fills[f["plan_id"]].append(f)
+    for payment in state.funding:
+        if payment["plan_id"] in selected:
+            funding[payment["plan_id"]].append(payment["amount"])
+
+    rows = []
+    with localcontext(CONTEXT):
+        for pid, item in selected.items():
+            trades = fills[pid]
+            seeded = pid == state.seed_plan
+            sign = state.seed_qty if seeded else trades[0]["side"] if trades else None
+            orders = [state.orders[f["order_id"]] for f in trades]
+            orders = [state.orders[o.parent] if o.origin == "EXPIRY" else o for o in orders]
+            decisions = {
+                (o.action, roots[o.order_id].command_id)
+                for o in orders
+                if o.origin in ("AI", "REPLACE")
+                and not (o.action == "ADD" and roots[o.order_id].action == "OPEN")
+            }
+            fees = sum((f["fee"] for f in trades), ZERO)
+            paid = sum(funding[pid], ZERO)
+            start, stop = item["opened_ms"], item["closed_ms"]
+            if stop is not None:
+                net = item["net"]  # Includes late funding credited to this round.
+            elif state.fresh("Mark") and end_ms - 1 - state.mark_ms <= state.config.stale_ms:
+                booked = sum((f["realized"] for f in trades), ZERO) - fees + paid
+                net = booked + state.account.unrealized(state.mark)
+            else:
+                net = None
+            obs = excursions.get(pid, {})
+            # The observer starts both extrema at zero even before its first sample.
+            sampled = obs.get("mark_low") is not None
+            rows.append(
+                dict(
+                    plan_id=pid,
+                    seeded=seeded,
+                    side=("LONG" if sign > 0 else "SHORT") if sign else None,
+                    opened_ms=start,
+                    closed_ms=stop,
+                    cross_window=start < start_ms,
+                    held_ms=(end_ms if stop is None else stop) - start,
+                    net_usd=net,
+                    fees_usd=fees,
+                    funding_usd=paid,
+                    mfe_usd=obs.get("mfe_usd") if sampled else None,
+                    mae_usd=obs.get("mae_usd") if sampled else None,
+                    **_additions(item, orders, seeded, decisions),
+                    reduce_count=sum(action == "REDUCE" for action, _ in decisions),
+                    exit_reason=_exit(item["reason"], orders[-1] if orders else None),
+                    uncertain=item["uncertain"] or bool(obs.get("uncertain")),
+                    **_entry(orders[0] if orders and not seeded else None, openings),
+                )
+            )
+    return rows

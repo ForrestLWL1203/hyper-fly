@@ -1,0 +1,404 @@
+"""Exercise projection against real paper sessions, with offline market and model fixtures."""
+
+import asyncio
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from fly.dashboard.decision_index import DecisionIndex
+from fly.dashboard.decisions import _record, _usage_totals, collect
+from fly.models.budget import Budget
+from fly.models.catalog import KEYS, load
+from fly.review import history
+from fly.runtime import paired
+from fly.runtime.log_archive import expand
+from fly.store import Store, _digest, _json, _unpack
+from tests.test_model_adapters import reply
+from tests.test_model_budget import bill, claim
+from tests.test_review_prompt import PRIOR
+from tests.test_review_window import NOON
+from tests.test_runtime_paired import T, FAST, SLOW, feed, local, recover, wait
+
+
+class DecisionFeedTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())) / "pair"
+        self.index = DecisionIndex()
+
+    def refresh(self, strategy=FAST):
+        out = self.root / strategy
+        uri = (out / "paper.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            cp = _unpack(db.execute("SELECT payload FROM decision_state").fetchone()[0])
+            self.index.refresh(db, cp, out)
+            self.assertFalse(db.total_changes)
+        return self.index.page()
+
+    def read(self, strategy):
+        out = self.root / strategy
+        with Store(out / "paper.sqlite", readonly=True) as store:
+            data = collect(store, store.decision_checkpoint(), out)
+            self.assertFalse(store.db.total_changes)
+            return json.loads(json.dumps(data, allow_nan=False))
+
+    def test_incremental_seek_paging_and_rebuild(self):
+        self.assertEqual(self.index.page()["total"], 0)
+        self.assertEqual(self.index.usage(T)["count"], 0)
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            wait(pair, T)
+            with patch("fly.dashboard.decision_index.expand", wraps=expand) as decode:
+                self.assertEqual(self.refresh()["total"], 1)
+                self.assertTrue(decode.called)
+                version = self.index.version
+                decode.reset_mock()
+                self.refresh()
+                self.assertEqual(self.index.version, version)
+                self.assertFalse(decode.called)
+                for i in range(1, 22):
+                    now = T + i * 200
+                    recover(pair, now)
+                    wait(pair, now)
+                self.assertEqual(self.refresh()["total"], 22)
+                self.assertEqual(decode.call_count, 42)
+            pair.close(T + 4500)
+        first = self.refresh()
+        self.assertEqual(len(first["rows"]), 20)
+        self.assertEqual(first["counts"], dict(all=22, WAIT=22, REVIEW=0, trades=0, issues=0))
+        self.assertEqual([r["at"] for r in self.index.page("WAIT", 2)["rows"]], [T + 200, T])
+        self.assertEqual(self.index.page(since=T + 200, until=T + 400)["total"], 1)
+        self.assertEqual(self.index.page(page=1000)["page"], 2)
+        self.assertIsNone(self.index.detail("invalid"))
+        self.index = DecisionIndex()
+        self.assertEqual(self.refresh(), first)
+
+    def test_hold_is_bound_to_the_short_plan_and_flat_wait_has_no_side(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            left.worker.answer()
+            right.worker.answer(
+                "OPEN",
+                direction="SHORT",
+                qty="0.03",
+                style_use="APPLIED",
+                limit_px="47990",
+                plan=dict(
+                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="48500", risk_usd="20"
+                ),
+            )
+            pair.pulse(T + 10)
+            pair.pulse(T + 111)
+            # Only the filled side is immediately asked to manage its new position.
+            right.worker.answer(held=True, style_use="APPLIED")
+            pair.pulse(T + 120)
+            pair.pulse(T + 121)
+            recover(pair, T + 400)
+            left.worker.answer()
+            right.worker.answer("CLOSE", qty="0.03", held=True, limit_px="48005", style_use="APPLIED")
+            pair.pulse(T + 410)
+            pair.pulse(T + 511)
+            recover(pair, T + 600)
+            wait(pair, T + 600)
+            pair.close(T + 630)
+        flat, closed, held, opened = self.refresh()["rows"]
+        self.assertTrue(all(r["success"] for r in (flat, closed, held, opened)))
+        self.assertEqual(held["action"], "HOLD")
+        self.assertEqual(held["trigger"], "首仓执行结束")
+        self.assertEqual([flat, held], self.index.page("WAIT")["rows"])
+        for key in ("side", "symbol", "leverage"):
+            self.assertIsNone(flat[key])
+            self.assertIsNotNone(held[key])
+            self.assertEqual(held[key], opened[key])
+        self.assertEqual(held["side"], "SHORT")
+        self.assertEqual(self.index.detail(held["id"])["positionId"], opened["id"])
+
+    def test_late_billing_and_review_failures_without_a_new_paper_commit(self):
+        db = self.enterContext(closing(sqlite3.connect(":memory:")))
+        db.execute("CREATE TABLE batches (id INTEGER PRIMARY KEY, recv_ms INTEGER)")
+        db.execute("INSERT INTO batches VALUES(1,?)", (T,))
+        db.execute("CREATE TABLE decision_log (batch INTEGER PRIMARY KEY, payload TEXT, chain TEXT)")
+        key, cid, rid = "a" * 64, "d-" + "a" * 64, "review-" + "b" * 64
+        frame = dict(held=False, config_version=1, session="s", snapshot_hash=key)
+        request = dict(
+            request_id=cid, frame=frame, model="deepseek", wake=dict(at_ms=T, reasons=["STARTUP"])
+        )
+        result = dict(
+            command_id=cid,
+            snapshot_id=key,
+            snapshot_ms=T,
+            model="deepseek",
+            outcome="REJECTED",
+            reason="REPLY_TIMEOUT",
+            billing_status="NO_RECEIPT",
+        )
+        chain = ""
+        for n, raw in enumerate((_json(request), _json(dict(result=result))), 1):
+            chain = _digest(_json([chain, n, raw]))
+            db.execute("INSERT INTO decision_log VALUES(?,?,?)", (n, raw, chain))
+        db.execute("PRAGMA query_only=ON")
+        with Budget(self.root / "costs.sqlite") as costs:
+            cp = dict(recorder=dict(session="s"), runtime=dict(binding=dict(budget_id=costs.identity)))
+            self.index.refresh(db, cp, self.root)
+            self.assertIsNone(self.index.usage(T)["monthTokens"])
+            claim(costs, cid, now=T, daily_limit="1")
+            self.index.refresh(db, cp, self.root)
+            self.assertIsNone(self.index.usage(T)["monthTokens"])
+            bill(costs, cid)
+            self.index.refresh(db, cp, self.root)
+            self.assertEqual(self.index.usage(T)["monthTokens"], 1500)
+            self.assertFalse(self.index.detail(cid)["success"])
+            with history._write(self.root) as aux:
+                aux.execute("INSERT INTO attempts_v1 VALUES(?,?,?,?)", ("s", T + 1, rid, T + 1))
+            claim(costs, rid, now=T + 1, daily_limit="1")
+            self.index.refresh(db, cp, self.root)
+            self.assertEqual(self.index.page("REVIEW")["total"], 0)
+            bill(costs, rid, status="TRUNCATED")
+            self.index.refresh(db, cp, self.root)
+            self.assertEqual(self.index.page("issues")["total"], 2)
+            self.assertEqual(self.index.detail(rid)["result"], "模型回复不完整")
+            self.assertEqual(self.index.usage(T + 2)["monthTokens"], 3000)
+            with patch("fly.dashboard.decision_index._costs", side_effect=AssertionError):
+                self.index.refresh(db, cp, self.root)
+
+    def test_decisions_distinguish_requested_order_from_execution(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            pending = self.read(FAST)
+            self.assertEqual(self.refresh()["total"], 0)
+            self.assertEqual(pending["usage"]["count"], 0)
+            self.assertEqual(pending["decisions"][0]["outcome"], "思考中")
+            self.assertEqual(pending["decisions"][0]["action"], "PENDING")
+            for actor in (left, right):
+                actor.worker.answer(
+                    "OPEN",
+                    qty="0.03",
+                    basis_tf="4h",
+                    horizon_min=720,
+                    style_use="APPLIED",
+                    plan=dict(
+                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"
+                    ),
+                )
+            pair.pulse(T + 10)
+            pair.pulse(T + 111)
+            # The rejected open has no fill to review. The filled one can exit immediately.
+            self.assertIsNone(left.pending)
+            self.assertTrue(right.worker.requests[-1]["held"])
+            right.worker.answer("CLOSE", qty="0.03", held=True, limit_px="47990", style_use="APPLIED")
+            pair.pulse(T + 120)
+            pair.pulse(T + 221)
+            pair.close(T + 230)
+        (rejected,) = self.read(SLOW)["decisions"]
+        self.refresh(SLOW)
+        [failed] = self.index.page("issues")["rows"]
+        self.assertFalse(failed["success"])
+        self.assertEqual(failed["side"], "LONG")
+        self.assertEqual(self.index.detail(failed["id"])["result"], "首仓超限")
+        self.assertIsNone(self.index.detail(failed["id"])["positionId"])
+        actions = self.refresh()["rows"]
+        self.assertEqual([r["action"] for r in actions], ["CLOSE", "OPEN"])
+        self.assertEqual(self.index.page("issues")["total"], 0)
+        self.assertTrue(all(r["symbol"] == "BTC" and r["side"] == "LONG" for r in actions))
+        self.assertEqual(self.index.detail(actions[0]["id"])["positionId"], actions[1]["id"])
+        self.assertEqual(rejected["outcome"], "已拒绝")
+        self.assertIsNone(rejected["planId"])
+        data = self.read(FAST)
+        closed, opened = data["decisions"]
+        self.assertEqual(opened["id"], pending["decisions"][0]["id"])
+        self.assertEqual((opened["action"], closed["action"]), ("OPEN", "CLOSE"))
+        self.assertEqual(closed["trigger"], "首仓执行结束")
+        self.assertEqual(closed["price"], "47990")
+        self.assertIn("48,001.00", opened["detail"])
+        self.assertIn("4h", opened["detail"])
+        self.assertIn("720 分钟", opened["detail"])
+        self.assertTrue(opened["planId"])
+        for row in (opened, closed):
+            self.assertEqual(row["outcome"], "已成交")
+            self.assertEqual(row["planId"], opened["planId"])
+            self.assertEqual(row["side"], "LONG")
+            self.assertEqual(row["execution"], "IOC")
+            self.assertEqual(row["qty"], "0.03")
+            self.assertEqual(row["stop"], "47500")
+            self.assertIsNotNone(row["leverage"])
+        self.assertEqual(data["usage"]["count"], 2)
+        self.assertEqual(data["usage"]["tokens"], 0)
+
+    def test_resting_and_canceled_orders_retain_original_decision(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            left.worker.answer()
+            right.worker.answer(
+                "OPEN",
+                qty="0.03",
+                execution="ALO",
+                limit_px="47995",
+                rest_ttl_ms=50000,
+                style_use="APPLIED",
+                plan=dict(
+                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"
+                ),
+            )
+            pair.pulse(T + 10)
+            pair.pulse(T + 111)
+            order = self.read(FAST)["decisions"][0]
+            [placed] = self.refresh()["rows"]
+            self.assertTrue(placed["success"])
+            self.assertEqual(order["outcome"], "已挂单")
+            recover(pair, T + 200)
+            left.worker.answer()
+            right.worker.answer("CANCEL", order_id="o1")
+            pair.pulse(T + 210)
+            pair.pulse(T + 311)
+            pair.close(T + 320)
+        cancel, original = self.read(FAST)["decisions"][:2]
+        canceled, opened = self.refresh()["rows"][:2]
+        self.assertEqual(placed, opened)
+        self.assertEqual(canceled["action"], "CANCEL")
+        self.assertEqual(canceled["side"], "LONG")
+        self.assertTrue(canceled["success"])
+        self.assertEqual(original["id"], order["id"])
+        self.assertEqual(cancel["action"], "CANCEL")
+        for row in (original, cancel):
+            self.assertEqual(row["planId"], order["planId"])
+            self.assertEqual(row["outcome"], "已撤销")
+            self.assertEqual(row["execution"], "ALO")
+            self.assertEqual(row["price"], "47995")
+            self.assertEqual(row["qty"], "0.03")
+
+    def test_timeout_and_untrusted_notes_never_return_raw_payloads(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            left.worker.answer(error="REPLY_TIMEOUT")
+            right.worker.answer(why="https://private.invalid", review="<img src=x>")
+            pair.pulse(T + 10)
+            pair.pulse(T + 11)
+            pair.close(T + 20)
+        [timeout] = self.read(SLOW)["decisions"]
+        self.assertEqual((timeout["action"], timeout["outcome"]), ("ERROR", "超时"))
+        safe = self.read(FAST)
+        for strategy in (SLOW, FAST):
+            [record] = self.refresh(strategy)["rows"]
+            rendered = json.dumps(self.index.detail(record["id"]))
+            self.assertNotIn("private.invalid", rendered)
+            self.assertNotIn("<img", rendered)
+            if strategy == SLOW:
+                self.assertEqual(record["action"], "ERROR")
+                self.assertFalse(record["success"])
+                self.assertIsNone(record["symbol"])
+        self.assertNotIn("private.invalid", json.dumps(safe))
+        self.assertNotIn("<img", json.dumps(safe))
+
+    def test_reviews_join_activated_style_and_exact_cost_without_provider_payload(self):
+        def settle(pair, now):
+            for actor in pair.sessions.values():
+                if actor.worker.busy:
+                    actor.worker._pending[1].result(timeout=5)
+            pair.pulse(now + 10)
+            pair.pulse(now + 11)
+
+        def transport(provider, endpoint, *args, **kwargs):
+            messages = endpoint[2]["messages"]
+            if len(messages) == 3:
+                rid = messages[2]["content"].split(" ", 1)[0].split("=")[-1]
+                return "OK", reply(
+                    provider, dict(id=rid, action="WAIT", next_min=5, why="等待", review="复核")
+                )
+            body = json.loads(messages[1]["content"])
+            return "OK", reply(provider, dict(PRIOR, id=body["id"]))
+
+        with (
+            patch.dict(os.environ, {KEYS["deepseek"]: "offline-paired-placeholder"}, clear=True),
+            patch("fly.models.transport.post", side_effect=transport),
+            patch("fly.models.gateway.utc_ms", return_value=NOON - 1000),
+            paired.open_pair(self.root, start_ms=NOON - 1000, profile=load()[1]["deepseek"]) as pair,
+        ):
+            initial = pair.sessions[FAST].recorder.texts
+            for actor in pair.sessions.values():
+                asyncio.run(
+                    actor.settings.update(
+                        {"review": {"enabled": True, "mode": "fixed"}}, expected_revision=0
+                    )
+                )
+            feed(pair, NOON - 1000)
+            settle(pair, NOON - 1000)
+            recover(pair, NOON)
+            for actor in pair.sessions.values():
+                asyncio.run(actor.settings.reviewer.poll(actor, lambda: NOON + 4))
+            self.refresh()
+            [proposal] = self.index.page("REVIEW")["rows"]
+            self.assertIn("尚未变更", self.index.detail(proposal["id"])["result"])
+            settle(pair, NOON)
+            recover(pair, NOON + 500)
+            settle(pair, NOON + 500)
+            pair.close(NOON + 530)
+        data = self.read(FAST)
+        self.refresh()
+        [item] = self.index.page("REVIEW")["rows"]
+        self.assertEqual(item["id"], proposal["id"])
+        detail = self.index.detail(item["id"])
+        self.assertTrue(item["success"])
+        self.assertIn("已更新", detail["result"])
+        self.assertIn(PRIOR["check"], detail["result"])
+        self.assertEqual(detail["reason"], PRIOR["evidence"])
+        self.assertNotIn(PRIOR["guidance"], str(detail))
+        self.assertEqual(
+            (item["tokens"], detail["inputTokens"], detail["outputTokens"]), (1530, 980, 550)
+        )
+        self.assertEqual(self.index.usage(NOON + 530)["monthTokens"], 4 * 1530)
+        [review] = [row for row in data["decisions"] if row["action"] == "REVIEW"]
+        self.assertEqual(review["outcome"], "已更新")
+        self.assertEqual(review["before"], initial.style)
+        self.assertEqual(review["after"], PRIOR["guidance"])
+        self.assertEqual(review["reason"], PRIOR["evidence"])
+        self.assertEqual(review["detail"], PRIOR["check"])
+        for row in data["decisions"]:
+            self.assertEqual(row["tokens"], 1530)
+            self.assertEqual(row["currency"], "CNY")
+            self.assertIsNotNone(row["fee"])
+        usage = data["usage"]
+        self.assertEqual((usage["count"], usage["reviews"]), (3, 1))
+        self.assertEqual(usage["tokens"], 4 * 1530)
+        self.assertEqual(usage["inputTokens"], 4 * 980)
+        self.assertEqual(usage["outputTokens"], 4 * 550)
+        text = json.dumps(data, ensure_ascii=False)
+        for key in ("never-return-this", "offline-paired-placeholder", initial.system.splitlines()[-1]):
+            self.assertNotIn(key, text)
+
+    def test_shanghai_month_and_unknown_bill(self):
+        day = 86_400_000
+        first = int(datetime(2026, 12, 1, tzinfo=timezone(timedelta(hours=8))).timestamp()) * 1000
+        rows = [
+            _record("a", first - 1, "启动检查", "WAIT", "已执行", "等待"),
+            _record(
+                "b",
+                first,
+                "定时唤醒",
+                "WAIT",
+                "已执行",
+                "等待",
+                latency=550,
+                tokens=20,
+                inputTokens=11,
+                outputTokens=9,
+            ),
+        ]
+        data = _usage_totals(rows, first - 1, first + day)
+        self.assertIsNone(data["tokens"])
+        self.assertEqual(data["monthTokens"], 20)
+        self.assertEqual(data["projected"], 620)
+        self.assertEqual(data["avgLatency"], 550)
+        self.assertIsNone(_usage_totals(rows, first, first + day - 1)["projected"])
+        rows[0]["time"] = first + 10
+        self.assertIsNone(_usage_totals(rows, first, first + day)["projected"])

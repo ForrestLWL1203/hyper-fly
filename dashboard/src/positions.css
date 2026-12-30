@@ -1,0 +1,151 @@
+/* Position overview and its inline order/fill tables. */
+.inventory .pos-mobile { display:none }
+.inventory .position-row td { height:53px; padding:4px 2px }
+.inventory .position-row.expanded td { height:60px }
+.inventory .position-row .link { font-size:13px }
+.inventory .link.negative { text-decoration:underline; text-underline-offset:3px }
+.inventory .pos-count {
+  color:var(--deep); font-size:15px; font-weight:650; min-width:32px; min-height:30px;
+  text-decoration:underline; text-decoration-color:#9abaa9; text-underline-offset:4px
+}
+.inventory .pos-count:hover { background:#edf3ef }
+.inventory .stack { font-size:12.5px }
+.inventory .stack small { margin-right:6px }
+.inventory .detail-row>td { padding:0; border-bottom:1px solid #dad9d3 }
+.pos-detail { padding:0 14px 8px; background:#fbfbfa; scroll-margin-top:44px }
+.pos-info { padding:14px 0; font-size:13px; color:var(--sub) }
+.pos-info button { margin-left:8px }
+.pos-heading {
+  display:flex; align-items:center; flex-wrap:wrap; text-align:left;
+  min-height:38px; padding:5px 7px; gap:4px 20px; font-size:13px
+}
+.pos-protection { display:flex; align-items:center; gap:6px; color:#466456; font-size:12px }
+.pos-protection:last-child,.pos-totals { margin-left:auto }
+.pos-totals { display:flex; gap:16px; color:var(--sub); font-size:12px }
+.inventory .pos-lines th { height:34px; background:#efeeeb; padding:4px 1px }
+.inventory .pos-lines td {
+  height:41px; padding:4px 1px; background:white; border-bottom:1px solid #eeedea; font-size:13px
+}
+.pos-lines .pos-when { color:var(--sub) }
+.pos-lines .chip { line-height:18px }
+.pos-amount { display:inline-grid; gap:2px; font-size:13px }
+.pos-progress {
+  position:relative; display:flex; align-items:center; justify-content:center;
+  gap:10px; font-size:12px; white-space:nowrap
+}
+.pos-progress span { width:36px; text-align:right }
+.pos-progress .positive { font-weight:600 }
+.pos-progress small { position:absolute; left:calc(50% + 74px); font-size:11px }
+.pos-progress progress {
+  appearance:none; width:87px; height:5px; border:0; border-radius:3px;
+  overflow:hidden; color:var(--positive); background:#e9e9e5; accent-color:var(--positive)
+}
+.pos-progress progress::-webkit-progress-bar { background:#e9e9e5 }
+.pos-progress progress::-webkit-progress-value { background:var(--positive); border-radius:3px }
+.pos-progress progress::-moz-progress-bar { background:var(--positive); border-radius:3px }
+.pos-amount .pos-progress { gap:4px; font-size:11px }
+.pos-amount progress { width:64px; height:4px }
+.pos-amount .pos-progress span { width:auto }
+
+@media(min-width:900px) and (max-width:1200px) {
+  .inventory .pos-lines td,.inventory .pos-amount,.inventory .stack { font-size:12px }
+  .pos-detail { padding-inline:8px }
+  .pos-progress { gap:5px }
+  .pos-progress progress { width:68px }
+  .pos-progress small { left:calc(50% + 58px) }
+}
+@media(min-width:900px) and (max-width:1050px) {
+  .inventory .position-row td,.inventory .stack,.inventory .pos-amount,.inventory .pos-lines td { font-size:11.5px }
+  .inventory>thead th { padding-inline:1px; font-size:11px }
+  .inventory .pos-lines th { white-space:normal }
+  .inventory .pos-lines .chip { padding-inline:4px }
+  .pos-amount progress { width:46px }
+  .pos-progress small { position:static }
+  .pos-progress:has(small) progress { width:40px }
+}
+@media(max-width:899px) {
+  .inventory colgroup,.inventory .pos-desktop,.inventory .position-row td.pos-desktop { display:none }
+  .inventory .pos-mobile { display:inline }
+  .inventory .position-row {
+    display:flex; flex-wrap:wrap; align-items:center; gap:0; min-height:46px; padding:0
+  }
+  .inventory .position-row td,.inventory .position-row.expanded td {
+    height:auto; text-align:left; padding:0; font-size:13px
+  }
+  .inventory .position-row:not(.expanded) td:nth-child(n+5):not(.pos-pnl),
+  .inventory .position-row:not(.expanded) .pos-pnl:before { display:none }
+  .inventory .position-row .col-caret { order:1; margin-left:auto }
+  .inventory .position-row.expanded::after { content:""; flex-basis:100%; order:1 }
+  .inventory .position-row .col-caret .iconbtn { min-height:38px; justify-content:flex-end; font-size:14px }
+  .inventory .pos-contract { margin-right:16px }
+  .inventory .contract { font-size:13px }
+  .inventory .pos-side { margin-right:10px }
+  .inventory .position-row:not(.expanded) .pos-pnl { margin-left:auto }
+  .inventory .position-row:not(.expanded) .col-caret { margin-left:0 }
+  .inventory .position-row:not(.expanded) .iconbtn { min-width:22px; width:22px }
+  .inventory .position-row.expanded td[data-label] { align-self:flex-start; padding-block:6px }
+  .inventory .position-row.expanded td[data-label]:before {
+    content:attr(data-label); display:block; font-size:12px; color:var(--sub); margin-bottom:2px
+  }
+  .inventory .position-row.expanded td[data-label] b { font-weight:400 }
+  .inventory .position-row .pos-qty,.inventory .position-row .pos-notional { width:37%; order:2 }
+  .inventory .position-row .pos-entry,.inventory .position-row .pos-price { width:33%; order:2 }
+  .inventory .position-row.expanded .pos-associated,.inventory .position-row.expanded .pos-pnl {
+    width:30%; order:2; text-align:right
+  }
+  .inventory .position-row .pos-notional,.inventory .position-row .pos-price,
+  .inventory .position-row.expanded .pos-pnl { order:3 }
+  .inventory .pos-count { font-size:13px; min-height:22px; justify-content:flex-end }
+  .inventory .pos-amount { justify-items:start }
+  .inventory .position-row .pos-protect {
+    order:4; width:100%; background:#f8f8f6; border-radius:3px; padding:7px 10px; margin-top:6px
+  }
+  .inventory .pos-protect .stack {
+    display:flex; flex-direction:row; justify-content:space-between; width:100%; color:var(--sub); font-size:12px
+  }
+  .inventory .pos-protect small { color:var(--sub)!important; margin-right:9px }
+  .inventory .position-row .pos-times { order:5; padding-block:6px }
+  .inventory .pos-times .stack { color:var(--muted); font-size:13px }
+  .inventory .pos-times small { font-size:inherit }
+  .inventory .position-row .pos-action { order:5; margin-left:auto }
+  .inventory .pos-action .link { min-height:38px }
+  .pos-detail { padding:0 9px 10px; background:#f8f8f6; scroll-margin-top:0 }
+  .pos-heading { min-height:39px; padding-inline:0; gap:2px 8px }
+  .pos-protection,.pos-totals { font-size:11px; margin-left:auto }
+  .pos-totals { gap:10px }
+  .pos-protection { gap:4px }
+  .inventory .pos-lines,.inventory .pos-lines tbody { display:block }
+  .inventory .pos-lines thead { display:none }
+  .inventory .pos-lines tr {
+    display:flex; flex-wrap:wrap; gap:0; align-items:center;
+    padding:0 10px 6px; background:white; border-bottom:1px solid var(--line)
+  }
+  .inventory .pos-lines td { height:auto; border:0; padding:0 }
+  .pos-lines .pos-kind { margin-right:10px }
+  .pos-orders .pos-value,.pos-fills .pos-execution { font-weight:600; margin-right:10px }
+  .inventory .pos-orders .pos-execution,.inventory .pos-fills .pos-when,.inventory .pos-lines .pos-left,
+  .inventory .pos-fills .pos-fee { color:var(--muted); font-size:11px }
+  .inventory .pos-orders .pos-when { display:none }
+  .pos-fills .pos-when { order:1 }
+  .pos-lines .pos-command { order:2; margin-left:auto; display:flex; align-items:center; min-height:34px }
+  .pos-lines tr::after { content:""; flex-basis:100%; order:2 }
+  .pos-lines .pos-fill-qty { order:3 }
+  .pos-lines .pos-left,.pos-lines .pos-net { order:5; margin-left:auto }
+  .pos-fills .pos-value { order:4; margin-left:4px }
+  .pos-fills .pos-fee { order:4; margin-left:auto }
+  .inventory .pos-lines .pos-rate { order:6; width:100%; padding-top:5px }
+  .pos-lines .pos-progress progress { flex:1 }
+  .pos-lines .pos-progress small { position:static }
+}
+@media(max-width:560px) {
+  .inventory .pos-totals>span:first-child,.inventory .pos-fills .pos-fee { display:none }
+}
+@media(max-width:380px) {
+  .inventory .position-row td,.inventory .position-row.expanded td,
+  .inventory .pos-amount,.inventory .pos-lines td { font-size:12px }
+  .inventory .pos-contract { margin-right:9px }
+  .inventory .pos-side { margin-right:6px }
+  .inventory .pos-orders .pos-left { font-size:10px }
+  .pos-detail { padding-inline:5px }
+  .inventory .pos-lines tr { padding-inline:6px }
+}

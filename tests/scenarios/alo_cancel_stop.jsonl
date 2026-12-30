@@ -1,0 +1,15 @@
+{"event_id":"init","recv_ms":1735689599000,"seq":1,"kind":"Init","payload":{"initial_cash":"5000","sz_decimals":5,"min_notional":"10","maker_rate":"0.00015","taker_rate":"0.00045","leverage":"5","tiers":[{"lowerBound":"0","maxLeverage":"20"}],"exposure_target":"5","exposure_hard":"5.5","risk_target":{"mode":"fixed_usd","value":"100"},"risk_buffer":{"mode":"fixed_usd","value":"0"},"stress_bps":"0","funding_reserve":"0","order_latency_ms":0,"cancel_latency_ms":300,"stale_ms":300000,"exit_slippage_bps":"30","stop_distance_usd":"500"}}
+{"event_id":"mark-84500","recv_ms":1735689599800,"seq":2,"kind":"Mark","payload":{"mark":"84500"}}
+{"event_id":"initial-book","recv_ms":1735689599900,"seq":3,"kind":"Book","payload":{"book_id":"initial-book","bids":[["84500","0.010"]],"asks":[["84501","1"]]}}
+{"event_id":"open","recv_ms":1735689600000,"seq":4,"kind":"Command","payload":{"decision_id":"decision-open","command_id":"open","account_version":0,"config_version":1,"snapshot_id":"snap-open","valid_until_ms":1735689605000,"action":"OPEN","direction":"LONG","plan":{"allow_adverse_add":false,"max_added_qty":"0"},"qty":"0.020","execution":"ALO","limit_px":"84500","rest_ttl_ms":120000,"on_expiry":{"action":"CANCEL_WAIT"}}}
+{"event_id":"smaller-book","recv_ms":1735689600050,"seq":5,"kind":"Book","payload":{"book_id":"smaller-book","bids":[["84500","0.005"]],"asks":[["84501","1"]]}}
+{"event_id":"T1","recv_ms":1735689600100,"seq":6,"kind":"Trade","payload":{"coin":"BTC","block_time":1735689600100,"tid":"T1","aggressor":"SELL","px":"84500","qty":"0.016"}}
+{"event_id":"duplicate-trade","recv_ms":1735689600150,"seq":7,"kind":"Trade","payload":{"coin":"BTC","block_time":1735689600100,"tid":"T1","aggressor":"SELL","px":"84500","qty":"0.016"}}
+{"event_id":"cancel","recv_ms":1735689600200,"seq":8,"kind":"Command","payload":{"decision_id":"decision-cancel","command_id":"cancel","account_version":2,"config_version":1,"snapshot_id":"snap-cancel","valid_until_ms":1735689605200,"action":"CANCEL","order_id":"open"}}
+{"event_id":"T2","recv_ms":1735689600300,"seq":9,"kind":"Trade","payload":{"coin":"BTC","block_time":1735689600300,"tid":"T2","aggressor":"SELL","px":"84500","qty":"0.004"}}
+{"event_id":"book-gap","recv_ms":1735689600349,"seq":10,"kind":"Gap","payload":{"stream":"Book","active":true}}
+{"event_id":"mark-84000","recv_ms":1735689600350,"seq":11,"kind":"Mark","payload":{"mark":"84000"}}
+{"event_id":"T3","recv_ms":1735689600400,"seq":12,"kind":"Trade","payload":{"coin":"BTC","block_time":1735689600400,"tid":"T3","aggressor":"SELL","px":"84500","qty":"0.002"}}
+{"event_id":"cancel-due","recv_ms":1735689600500,"seq":13,"kind":"Clock","payload":{}}
+{"event_id":"T4","recv_ms":1735689600550,"seq":14,"kind":"Trade","payload":{"coin":"BTC","block_time":1735689600550,"tid":"T4","aggressor":"SELL","px":"84500","qty":"0.005"}}
+{"event_id":"stop-book","recv_ms":1735689600600,"seq":15,"kind":"Book","payload":{"book_id":"stop-book","bids":[["83900","1"]],"asks":[["83901","1"]]}}

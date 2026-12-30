@@ -1,0 +1,162 @@
+"""Decode one v2 reply before the server binds any IDs, versions or deadlines."""
+
+import re
+
+from fly.market.reviews import validate_watch
+from fly.model import MANAGEMENT_FIELDS, check, validate_management
+from fly.precision import positive
+from fly.strategies import STRATEGIES
+from .response import inspect_reply
+
+
+STYLE_USES = ("APPLIED", "SKIPPED", "NA")
+BASIS_PERIODS = ("10s", "1m", "5m", "15m", "1h", "4h", "12h", "1d")
+ENTRY_REFERENCES = ("basis_tf", "horizon_min")
+ENTRY_NOTES = ("why", "invalid_if", *ENTRY_REFERENCES)
+_TRADES = {"OPEN", "ADD", "REDUCE", "CLOSE"}
+_LEG = {"qty", "limit_px", "execution", "rest_ttl_ms", "on_expiry"}
+_NON_TEXT = (
+    "tool",
+    "tool_call",
+    "tool_calls",
+    "tool_call_id",
+    "function",
+    "function_call",
+    "refusal",
+)
+_UNSAFE = re.compile(
+    r"sk-[A-Za-z0-9_-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16}|-----BEGIN [^-]*PRIVATE KEY"
+    r"|\bbearer\s+\S+|(?:api[_-]?key|password|secret|access[_-]?token)\s*[:=]\s*\S+"
+    r"|<\||</?(?:system|assistant|user|tool)\b|\x60{3}",
+    re.IGNORECASE,
+)
+
+
+def _fields(obj, allowed):
+    # fly.model.keys includes the unexpected key in its exception. Wire errors
+    # can be logged and must never quote any part of the provider payload.
+    check(isinstance(obj, dict) and obj.keys() <= allowed, "INVALID_FIELDS")
+
+
+def valid_entry_reference(key, value):
+    """Only evidence. Neither field schedules a wake, a fill, or a forced exit."""
+    if key == "basis_tf":
+        return value in BASIS_PERIODS
+    return key == "horizon_min" and type(value) is int and 0 < value <= (2**63 - 1) // 60_000
+
+
+def _trade_fields(obj, allowed, *, protected, execution_plan=False):
+    if obj["action"] == "OPEN":
+        allowed.update(("direction", "plan", "invalid_if", *ENTRY_REFERENCES))
+        # Invalid optional evidence is unknown. Never infer it from next_min or
+        # reconstruct it from an untrusted explanation.
+        for key in ENTRY_REFERENCES:
+            if key in obj and not valid_entry_reference(key, obj[key]):
+                obj.pop(key)
+        plan = obj["plan"]
+        fields = {"allow_adverse_add", "max_added_qty", "take_profit"}
+        if protected and execution_plan:
+            fields.add("take_profits")
+            if "take_profits" in plan:
+                check("take_profit" not in plan and isinstance(plan["take_profits"], list)
+                      and plan["take_profits"], "INVALID_TAKE_PROFIT")
+                for t in plan["take_profits"]:
+                    _fields(t, {"qty", "limit_px", "rest_ttl_ms"})
+        if protected:
+            fields.update(("stop_mark_px", "risk_usd"))
+            positive(plan.get("stop_mark_px"), "INVALID_STOP")
+            positive(plan.get("risk_usd"), "INVALID_RISK")
+        _fields(plan, fields)
+        if "take_profit" in plan:
+            _fields(plan["take_profit"], {"limit_px", "rest_ttl_ms"})
+    elif protected and obj["action"] == "ADD":
+        # These apply to the whole round, never one leg of a batch.
+        allowed.update(("stop_mark_px", "min_profit_usd"))
+        if "stop_mark_px" in obj:
+            positive(obj["stop_mark_px"], "INVALID_STOP")
+        if "min_profit_usd" in obj:
+            positive(obj["min_profit_usd"], "INVALID_MIN_PROFIT")
+    if "legs" in obj:
+        allowed.add("legs")
+        for leg in obj["legs"]:
+            _fields(leg, _LEG)
+    else:
+        allowed.update(_LEG, {"replaces_order_id"})
+    for leg in obj.get("legs", (obj,)):
+        if "on_expiry" in leg:
+            _fields(leg["on_expiry"], {"action", "limit_px", "until_ms"})
+
+
+def _watch(conditions):
+    check(isinstance(conditions, list), "INVALID_WATCH")
+    for i, condition in enumerate(conditions, 1):
+        check(isinstance(condition, dict) and "id" not in condition, "INVALID_WATCH")
+        condition["id"] = f"w{i}"
+    try:
+        # The caller owns the lifetime. The wire format has no watch deadline.
+        validate_watch({"conditions": conditions}, now=0)
+    except (ValueError, TypeError):
+        raise ValueError("INVALID_WATCH") from None
+
+
+def decode(choice, item) -> dict:
+    """Validate a trade reply, dropping invalid or unsolicited advisory fields."""
+    check(isinstance(choice, dict) and isinstance(item, dict), "INVALID_MESSAGE")
+    check(item.get("strategy") in (None, *STRATEGIES), "INVALID_STRATEGY")
+    message = choice.get("message")
+    check(message is None or isinstance(message, dict), "INVALID_MESSAGE")
+    check((message or {}).get("role", "assistant") == "assistant", "INVALID_MESSAGE")
+    for envelope in (choice, message or {}):
+        check(all(envelope.get(key) is None for key in _NON_TEXT), "INVALID_MESSAGE")
+    try:
+        status, obj = inspect_reply(item, choice)
+    except (AttributeError, KeyError, TypeError, RecursionError, OverflowError):
+        raise ValueError("INVALID_MESSAGE") from None
+    check(status == "CANDIDATE", status)
+    check(isinstance(obj.get("id"), str) and obj["id"].strip(), "WRONG_ID")
+    action = obj["action"]
+    # Optional self-report for later review. A malformed value carries no
+    # evidence and must never block a valid order or be echoed into the ledger.
+    if obj.get("style_use") not in STYLE_USES:
+        obj.pop("style_use", None)
+    if not item.get("review_gate") or obj.get("review_vote") not in ("SKIP", "REVIEW"):
+        obj.pop("review_vote", None)
+    allowed = {"id", "action", "why", "next_min", "watch", "style_use", "review_vote"}
+    if item.get("held"):
+        allowed.add("plan_state")
+    if action != "WAIT":
+        allowed.add("ttl_ms")
+    if action == "WAIT":
+        allowed.add("review")
+    elif action == "CANCEL":
+        allowed.update(("order_id", "review_after_cancel"))
+        check(type(obj.get("review_after_cancel", False)) is bool, "INVALID_CANCEL_WATCH")
+    elif action == "PROTECT":
+        allowed.add("stop_mark_px")
+        positive(obj.get("stop_mark_px"), "INVALID_STOP")
+    elif action == "MANAGE":
+        check(item.get("strategy") and item.get("execution_plan") == 1, "NOT_ALLOWED")
+        allowed.update(MANAGEMENT_FIELDS.split())
+        try:
+            validate_management(obj)
+        except ValueError as exc:
+            raise ValueError(str(exc).partition(":")[0]) from None
+    elif action in _TRADES:
+        _trade_fields(obj, allowed, protected=bool(item.get("strategy")),
+                      execution_plan=item.get("execution_plan") == 1)
+    else:
+        raise ValueError("NOT_ALLOWED")
+    _fields(obj, allowed)
+    for field in ("order_id", "replaces_order_id"):
+        if field in obj:
+            name = obj[field]
+            check(isinstance(name, str) and name.strip() and name.isprintable(), "INVALID_ORDER")
+    for field in ("why", "review", "invalid_if"):
+        if field in obj:
+            text = obj[field]
+            check(
+                len(text) <= 240 and text.isprintable() and not _UNSAFE.search(text), "INVALID_TEXT"
+            )
+    if "watch" in obj:
+        _watch(obj["watch"])
+    return obj

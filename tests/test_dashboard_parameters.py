@@ -1,0 +1,269 @@
+"""Settings HTTP contract, cold reads and portable style downloads on a paper ledger."""
+
+from decimal import Decimal
+import json
+import sqlite3
+from unittest import TestCase
+from unittest.mock import patch
+
+from fly import control, deployed
+from fly.dashboard.board import Board, _Read
+from fly.decision.context import Texts
+from fly.runtime.preferences import preference_path, read_preferences
+from fly.runtime.session import LiveSession
+from fly.runtime.strategy import switch_strategy
+from fly.store import Store
+from fly.strategies import payload
+from tests import test_dashboard_control as http_fixture
+from tests.market.test_paper import T, book, mark, stream
+from tests.test_runtime_session import Controlled
+
+SETTINGS = "/api/settings"
+STATUS = "/api/status?view=settings"
+PROMPT = "/api/root-prompt?strategy="
+FAST, SLOW = "aggressive", "conservative"
+DEFAULTS = {
+    FAST: dict(first="100", exposure="5", risk="2", adds=5),
+    SLOW: dict(first="20", exposure="0.6", risk="0.5", adds=2),
+}
+GENERAL = dict(review=True, ask=False, mode="hybrid", rounds=5, hours=12, min=4)
+LIMIT = dict(first="32.5", exposure="1.2", risk="0.75")
+
+
+class DashboardParameters(TestCase):
+    setUp = http_fixture.DashboardControl.setUp
+    request = http_fixture.DashboardControl.request
+
+    def save(self, revision, **fields):
+        return self.request(dict(revision=revision, **fields), path=SETTINGS)
+
+    def test_stopped_before_first_start_saves_only_requested_sections(self):
+        self.ctl.view.side_effect = control.view
+        with control.owner(self.root, mode="STOPPED", strategy=FAST, model="本地模拟") as owner:
+            control_before = owner.read()
+            status = self.request(path=STATUS)
+            self.assertEqual(status["versions"], {"settings": 0})
+            self.assertEqual(status["control"]["token"], self.server.control_token)
+            original = dict(revision=0, equity="5000", risk=DEFAULTS, general=GENERAL)
+            self.assertEqual(self.request(path=SETTINGS), original)
+
+            # Warmed status cache must be invalidated by a successful save.
+            update = dict(GENERAL, review=False, ask=True, mode="fixed", hours=1, min=1)
+            first = self.save(0, general=update)
+            self.assertEqual(first, dict(original, revision=1, general=update))
+            self.assertEqual(self.request(path=STATUS)["versions"], {"settings": 1})
+            saved = self.save(1, risk={SLOW: dict(LIMIT, risk="0.750")})
+            self.assertEqual(saved, dict(first, revision=2, risk=DEFAULTS | {SLOW: dict(LIMIT, adds=2)}))
+            self.assertEqual(self.request(path=SETTINGS), saved)
+            self.assertEqual(self.request(path=STATUS)["versions"], {"settings": 2})
+            self.assertEqual(owner.read(), control_before)
+            self.assertFalse(self.root.exists())
+        preferences = read_preferences(self.root)
+        self.assertEqual(preferences.profiles, {
+            SLOW: dict(first_multiple="0.325", exposure_multiple="1.2", risk_fraction="0.0075")
+        })
+        self.assertFalse(preferences.review.enabled)
+        self.assertTrue(preferences.review.ask_ai)
+        self.ctl.submit.assert_not_called()
+
+    def test_both_styles_and_hybrid_review_commit_together_and_reject_stale_writer(self):
+        update = dict(GENERAL, rounds=7, min=3, hours=18, ask=True)
+        fast = dict(first="500", exposure="5", risk="3.7")
+        saved = self.save(0, risk={FAST: fast, SLOW: LIMIT}, general=update)
+        self.assertEqual(saved, dict(
+            revision=1, equity="5000", general=update,
+            risk={FAST: dict(fast, adds=5), SLOW: dict(LIMIT, adds=2)},
+        ))
+        before = preference_path(self.root).read_bytes()
+        for revision in (0, 2):
+            err = self.request(dict(revision=revision, general=GENERAL), path=SETTINGS, expected=409)
+            self.assertEqual(set(err), {"error"})
+            self.assertEqual(preference_path(self.root).read_bytes(), before)
+        self.assertEqual(self.request(path=SETTINGS), saved)
+        # Decimal spellings and idempotent saves must not invalidate other tabs.
+        self.assertEqual(self.save(1, risk={SLOW: dict(LIMIT, first="32.50")}), saved)
+        self.assertEqual(self.save(1, general=GENERAL), dict(saved, revision=2, general=GENERAL))
+
+    def test_only_the_authorized_online_dashboard_can_save(self):
+        valid = dict(revision=0, general=GENERAL)
+        for headers in (
+            {"Origin": None}, {"Origin": "https://other.invalid"},
+            {"X-HyperFly-Token": None}, {"X-HyperFly-Token": "different"},
+            {"Sec-Fetch-Site": "cross-site"}, {"Host": "other.invalid"},
+        ):
+            with self.subTest(headers=headers):
+                self.request(valid, path=SETTINGS, headers=headers, expected=403)
+        self.request(valid, path=SETTINGS, extra=["X-HyperFly-Token: duplicate"], expected=403)
+        self.request(valid, path=SETTINGS, headers={"Content-Type": "text/plain"}, expected=400)
+        self.request(valid, path=SETTINGS + "?strategy=aggressive", expected=404)
+        self.ctl.view.assert_not_called()
+        self.state.update(online=False)
+        self.request(valid, path=SETTINGS, expected=503)
+        with patch.object(self.server, "control_token", None):
+            self.request(valid, path=SETTINGS, expected=405)
+        self.assertFalse(preference_path(self.root).exists())
+        self.ctl.submit.assert_not_called()
+
+    def test_invalid_sections_never_partially_overwrite_valid_settings(self):
+        saved = self.save(0, risk={FAST: LIMIT})
+        before = preference_path(self.root).read_bytes()
+        bad_risk = (
+            {}, dict(first="10"), dict(LIMIT, adds=3), dict(LIMIT, first=30),
+            dict(LIMIT, first="0"), dict(LIMIT, exposure="5.0000000000000000000001"),
+            dict(LIMIT, first="120.00000000000000000001"), dict(LIMIT, risk="100.01"),
+            dict(LIMIT, risk="0." + "1" * 23), dict(LIMIT, risk="1e-2"),
+        )
+        bad_review = (
+            {}, dict(GENERAL, review=1), dict(GENERAL, ask=None), dict(GENERAL, mode="auto"),
+            dict(GENERAL, rounds=0), dict(GENERAL, rounds=2**53), dict(GENERAL, min=13),
+            dict(GENERAL, hours=25), dict(GENERAL, mode="fixed", hours=7),
+            dict(GENERAL, retention=False), dict(GENERAL, allow_multiple_resting_orders=False),
+        )
+        for body in (
+            {}, dict(revision=1), dict(revision=True, general=GENERAL), dict(revision=1, risk={}),
+            dict(revision=1, risk={"unknown": LIMIT}), dict(revision=1, general=GENERAL, prompt="x"),
+            *(dict(revision=1, general=GENERAL, risk={SLOW: LIMIT, FAST: risk}) for risk in bad_risk),
+            *(dict(revision=1, risk={SLOW: LIMIT}, general=g) for g in bad_review),
+        ):
+            with self.subTest(body=body):
+                self.request(body, path=SETTINGS, expected=400)
+        self.assertEqual(preference_path(self.root).read_bytes(), before)
+        self.assertEqual(self.request(path=SETTINGS), saved)
+
+    def test_cold_header_and_parameters_do_not_build_or_scan_trade_history(self):
+        deployed._initialize(self.root, FAST)
+        connect, queries = sqlite3.connect, []
+
+        def traced(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with (
+            patch.object(Board, "_sync", side_effect=AssertionError("full sync")),
+            patch.object(_Read, "inventory", side_effect=AssertionError("inventory rebuild")),
+            patch.object(sqlite3, "connect", traced),
+        ):
+            status = self.request(path=STATUS)
+            self.assertEqual(status["versions"], {"settings": 0})
+            self.assertTrue({"decisions", "positions", "summary", "quote", "usage"}.isdisjoint(status))
+            self.assertEqual(self.request(path=SETTINGS)["risk"], DEFAULTS)
+        statements = [" ".join(sql.lower().split()) for sql in queries if sql.lower().startswith("select")]
+        self.assertTrue(any("from decision_state" in sql for sql in statements))
+        self.assertTrue(any("from account" in sql for sql in statements))
+        for sql in statements:
+            self.assertNotRegex(sql, r"\b(events|fills|orders|closed_archive|decision_events)\b")
+            if "from decision_log" in sql:
+                self.assertIn("order by batch desc limit 1", sql)
+            if "from inputs" in sql:
+                self.assertIn("where batch=1 and ordinal=0", sql)
+
+    def test_status_matches_the_controller_except_for_an_explicit_switch_in_progress(self):
+        self.state.update(mode="RUNNING")
+        self.request(path=STATUS, expected=503)  # No live ledger.
+        self.state.update(mode="STOPPED", strategy=SLOW)
+        deployed._initialize(self.root, FAST)
+        self.request(path=STATUS, expected=503)  # Controller and ledger disagree.
+        self.state.update(pending="switch", target=FAST)
+        status = self.request(path=STATUS)
+        self.assertEqual(status["strategy"], FAST)
+        self.assertEqual(status["control"]["pending"], "switch")
+        self.server.boards[FAST].invalidate()
+        self.ctl.view.side_effect = [
+            dict(self.state, pending=None, target=None),
+            dict(self.state, pending=None, target=None, revision=6, strategy=FAST),
+        ]
+        self.assertEqual(self.request(path=STATUS)["control"]["revision"], 6)
+
+    def test_open_round_uses_marked_equity_and_http_saves_do_not_touch_the_ledger(self):
+        self.state.update(mode="RUNNING")
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(db, Controlled(db), start_ms=T, payload=payload(FAST))
+            for row in stream(mark(0), book(0)):
+                actor.add(row)
+            actor.pulse(T + 1)
+            actor.worker.answer(
+                "OPEN", qty="0.03", style_use="APPLIED", why="入场测试",
+                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="25"),
+            )
+            actor.pulse(T + 10)
+            actor.pulse(T + 111)
+            account = db.state.account
+            equity = account.equity(db.state.mark)
+            self.assertNotEqual(equity, account.cash)
+            batch = db.last_batch
+            self.assertEqual(Decimal(self.request(path=SETTINGS)["equity"]), equity)
+            saved = self.save(0, risk={FAST: LIMIT})
+            self.assertEqual(Decimal(saved["equity"]), equity)
+            self.assertEqual(db.last_batch, batch)
+            self.assertEqual(db.state.config.exposure_target, Decimal("5"))
+            self.ctl.submit.assert_not_called()
+            actor.close(T + 112)
+
+    def test_settings_sse_only_invalidates_the_settings_version(self):
+        # Run the actual HTTP stream without a port. Make a second HTTP request
+        # between frames and then simulate closing the tab.
+        def first_tick(*_):
+            self.save(0, risk={SLOW: LIMIT})
+            return [], [], []
+
+        ticks = [first_tick, lambda *_: ([True], [], [])]
+        with patch.object(http_fixture.http, "select", side_effect=lambda *args: ticks.pop(0)(*args)):
+            _, body = self.request(path="/api/events?view=settings", download=True)
+        self.assertEqual(body.count(b"event: status"), 1)
+        self.assertEqual(body.count(b"event: delta"), 1)
+        initial, delta = [
+            json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: ")
+        ]
+        self.assertEqual(initial["versions"], {"settings": 0})
+        self.assertEqual(delta, {"sequence": 2, "now": None, "versions": {"settings": 1}})
+        self.assertTrue({"risk", "general", "quote", "summary", "rows"}.isdisjoint(initial))
+
+    def download(self, strategy):
+        top, body = self.request(path=PROMPT + strategy, download=True)
+        filename = f'attachment; filename="HyperFly-{strategy}-Root-Prompt.md"'
+        self.assertIn(b"Content-Type: text/markdown; charset=utf-8", top)
+        self.assertIn(("Content-Disposition: " + filename).encode(), top)
+        self.assertIn(b"Cross-Origin-Resource-Policy: same-origin", top)
+        self.assertIn(b"X-Content-Type-Options: nosniff", top)
+        self.assertIn(f"Content-Length: {len(body)}".encode(), top)
+        return body.decode()
+
+    def test_download_requires_exactly_one_known_style_and_returns_only_portable_text(self):
+        for style in (SLOW, FAST):
+            self.assertEqual(self.download(style), Texts.read(trader=style).style + "\n")
+        self.assertFalse(self.root.exists())
+        for path in (
+            "/api/root-prompt", PROMPT, PROMPT + "both", PROMPT + FAST + "&strategy=" + SLOW,
+            PROMPT + FAST + "&version=1", SETTINGS + "?strategy=" + FAST,
+        ):
+            self.request(path=path, expected=400)
+        self.request(path=PROMPT + FAST, headers={"Origin": "https://other.invalid"}, expected=403)
+        self.ctl.submit.assert_not_called()
+
+    def test_custom_init_and_committed_style_survive_switch_without_leaking_mirror_or_rollback(self):
+        latest = "已生效的交易准则。"
+        initial = payload(FAST, first_multiple="0.75", exposure_multiple="4", risk_fraction="0.019")
+        initial["initial_cash"] = "7219.25"
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(
+                db, deployed.IdleWorker(), start_ms=T, payload=initial,
+                texts=Texts.read(trader=FAST, saved_style=latest),
+            )
+            actor.review = dict(rollback="NOT_FOR_BROWSER")
+            actor.control("stop", T)
+            actor.close(T)
+        mirror = self.root / "review" / "current.md"
+        mirror.parent.mkdir(exist_ok=True)
+        mirror.write_text("NOT_FOR_BROWSER")
+        before = self.request(path=SETTINGS)
+        self.assertEqual(before["equity"], "7219.25")
+        self.assertEqual(before["risk"][FAST], dict(first="75", exposure="4", risk="1.9", adds=5))
+        for current in (FAST, SLOW, FAST):
+            if current != self.state["strategy"]:
+                switch_strategy(self.root, current, now=T + (1 if current == SLOW else 3), paused=False)
+                self.state.update(strategy=current)
+            self.assertEqual(self.download(FAST), latest + "\n")
+            self.assertEqual(self.download(SLOW), Texts.read(trader=SLOW).style + "\n")
+        self.assertEqual(self.request(path=SETTINGS), before)
+        self.ctl.submit.assert_not_called()

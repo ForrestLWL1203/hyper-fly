@@ -1,0 +1,34 @@
+# HyperFly Dashboard Instructions
+
+Run the local server yourself and open the preview in the browser available to this environment. Do not give the user server-start instructions when you can run it.
+
+Before making substantial visual changes, use the Product Design plugin's `get-context` skill when the visual source is unclear or no longer matches the current goal. When the user gives durable prototype-specific design feedback, preferences, or decisions, record them in `AGENTS.md`.
+
+When implementing from a selected generated mock, treat that image as the source of truth for layout, component anatomy, density, spacing, color, typography, visible content, and hierarchy.
+
+Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts/prepare-sites-build.mjs`, and `tests/sites-worker.test.mjs` intact so the same local prototype can be handed to Sites. Before a Sites handoff, run `npm run build` and `npm run test:sites`; the build must leave `dist/client/index.html`, `dist/server/index.js`, and `dist/.openai/hosting.json`.
+
+HyperFly uses HyperEcho’s Notion-style reference. Keep full-width white screens, top navigation, light warm table headers, thin dividers and compact numbers. Use separate position and decision tabs, keep views usable on phones and present one row per trading round. The dashboard must distinguish simulated examples from real paper ledgers. Do not infer a stop or liquidation policy from the presence of the stop button.
+
+Show UI design drafts for user approval before changing the running dashboard. Review the position screen separately from the decision screen. On the position screen keep status text separate from the numeric 关联挂单 column, show fill progress for resting entries, and count only executed amounts in holdings. Do not add a cancelled-orders tab. Omit 决策说明, 来源 and the fill-count drilldown from position details. Show one row per order with fill progress against the original order size. Preserve executed quantity on partial cancellation and identify manual exits in the action label. Group the program stop with pending instructions while distinguishing it from cancellable orders.
+
+The user wants the decision list to focus on completed decisions. Omit summary metrics, search, execution plans and order sizes. Show 标的 and 方向 / 杠杆 on trading and holding decisions. Use the affected position or order direction and leverage at decision time, and dashes for waiting or review. Keep full timestamps on one line, use short aligned summaries, and label the stop action 止损. Show 成功 in green or 失败 in red using the decision's own outcome, independent of later order fills and cancellations. Aim for 20 visible rows on desktop.
+
+The user approved the trading controls for one paper account running a single model and trading style at a time. Show the current model and offer a confirmed 保守派 / 激进派 style switch in the header when the service permits it. Keep the same ledger. The engine cancels orders and flattens positions before activating the selected Root Prompt. Running resumes immediately, paused and stopped states remain unchanged. Use 启动 for stopped, 暂停 while running, 恢复 and a separate confirmed 停止并清仓 while paused, and 清仓中 until the engine verifies an empty account. Pausing still permits risk reduction and protection. Stopping revokes AI requests and delegates exit to the program. Use server state to confirm command outcomes. Never switch a disconnected account to sample data.
+
+For header trading controls and confirmation submit buttons, use the HyperEcho pause reference. Keep a flat pale background, no border, 30px height, 5px corners, 13px semibold text and a solid icon in the text color. Use a green triangle for 启动 and 恢复, and a red rounded square for 暂停 and 停止并清仓. Keep icons visible on narrow screens.
+
+
+The user requires explicit server-side field mapping on every API, including nested responses, control receipts and SSE. Never send full ledgers, prompts or model envelopes to the browser. Apply filters and paging on the server. Fetch details only when shown. Keep SSE scoped to the active tab, coalesce invalidations, and keep idle traffic light. Preserve the boundary between the read-only demonstration and the paper account.
+
+On the parameter settings page, use one segmented control for 保守派 and 激进派. Use a warm light gray track with a white selected segment and thin border, as in the user's example. Show and edit the selected style's risk limits and offer one direct download of its latest committed Root Prompt. Keep the prompt body, prompt editor and version history off the page. Fetch the prompt only on download. Changing tabs must preserve both styles' drafts and leave the account and active trading style unchanged.
+
+Do not add a version label to the Root Prompt download row. Default automatic review to on for new model-backed settings. Keep mixed cadence and the separate optional AI pre-check. A mock account must not call a model or override a saved preference.
+
+Treat archive and cleanup as continuous background maintenance. Never expose an operator toggle or submit maintenance preferences from the settings UI. Do not add an order count switch. Size resting reductions against remaining inventory and increases against aggregate risk. One stop follows the actual remaining position independently of resting orders.
+
+Keep the number of adverse adds distinct from the number of open orders or take-profit levels. Even with take-profit orders covering the position, AI can request a partial or full market exit at a profit or a loss without canceling the position-level stop.
+
+The user approved the parameter preview for the third dashboard tab. Share its form with the standalone preview. Keep one set of general review preferences for both styles. Before saving, list each changed field with its original and proposed values, grouped by style and general settings, including changes on the other tab. Submit only changed groups in one revision-checked request. Keep adverse-add counts read-only, protect unsaved drafts from SSE updates, and never send a write from a demo.
+
+The user approved the account settings tab at #account. Share its presentation with the isolated account-preview.html demo. Select the model in one dropdown and show only the selected provider's API Key settings. Selection and key verification must not activate a different model. Require successful verification of that exact provider, model and key before enabling. Enforce this server-side as well as in the UI. Preserve the previous valid credential if a replacement fails. Distinguish the loaded model from a pending change until the engine restarts. Support only the Unified Hyperliquid master account and Agent verification for future live trading. Omit subaccounts, transfers and any live enable action. Previews must only use masked, synthetic examples and accept no credentials.

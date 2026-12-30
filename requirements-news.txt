@@ -1,0 +1,1 @@
+# Kept for compatibility. The local calendar and legacy archive replay need no extra packages.

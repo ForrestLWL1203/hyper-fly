@@ -1,0 +1,42 @@
+{
+  "known_ms": 1798535451000,
+  "covered_until_ms": 1803877200000,
+  "errors": ["FOMC_TIME_UNKNOWN", "PRESS_CONFERENCE_UNCONFIRMED"],
+  "events": [
+    {
+      "topic": "NFP",
+      "period": "2026-12",
+      "local_time": "2027-01-08T08:30",
+      "timezone": "America/New_York",
+      "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "topic": "CPI",
+      "period": "2026-12",
+      "local_time": "2027-01-13T08:30",
+      "timezone": "America/New_York",
+      "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "topic": "FOMC",
+      "period": "2027-01-27",
+      "local_time": "2027-01-27",
+      "timezone": "America/New_York",
+      "url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "topic": "NFP",
+      "period": "2027-01",
+      "local_time": "2027-02-05T08:30",
+      "timezone": "America/New_York",
+      "url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "topic": "CPI",
+      "period": "2027-01",
+      "local_time": "2027-02-11T08:30",
+      "timezone": "America/New_York",
+      "url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    }
+  ]
+}

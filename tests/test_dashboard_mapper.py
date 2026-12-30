@@ -1,0 +1,162 @@
+"""Every API response must opt fields in, including nested records."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest import TestCase
+
+from fly.dashboard import mapper
+from fly.dashboard.decision_index import DecisionIndex, _Row
+
+
+def tagged(**fields):
+    return dict(fields, internal={"prompt": "NEVER_SEND"})
+
+
+class DashboardContracts(TestCase):
+    def setUp(self):
+        self.index = DecisionIndex()
+        self.row = _Row(
+            "d-" + "a" * 64,
+            1234567890000,
+            "定时唤醒",
+            "WAIT",
+            False,
+            "等" * 50,
+            "执行失败",
+            tokens_in=0,
+            tokens_out=0,
+        )
+        self.index._put(self.row)
+
+    def test_header_stream_control_and_receipt(self):
+        raw = tagged(
+            mode="RUNNING",
+            revision=1,
+            online=True,
+            pending="cancel",
+            error=None,
+            target=None,
+            manual={"plan": "NEVER_SEND"},
+        )
+        control = mapper.control(raw, "session")
+        self.assertNotIn("NEVER_SEND", repr(control))
+        self.assertEqual(
+            mapper.receipt(raw, "session"),
+            dict(ok=True, control=dict(mode="RUNNING", revision=1, pending="cancel", token="session")),
+        )
+        snapshot = tagged(
+            strategy="aggressive",
+            model="mock",
+            accountVersion=7,
+            now=12,
+            control=tagged(**control),
+            health=tagged(book="正常"),
+            versions=tagged(positions="p", inventory="i", decisions="d"),
+        )
+        quote = tagged(
+            id="1",
+            seq=3,
+            row=tagged(price=None, pnl=None, notional=None),
+            summary=tagged(equity=None, available=None, unrealized=None),
+        )
+        for view in ("positions", "decisions", None):
+            info = mapper.status(snapshot, quote, view)
+            self.assertNotIn("NEVER_SEND", repr(info))
+            self.assertEqual("quote" in info, view == "positions")
+            self.assertEqual(info["control"], control)
+            if view == "positions":
+                self.assertIsNone(info["quote"]["row"]["price"])
+                self.assertIsNone(mapper.status(snapshot, None, view)["quote"])
+            self.assertEqual(
+                set(info.get("versions", {})),
+                {"positions", "inventory"} if view == "positions" else {"decisions"} if view else set(),
+            )
+
+    def test_position_list_detail_and_confirmation(self):
+        active = tagged(
+            id="p",
+            status="held",
+            qty=1,
+            side="LONG",
+            stop=2,
+            accountVersion=0,
+            progress=tagged(qty=2, filled=1),
+            orders=["NEVER_SEND"],
+        )
+        closed = dict(active, status="closed")
+        page = tagged(rows=[active, closed], counts=tagged(all=2), page=1, summary=tagged(holding=1))
+        result = mapper.positions(page, tagged(count=0), 8, "i")
+        self.assertNotIn("NEVER_SEND", repr(result))
+        self.assertEqual(result["rows"][0]["progress"], dict(qty=2, filled=1))
+        self.assertTrue({"stop", "progress", "accountVersion"}.isdisjoint(result["rows"][1]))
+        self.assertEqual(result["usage"], dict(count=0))
+        inventory = SimpleNamespace(rows={"p": active}, current="p", stats=tagged(pending=1))
+        self.assertEqual(
+            mapper.exposure(inventory, 7),
+            dict(accountVersion=7, pending=1, position=dict(side="LONG", qty=1)),
+        )
+        payload = tagged(
+            orders=[tagged(id="c", action="ADD", cancelable=False)],
+            fills=[
+                tagged(id="NEVER_SEND", qty=1, decisionId=self.row.id),
+                tagged(qty=2, decisionId="no-longer-retained"),
+            ],
+            realized=0,
+        )
+        detail = mapper.position(payload, self.index, "i")
+        self.assertNotIn("NEVER_SEND", repr(detail))
+        self.assertEqual(
+            detail,
+            dict(
+                inventory="i",
+                orders=[dict(action="ADD", id="c", cancelable=False)],
+                fills=[dict(qty=1, decisionId="a" * 12), dict(qty=2)],
+                realized=0,
+            ),
+        )
+
+    def test_decisions_keep_false_and_zero_omit_missing_and_private_data(self):
+        page = self.index.page()
+        page["rows"][0].update(
+            tagged(
+                reason="NEVER_SEND",
+                model="NEVER_SEND",
+                qty=42,
+                side=None,
+                leverage={"private": "NEVER_SEND"},
+            )
+        )
+        result = mapper.decisions(page, self.index)
+        self.assertNotIn("NEVER_SEND", repr(result))
+        self.assertEqual(
+            result["rows"],
+            [
+                dict(
+                    id="a" * 12,
+                    at=self.row.at,
+                    trigger="定时唤醒",
+                    action="WAIT",
+                    tokens=0,
+                    success=False,
+                    summary="等" * 23 + "…",
+                )
+            ],
+        )
+        raw = self.index.detail("a" * 12)
+        raw.update(tagged(positionId="orphan", summary="NEVER_SEND"))
+        detail = mapper.decision(raw, {})
+        self.assertNotIn("NEVER_SEND", repr(detail))
+        self.assertNotIn("positionId", detail)
+        self.assertEqual(detail["reason"], "等" * 50)
+        self.assertEqual(detail["inputTokens"], 0)
+        self.assertEqual(detail["outputTokens"], 0)
+
+    def test_ambiguous_old_short_link_never_resolves_to_another_decision(self):
+        old = self.index.link(self.row.id)
+        self.assertEqual(self.index.detail(old)["id"], self.row.id)
+        other = replace(self.row, id="d-" + "b" * 52 + old, reason="另一条")
+        self.index._put(other)
+        self.assertIsNone(self.index.detail(old))
+        for cid in [self.row.id, other.id]:
+            self.assertEqual(self.index.link(cid), cid)
+            self.assertEqual(self.index.detail(cid)["id"], cid)

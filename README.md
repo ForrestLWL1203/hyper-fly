@@ -1,0 +1,105 @@
+# HyperFly
+
+HyperFly 是一个 BTC 永续合约模拟交易系统。它用 Hyperliquid 公开盘口和成交流模拟撮合，让 AI 独立制定交易计划，由本地程序执行风控、成交记账和异常恢复。Dashboard 提供实时观察、人工干预、参数设置与模型管理。
+
+**当前只支持模拟交易。** 不需要钱包即可运行。账户页的 Unified 主账户和 Agent 验证为未来功能预留，当前没有实盘下单入口。模型验证、交易决策和自动复盘可能产生真实 API 费用。
+
+## 快速验证
+
+在 macOS 或 Linux 使用 Python 3.11 及以上版本，进程锁依赖 POSIX `fcntl`。以下命令在仓库根目录执行。离线回放只需 Python 标准库，不连接交易所或模型。
+
+```sh
+work=$(mktemp -d)
+python3.11 -B -m fly replay tests/scenarios/ioc_partial_stop.jsonl --db "$work/btc.sqlite"
+python3.11 -B -m fly verify --db "$work/btc.sqlite"
+```
+
+这个合成场景覆盖部分成交、止盈、止损和盘口中断。回放结束应为空仓，现金为 `4992.882`。每次回放使用新的数据库路径。
+
+## 本机启动
+
+构建 Dashboard 需 npm 和 Node.js，推荐 Node.js 22.12+ 或 24。开发机可一次安装所需依赖。
+
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-market.txt -r fly/dashboard/requirements.txt -r fly/launcher/requirements.txt
+(cd dashboard && npm ci)
+python -B -m fly.launcher
+```
+
+macOS 也可双击 [launcher.command](fly/launcher/launcher.command)。它会在本机准备独立的运维环境。打开 [Launcher](http://127.0.0.1:8798/)，选择本机和完整发布，按向导检查并准备环境，再部署。默认安装到 `run/launcher/hyper-fly`。本机发布从当前工作区构建，包含尚未提交的源码变更。
+
+1. 在 [Dashboard](http://127.0.0.1:8820/) 确认两个服务的状态。首次安装只启动服务，账户处于待命状态。
+2. 未配置模型时可以用本地模拟模式验证行情和控制流程。模拟模型只返回 WAIT。要使用真实模型，在「账户设置」选择 DeepSeek、Qwen、OpenAI 或 Gemini，验证对应的模型和 API Key，再确认启用。按页面提示通过 Launcher 重启引擎，核对已加载模型。
+3. 在 Dashboard 右上角启动交易。持仓记录按回合查看委托、成交进度及费用。决策记录展示唤醒、判断和执行结果。委托被接受后，实际成交以账本为准。两页通过 SSE 接收变更并刷新当前页。
+4. 「参数设置」分别管理两种风格的风险上限和最新 Root Prompt 下载。切换参数页标签只改变编辑对象。已保存的风控变更从对应风格的下一回合生效。
+
+### 交易状态和人工操作
+
+| 操作 | 引擎行为 |
+| --- | --- |
+| 暂停 / 恢复 | 暂停新增风险，保留现有仓位管理、减仓和保护。恢复后继续决策。 |
+| 人工撤单或平仓 | 由引擎处理并记录执行结果。后续决策收到更新后的账户状态。 |
+| 停止并清仓 | 暂停后确认。停止新 AI 请求，由程序撤单并按可成交深度退出。缺少行情或部分退出时保持清仓中，直到账本确认清空。 |
+| 顶栏切换风格 | 确认后先撤单、清仓，再切换 Root Prompt 和风控。保留同一账户、权益和历史。原来运行的账户尝试继续运行，暂停或停止状态保持。 |
+
+**Launcher 的停止服务操作不会平仓。** 引擎停机期间模拟止损也会中断。计划停机且不准备留仓时，先在 Dashboard 执行「停止并清仓」，看到「已停止」后再操作服务。模型不可用时，只要引擎和行情正常，程序保护及人工退出仍可工作。
+
+## 交易与复盘
+
+一个部署运行一个模拟账户，同一时间使用一种交易风格。新账户初始资金 5,000 美元，默认保守派，模拟全仓杠杆 5×。下表为 [默认参数](fly/strategies.py)。名义金额随权益变化，次数和仓位数值均为上限。
+
+| 风格 | 首仓名义金额 / 权益 | 最大名义敞口 | 强制减仓线 | 回合计划风险 / 权益 | 逆势加仓 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 保守派 | 20% | 0.60× | 0.66× | 0.5% | 2 次 |
+| 激进派 | 100% | 5.00× | 5.50× | 2% | 5 次 |
+
+- **信息输入**　Hyperliquid 为主行情。币安提供补充盘口信息，断流时可降级。经济日历提供事件窗口提示，需留意[内置日历](fly/news/schedule_seed.json)的覆盖期限和未确认时间。实时突发新闻不参与主交易流程。
+- **决策**　每次唤醒组合固定协议、当前风格的有效 Root Prompt、账户变更、订单和多周期行情。默认预约 5 分钟，模型可选择 3～15 分钟。成交、挂单异常或市场剧烈变化可提前触发复核。
+- **撮合与风险**　支持 IOC、ALO、GTC 和组合调仓。GTC 立即吃单部分按 Taker 计费，挂入后被动成交部分按 Maker 计费。首笔成交即建立随仓位变化的程序止损。开仓首档部分成交达到 90% 时撤余，低于 90% 且满 30 秒时，撤单确认并重新核验风险后最多尝试一次补单。模拟成交受深度、延迟、滑点和费用影响，计划风险不能保证实际损失上限。
+- **复盘**　托管模型账户默认开启自动复盘，按平仓样本、间隔和静默期调度。复盘读取有限窗口内的证据，可以保留或更新交易准则，不能修改程序风险上限。冷启动模板在 [memory](memory/)，已运行账户从持久化状态恢复。历史明细滚动清理，汇总与恢复状态独立维护。
+
+## 从私有仓库发布到 VPS
+
+Launcher 运行在运维电脑上。VPS 使用 root、systemd 和 apt，建议选择系统自带 Python 3.11+ 的 Debian 或 Ubuntu。Dashboard 在 VPS 上按锁文件构建，需满足上述 Node.js 版本。仅更新引擎无需 Node.js。目标机需要能通过 SSH 访问 GitHub，并能获取所需 apt、pip、npm 依赖。
+
+1. 在 Launcher 选择 VPS，填写主机、SSH 端口与独立安装目录，默认 `/opt/hyper-fly`。从 VPS 控制台独立核对 SSH 主机指纹。首次使用密码接入时，准备环境会安装并验证运维登录密钥。
+2. 点击「准备环境」并重新检查。目标机在 `/root/.ssh/hyper-fly/` 生成专属仓库密钥。复制 Launcher 展示的**公钥**，进入 [仓库 Deploy keys](https://github.com/ForrestLWL1203/hyper-fly/settings/keys) 添加，保持 **Allow write access 未勾选**。私钥留在 VPS。运维登录密钥与仓库 Deploy Key 分开使用。详见 [GitHub Deploy Keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)。
+3. 再次检查环境，确认 `main` 可读取。检查只验证读取能力，写权限需在 GitHub 核对。首次选择完整发布。可选域名由 Caddy 处理 HTTPS 和访问认证，需要正确的 DNS 及 80/443 端口。无域名时用 SSH 隧道访问回环地址，例如 `ssh -N -L 8820:127.0.0.1:8820 root@<VPS主机>`，替换主机占位符。
+4. 后续先把代码推送到 `main`，再从 Launcher 选择更新 Dashboard、模拟引擎或两者。**推送不会自动重启 VPS。** 每次发布只拉取一次 `git@github.com:ForrestLWL1203/hyper-fly.git` 的 `main`，两个组件使用同一提交。拉取失败会终止发布，不上传本机工作区。
+5. 发布在各自的 `releases/` 目录创建虚拟环境并预检。全部所选组件通过后再切换 `current`，激活失败尝试回退。单独发布 Dashboard 不重启引擎。默认安装可通过下列命令核对版本和服务。
+
+```sh
+cat /opt/hyper-fly/dashboard/current/REVISION
+cat /opt/hyper-fly/runtime/current/REVISION
+systemctl status hyper-fly-dashboard.service hyper-fly-runtime.service
+journalctl -u hyper-fly-runtime.service -n 100 --no-pager
+```
+
+版本回退只恢复服务代码和配置，不撤销已经发生的模拟成交。故障时先核对当前提交、进程、账户状态、行情新鲜度与最近一次控制回执，再决定是否重试。
+
+## 数据与安全
+
+安装目录下的 `run/` 独立于版本目录。`run/account/paper.sqlite` 保存模拟账本，`run/account.control.sqlite` 保存控制状态，账户目录还包含复盘、成本和恢复数据。迁移前停止相关写入或使用一致性备份，保留完整运行目录并保护访问权限。勿在运行中单独复制或删除 SQLite 主文件。
+
+API Key、验证状态和 Agent 材料属于运行环境。本机 Launcher 的目标记录和运维凭据在 `fly/launcher/data/`。这些内容、交易实测数据、日志和构建目录均不进入 Git。密钥如曾出现在聊天或日志中，应先轮换再用于长期运行。
+
+## 开发与测试
+
+| 路径 | 职责 |
+| --- | --- |
+| [fly/market](fly/market/)、[fly/news](fly/news/)、[fly/wake](fly/wake/) | 主行情、辅助数据、日历和唤醒 |
+| [fly/decision](fly/decision/)、[prompts/btc](prompts/btc/)、[fly/models](fly/models/)、[fly/review](fly/review/) | Prompt、模型适配、决策协议和复盘 |
+| [fly/engine.py](fly/engine.py)、[fly/risk.py](fly/risk.py)、[fly/store.py](fly/store.py) | 模拟交易、风险控制、事件账本和回放 |
+| [fly/deployed.py](fly/deployed.py)、[fly/runtime](fly/runtime/)、[fly/control.py](fly/control.py) | 常驻引擎、状态恢复、控制请求与回执 |
+| [dashboard](dashboard/)、[fly/dashboard](fly/dashboard/) | React 前端和独立 Python API 服务 |
+| [fly/launcher](fly/launcher/) | 本机运维台、SSH、构建、发布与服务管理 |
+
+```sh
+python3.11 -B -m unittest discover -s tests
+(cd dashboard && npm run build && node --test tests/*.test.mjs)
+sh fly/launcher/web/build.sh
+```
+
+部分测试会在回环地址启动临时 HTTP 服务。离线测试使用仓库中的合成样本。Launcher 的前端资源随源码分发，修改 `app.jsx` 后需要执行最后一行以同步 `app.js`。更多开发约定见 [AGENTS.md](AGENTS.md)。

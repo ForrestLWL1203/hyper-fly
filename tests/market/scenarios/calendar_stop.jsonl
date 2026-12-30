@@ -1,0 +1,17 @@
+{"exchange_ms":1781094000000,"kind":"context","payload":{"mark":"48000"},"recv_ms":1781094000000,"venue":"hl"}
+{"exchange_ms":1781094000000,"kind":"book","payload":{"asks":[["48001","1"]],"bids":[["47999","1"]],"book_id":"b-0"},"recv_ms":1781094000000,"venue":"hl"}
+{"exchange_ms":null,"kind":"clock","payload":{},"recv_ms":1781094001000,"venue":"system"}
+{"exchange_ms":1781094300000,"kind":"context","payload":{"mark":"48010"},"recv_ms":1781094300000,"venue":"hl"}
+{"exchange_ms":1781094300000,"kind":"book","payload":{"asks":[["48011","1"]],"bids":[["48009","1"]],"book_id":"b-300000"},"recv_ms":1781094300000,"venue":"hl"}
+{"exchange_ms":null,"kind":"clock","payload":{},"recv_ms":1781094300500,"venue":"system"}
+{"exchange_ms":1781094420000,"kind":"context","payload":{"mark":"48010"},"recv_ms":1781094420000,"venue":"hl"}
+{"exchange_ms":1781094420000,"kind":"book","payload":{"asks":[["48011","1"]],"bids":[["48009","1"]],"book_id":"b-420000"},"recv_ms":1781094420000,"venue":"hl"}
+{"exchange_ms":null,"kind":"clock","payload":{},"recv_ms":1781094425000,"venue":"system"}
+{"exchange_ms":1781094430000,"kind":"gap","payload":{"active":true,"reason":"test","stream":"book"},"recv_ms":1781094430000,"venue":"hl"}
+{"exchange_ms":1781094430010,"kind":"context","payload":{"mark":"47300"},"recv_ms":1781094430010,"venue":"hl"}
+{"exchange_ms":null,"kind":"clock","payload":{},"recv_ms":1781094430500,"venue":"system"}
+{"exchange_ms":1781094431000,"kind":"gap","payload":{"active":false,"reason":"test","stream":"book"},"recv_ms":1781094431000,"venue":"hl"}
+{"exchange_ms":1781094431001,"kind":"book","payload":{"asks":[["47300","1"]],"bids":[["47298","0.002"]],"book_id":"b-431001"},"recv_ms":1781094431001,"venue":"hl"}
+{"exchange_ms":1781094431500,"kind":"book","payload":{"asks":[["47298","1"]],"bids":[["47296","1"]],"book_id":"b-431500"},"recv_ms":1781094431500,"venue":"hl"}
+{"exchange_ms":null,"kind":"clock","payload":{},"recv_ms":1781094432000,"venue":"system"}
+{"exchange_ms":null,"kind":"clock","payload":{},"recv_ms":1781094661000,"venue":"system"}

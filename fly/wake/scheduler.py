@@ -1,0 +1,329 @@
+"""One reservation per decision, market edges and committed order observations."""
+
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
+
+from fly.market.model import canonical, digest
+from fly.market.reviews import priority
+from fly.model import check, identifier, integer, keys
+from fly.precision import decimal, positive
+from fly.replay import load_json
+from .orders import OrderWatch
+from .preview import chase_preview
+
+MINUTE = 60_000
+_DEFAULT = object()
+_IOC_RESULTS = ("EXIT_INCOMPLETE", "ENTRY_MISSED")
+# First feedback is immediate. Only repeated misses in the same round back
+# off. There is less urgency when the account is flat and no entry filled.
+_EXIT_GAPS = (5_000, 30_000, 3 * MINUTE)
+_ENTRY_GAPS = (30_000, 3 * MINUTE, 3 * MINUTE)
+
+
+@dataclass
+class _IocWindow:
+    plan: str | None
+    last_ms: int
+    level: int
+    close: bool
+    pending: list = field(default_factory=list)
+
+    @property
+    def due(self):
+        gaps = _EXIT_GAPS if self.plan else _ENTRY_GAPS
+        return self.last_ms + gaps[self.level]
+
+    @classmethod
+    def parse(cls, row, now):
+        keys(row, "plan last_ms level close pending")
+        if row["plan"] is not None:
+            identifier(row["plan"])
+        check(integer(row["last_ms"]) <= now and integer(row["level"]) < len(_EXIT_GAPS),
+              "INVALID_IOC_WINDOW")
+        check(type(row["close"]) is bool and isinstance(row["pending"], list), "INVALID_IOC_WINDOW")
+        for item in row["pending"]:
+            keys(item, "reason at_ms order_id action requested filled position causes")
+            check(item["reason"] in _IOC_RESULTS and integer(item["at_ms"]) <= now,
+                  "INVALID_IOC_WINDOW")
+        return cls(**deepcopy(row))
+
+
+@dataclass(frozen=True)
+class WakePolicy:
+    min_minutes: int = 3
+    default_minutes: int = 5
+    max_minutes: int = 15
+    stall_ms: int = 30_000
+    near_bps: str = "3"
+    away_bps: str = "10"
+    near_window_ms: int = 60_000
+    jump_merge_ms: int = 5_000
+
+    def __post_init__(self):
+        for value in (self.min_minutes, self.default_minutes, self.max_minutes):
+            integer(value, minimum=1)
+        self.minutes(self.default_minutes)
+        integer(self.stall_ms, minimum=1)
+        integer(self.near_window_ms, minimum=1)
+        integer(self.jump_merge_ms)
+        check(isinstance(self.near_bps, str) and isinstance(self.away_bps, str), "INVALID_WAKE_BPS")
+        check(positive(self.near_bps) < positive(self.away_bps), "INVALID_ORDER_WATCH_BANDS")
+
+    def minutes(self, value):
+        check(self.min_minutes <= integer(value) <= self.max_minutes, "INVALID_NEXT_MIN")
+        return value
+
+    @classmethod
+    def parse(cls, options):
+        keys(options, "", " ".join(cls.__annotations__))
+        return cls(**options)
+
+
+class WakeScheduler:
+    """Feed once per committed batch, after all fills/protection at the same time.
+
+    The caller owns the decision loop. A request consumes its reservation.
+    Only accepting another decision creates the next one. No model retries or
+    trading actions are implied by a timer or a missed quote.
+    """
+
+    def __init__(self, policy=None):
+        self.policy = p = policy or WakePolicy()
+        self.orders = OrderWatch(p.stall_ms, p.near_bps, p.away_bps, p.near_window_ms)
+        self._now = self._cursor = 0
+        self._scheduled = None
+        self._conditions = {}
+        self._earliest = 0
+        self._jump = None
+        self._reference_only = False
+        self._after_cancel = set()
+        self._external_seen = set()
+        self._ioc = None
+
+    def to_dict(self):
+        # Keep insertion order and both namespaces for transient watch hits.
+        conditions = [[scope, hit] for (scope, _), hit in self._conditions.items()]
+        return dict(
+            version=1,
+            policy=asdict(self.policy),
+            orders=self.orders.to_dict(),
+            now=self._now,
+            cursor=self._cursor,
+            scheduled=self._scheduled,
+            earliest=self._earliest,
+            conditions=load_json(canonical(conditions)),
+            jump=list(self._jump) if self._jump else None,
+            reference_only=self._reference_only,
+            after_cancel=sorted(self._after_cancel),
+            external_seen=sorted(self._external_seen),
+            **({"ioc": asdict(self._ioc)} if self._ioc else {}),
+        )
+
+    @classmethod
+    def from_dict(cls, data):
+        keys(
+            data,
+            "version policy orders now cursor scheduled earliest conditions jump after_cancel external_seen",
+            "reference_only ioc",
+        )
+        check(integer(data["version"]) == 1, "INVALID_WAKE_VERSION")
+        result = cls(WakePolicy.parse(data["policy"]))
+        orders = OrderWatch.from_dict(data["orders"])
+        check(result.orders.to_dict()["config"] == data["orders"]["config"], "WAKE_POLICY_MISMATCH")
+        result.orders = orders
+        result._now = integer(data["now"])
+        if "ioc" in data:
+            result._ioc = _IocWindow.parse(data["ioc"], result._now)
+        result._cursor = integer(data["cursor"])
+        result._earliest = integer(data["earliest"])
+        if data["scheduled"] is not None:
+            result._scheduled = integer(data["scheduled"], minimum=result._now + 1)
+        jump = data["jump"]
+        if jump is not None:
+            check(isinstance(jump, list) and len(jump) == 2 and type(jump[0]) is bool, "INVALID_JUMP")
+            check(integer(jump[1]) <= result._now, "INVALID_JUMP")
+            result._jump = tuple(jump)
+        result._reference_only = data.get("reference_only", False)
+        check(
+            type(result._reference_only) is bool and (not result._reference_only or jump is not None),
+            "INVALID_JUMP",
+        )
+        for key in ("conditions", "after_cancel", "external_seen"):
+            check(isinstance(data[key], list), "INVALID_WAKE_STATE")
+        for row in data["conditions"]:
+            check(isinstance(row, list) and len(row) == 2, "INVALID_WAKE_CONDITION")
+            scope, hit = row
+            if scope != "decision":
+                integer(scope)
+            check(isinstance(hit, dict) and hit.get("reason") == "watch", "INVALID_WAKE_CONDITION")
+            identifier(hit.get("watch_id"))
+            key = (scope, hit["watch_id"])
+            check(key not in result._conditions, "INVALID_WAKE_CONDITION")
+            result._conditions[key] = deepcopy(hit)
+        for value in data["after_cancel"]:
+            check(isinstance(value, str) and value, "INVALID_ORDER")
+            result._after_cancel.add(value)
+        for value in data["external_seen"]:
+            check(isinstance(value, str) and len(value) == 64, "INVALID_EXTERNAL_DIGEST")
+            result._external_seen.add(value)
+        return result
+
+    def _advance(self, now):
+        if now != self._now:
+            self._external_seen.clear()
+            self._now = now
+
+    @property
+    def next_due_ms(self):
+        times = [self._scheduled, self.orders.next_due_ms]
+        if self._ioc and self._ioc.pending:
+            times.append(self._ioc.due)
+        if self._conditions:
+            times.append(self._earliest)
+        return min((t for t in times if t is not None), default=None)
+
+    def arm(self, now, *, next_min=_DEFAULT, after_cancel=None):
+        """Called only after a valid response. Supersedes earlier review conditions."""
+        check(integer(now) >= self._now, "WAKE_CLOCK_REVERSED")
+        minutes = self.policy.default_minutes if next_min is _DEFAULT else self.policy.minutes(next_min)
+        if after_cancel is not None:
+            check(isinstance(after_cancel, str) and after_cancel, "INVALID_ORDER")
+        self._scheduled = integer(now + minutes * MINUTE)
+        self._reference_only = False
+        self._advance(now)
+        self._earliest = now + self.policy.min_minutes * MINUTE
+        # The reply supersedes only model watches. An independent stream may
+        # have crossed its threshold while that reply was in flight.
+        self._conditions = {k: v for k, v in self._conditions.items() if k[0] != "decision"}
+        if after_cancel is not None:
+            self._after_cancel.add(after_cancel)
+
+    def _confirmed(self, state):
+        # This opt-in review survives later reservations. An in-flight fill
+        # can still change the canceled quantity or completely fill the order.
+        for oid in sorted(self._after_cancel):
+            order = state.orders[oid]
+            if order.active or oid in state.receipts:
+                continue
+            self._after_cancel.remove(oid)
+            if order.can_rest and order.status == "CANCELED" and order.reason == "USER":
+                yield dict(
+                    reason="ALO_CANCELED",
+                    at_ms=state.now,
+                    order_id=oid,
+                    plan_id=order.plan_id,
+                    filled=format(order.filled, "f"),
+                    canceled=format(order.canceled, "f"),
+                )
+
+    def _feedback(self, state, incoming, *, waking):
+        """Merge repeated misses into the next wake without delaying other events."""
+        now = state.now
+        prior = self._ioc
+        if not (state.mode == "RUNNING" or state.manage_paused) or (state.plan and state.plan.exit_reason):
+            self._ioc = None
+            return []
+        owner = state.plan.plan_id if state.account.qty else None
+        if prior and prior.plan != owner:
+            self._ioc = prior = None
+        if not incoming and not (prior and prior.pending):
+            return []
+        # Show only the latest batch here. All fills and cancellations since
+        # the last acknowledged prompt remain visible in the ledger delta.
+        feedback = incoming or prior.pending
+        close = any(item["action"] == "CLOSE" for item in feedback)
+        if prior and not waking and now < prior.due and not (close and not prior.close):
+            prior.pending = feedback
+            return []
+        level = 0
+        if prior and now - prior.last_ms <= _EXIT_GAPS[-1]:
+            level = min(prior.level + 1, len(_EXIT_GAPS) - 1)
+            close = close or prior.close
+        self._ioc = _IocWindow(owner, now, level, close)
+        return feedback
+
+    def observe(self, state, records, hits=(), *, conditions=(), external=()):
+        """Group urgent market edges and order events into one review request."""
+        now = state.now
+        check(integer(now) >= self._now, "WAKE_CLOCK_REVERSED")
+        incoming = {}
+        for item in external:
+            check(
+                isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"],
+                "INVALID_EXTERNAL_WAKE",
+            )
+            for field in ("at_ms", "recv_ms"):
+                if field in item:
+                    check(integer(item[field]) <= now, "FUTURE_OBSERVATION")
+            incoming.setdefault(digest(item), item)
+        self._advance(now)
+        notices = self.orders.observe(state, records)
+        missed = [item for item in notices if item["reason"] in _IOC_RESULTS]
+        events = [item for item in notices if item["reason"] not in _IOC_RESULTS]
+        for item in events:
+            if item["reason"] in ("ALO_STALLED", "ALO_NEAR_MISS"):
+                item["ioc_preview"] = chase_preview(state, item["order_id"])
+        events.extend(self._confirmed(state))
+        if any(row["kind"] == "PLAN_ABORTED" and row["time_ms"] == now for row in records):
+            events.append(dict(reason="PLAN_ABORTED", at_ms=now))
+
+        # A new decision can match a still-fresh quote at an unchanged
+        # market cursor. These edges are scoped to this decision.
+        for hit in conditions:
+            self._conditions.setdefault(("decision", hit["watch_id"]), hit)
+        cursor = self._cursor
+        for hit in hits:
+            if hit["seq"] <= self._cursor:
+                continue
+            cursor = max(cursor, hit["seq"])
+            level = priority([hit])
+            if level == "condition":
+                # Preserve a transient crossing until dispatch, even if price returns.
+                self._conditions.setdefault((hit["watch_seq"], hit["watch_id"]), hit)
+            elif level == "urgent":
+                side = decimal(hit["observed"]) > 0
+                reference = hit["reason"] == "binance_shock"
+                if self._jump is not None:
+                    direction, at = self._jump
+                    # Never mask the first actual execution-venue jump while a
+                    # decision based on the earlier Binance warning is pending.
+                    needs_update = self._reference_only and not reference
+                    if (
+                        direction == side
+                        and at < now < at + self.policy.jump_merge_ms
+                        and not needs_update
+                    ):
+                        continue
+                    if direction == side and at == now:
+                        reference = reference and self._reference_only
+                self._jump = side, now
+                self._reference_only = reference
+                events.append(hit)
+        self._cursor = cursor
+        for identity, item in incoming.items():
+            if identity not in self._external_seen:
+                self._external_seen.add(identity)
+                if item not in events:
+                    events.append(deepcopy(item))
+
+        due = self._scheduled is not None and now >= self._scheduled
+        condition_due = self._conditions and now >= self._earliest
+        if missed or self._ioc:
+            events.extend(self._feedback(state, missed, waking=bool(events or due or condition_due)))
+        urgent = bool(events)
+        if not (urgent or due or condition_due):
+            return None
+        events.extend(self._conditions.values())
+        self._conditions.clear()
+        if due:
+            events.append(dict(reason="SCHEDULED", at_ms=self._scheduled))
+        self._scheduled = None
+        self._earliest = now + self.policy.min_minutes * MINUTE
+        return dict(
+            at_ms=now,
+            urgent=urgent,
+            reasons=list(dict.fromkeys(event["reason"] for event in events)),
+            observations=events,
+            account_version=state.version,
+            config_version=state.config_version,
+        )

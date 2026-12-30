@@ -1,0 +1,9 @@
+{"receipt_id":"calendar","recv_ms":1781094240000,"source":"bls","kind":"schedule","payload":{"topic":"CPI","period":"2026-05","timezone":"America/New_York","local_time":"2026-06-10T08:30"}}
+{"receipt_id":"tick","recv_ms":1781094360000,"source":"system","kind":"clock","payload":{"horizon_ms":300000}}
+{"receipt_id":"report","recv_ms":1781094420000,"source":"reuters","kind":"story","payload":{"uid":"sample-1","text":"美国突然袭击古巴","published_ms":1781094414000}}
+{"receipt_id":"repeat","recv_ms":1781094422000,"source":"reuters","kind":"story","payload":{"uid":"sample-2","text":"US forces launched a precision strike against Cuba","published_ms":1781094421000}}
+{"receipt_id":"denial","recv_ms":1781094422000,"source":"reuters","kind":"story","payload":{"uid":"sample-3","text":"美国否认袭击古巴","published_ms":1781094422000}}
+{"receipt_id":"due","recv_ms":1781094600000,"source":"system","kind":"clock","payload":{"horizon_ms":300000}}
+{"receipt_id":"numbers","recv_ms":1781094632000,"source":"bls","kind":"release","payload":{"topic":"CPI","period":"2026-05","published_ms":1781094600000,"values":{"mom":"0.1","core_mom":"0.2","yoy":"2.9","core_yoy":"3.1"}}}
+{"receipt_id":"revision","recv_ms":1781094660000,"source":"bls","kind":"release","payload":{"topic":"CPI","period":"2026-05","published_ms":1781094658000,"values":{"mom":"0.1","core_mom":"0.2","yoy":"2.8","core_yoy":"3.1"}}}
+{"receipt_id":"gap","recv_ms":1781094720000,"source":"reuters","kind":"health","payload":{"status":"gap","reason":"cursor_unavailable"}}

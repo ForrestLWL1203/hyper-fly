@@ -1,0 +1,368 @@
+"""Render three independent messages. Only the fixed template has system authority."""
+
+from pathlib import Path
+
+from fly.market.model import canonical, digest
+from fly.market.reviews import WATCH_METRICS
+from fly.model import check, integer
+from .wire import BASIS_PERIODS
+
+
+ROOT_PROMPT_HEADER = "root prompt（核心交易记忆）\n"
+LEGACY_STYLE_HEADER = "本轮风格（参考）\n"
+MAX_ROOT_BYTES = 8 * 1024
+
+
+def tokenizer(path):
+    """Local tokenizer.json only. Never download or execute model code."""
+    from tokenizers import Tokenizer
+
+    encoder = Tokenizer.from_file(str(Path(path)))
+    if hasattr(encoder, "compile"):
+        encoder = encoder.compile()
+
+    def count(text):
+        return len(encoder.encode(text, add_special_tokens=False).ids)
+
+    return count
+
+
+def _contract(f):
+    p, actions = f["protocol"], f["ledger"]["actions"]
+    protected = bool(p.get("strategy"))
+    # Frozen requests before this revision retain their original instructions.
+    plan = p.get("order_plan") == 1
+    gtc = protected and p.get("execution_plan") == 1
+    completion = plan and p.get("entry_completion") == 1
+    parts = [
+        f"仅一动作{'/'.join(actions)}，勿加字段。{p['deadline_ms'] - f['now']}ms内答复",
+        "可选watch数组(≤64项)每项{metric,operator(>=或<=),value(十进制串),可选venue(hl默认/binance)}，仅唤醒。metric="
+        + "/".join(sorted(WATCH_METRICS))
+        + "。price为最新成交，volume和quote为美元，cvd为BTC，pct为百分数，venue_spread_bps=(HL中价/币安中价-1)×10000。任一命中可提前复核，受最短间隔约束",
+    ]
+    if len(actions) > 1:
+        parts.append(f"非WAIT必给ttl_ms(从快照{f['now']}算，交易须长于推理及下单延迟)，时间均整数")
+    if f.get("shock"):
+        parts.append(
+            "急涨急跌无需猜消息原因。"
+            + (
+                "复核原判断和退出可成交性，权衡浮盈回吐与剩余机会"
+                if f["held"]
+                else "比较延续、修复与等待，勿预设反转"
+            )
+        )
+    if f["held"] and plan:
+        holding = (
+            "你自主判断提前止损。成交后按实际均价和余仓复核原依据、挂单与止损。"
+            "比较多周期量能、主动买卖与价格反应，参考深度、波动、趋势和OI。挂墙不等于成交，深度下降未必是撤单，缺数据勿推断买卖消失。"
+            "结合权益、已平累计、即平净和压力退出净评估回吐，回吐本身不足以离场。"
+            "逆势次数是上限，可一次不加。"
+        )
+        if "CLOSE" in actions:
+            holding += "依据失效可立即" + ("减仓或" if "REDUCE" in actions else "") + "全平，无需等止损。"
+        parts.append(
+            holding + "plan_state仅记录判断，WAIT不主动撤单。why写关键证据与反证，WAIT用review说明改变判断的条件"
+        )
+        if p.get("entry_reference"):
+            parts.append(
+                "basis_tf为开仓依据周期，horizon_min为首成起预计持有分钟。勿仅因缩量或到时离场，勿借长周期扛单"
+            )
+    elif f["held"]:
+        parts.append(
+            "你自主判断提前止损。用当前证据复核入场依据和失效条件。区分挂单深度与实际成交，比较短时和较长窗口的量能、主动买卖、价格反应，参考趋势、波动与OI。"
+            "挂墙或浮盈回吐本身不足以下结论，深度下降未必是撤单，缺数据勿推断买卖消失。比较获准动作的净收益空间和总风险。"
+            "why点明关键数据和反证。WAIT用review说明何种新证据会改变判断。"
+            + ("" if protected else "程序硬线独立且不随加仓放宽。")
+            + "plan_state仅记录判断"
+        )
+        if p.get("entry_reference"):
+            parts.append(
+                "basis_tf为开仓依据周期，horizon_min为首笔成交起预计持有分钟，缺项未知，仅供参考。"
+                "勿仅因缩量或到时离场，勿借长周期扛单。可提前减仓或全平，why说明新证据或保护利润的依据"
+            )
+    if "CANCEL" in actions:
+        parts.append(
+            "CANCEL给order_id="
+            + "/".join(p["cancel"])
+            + (
+                "，分步改价先撤活动ALO/GTC，可附review_after_cancel=true等撤妥后另判" if gtc else
+                "，改价先撤活动ALO并给review_after_cancel=true，撤妥后按实撤余量重新决策"
+                if plan else "，撤活动ALO可加review_after_cancel=true等确认再决策"
+            )
+        )
+    if "MANAGE" in actions:
+        spec = "MANAGE一次组合，按需给字段，未涉及单保留"
+        if p["cancel"]:
+            spec += "。cancel为活动挂单ID数组"
+        if f["held"]:
+            if f["alo"] and p["cancel"]:
+                spec += "；replace数组每项{order_id,execution(ALO/GTC),limit_px,rest_ttl_ms}仅改实撤余量，首成自动补齐档只可撤，ID勿重复"
+            spec += "。reduce为减仓委托数组，含保留减仓不超实仓"
+            if p.get("can_increase"):
+                spec += "。add为加仓委托数组，遵守原授权及风控"
+                if p.get("restore_room"):
+                    spec += (f"。有新依据可随add给restore_qty重新授权已减量≤{p['restore_room']}BTC且≤本次新增量，"
+                             "不重置逆势次数、亏损或费用")
+            else:
+                spec += "。禁增仓及改增仓单"
+            spec += "。各档只给qty,limit_px,execution及挂单rest_ttl_ms"
+            if "PROTECT" in actions:
+                spec += "，可同步给顶层stop_mark_px收紧"
+            spec += "。先整体验证，撤妥再验，逐单成交"
+        parts.append(spec)
+    if "OPEN" in actions:
+        opening = (
+            "OPEN给direction=LONG或SHORT、plan{"
+            + ("stop_mark_px(止损触发价),risk_usd(回合预算，正数且不超上限)," if protected else "")
+            + 'allow_adverse_add(布尔),max_added_qty(累计加仓上限BTC字符串，不加填"0")}'
+        )
+        if plan:
+            opening += (
+                "。开仓前据盘口、结构和波动定失效价，多头低于标记和各入场限价含补单，空头相反。"
+                "结合权益、已平累计、双边费、压力滑点及预留定量，超预算缩量或等待，勿挤止损。"
+                "首笔成交即保护，重挂不扩预算。加仓额度和次数均为上限，可不用"
+            )
+        elif protected:
+            opening += (
+                "。结合结构和波动先定失效价，做多低于标记及全部入场限价含补单，做空反之。"
+                "计入双边费、压力滑点及预留再算量，超预算缩量或等待，勿硬挤止损。重挂不扩预算"
+            )
+        if f["alo"]:
+            opening += ("。" if plan else "，") + (
+                "可附plan.take_profit{limit_px,rest_ttl_ms}首成后挂全仓，目标须优于所有开仓限价含补单，时长须大于下单延迟"
+            )
+            if gtc:
+                opening += ("。或plan.take_profits数组，每档{qty,limit_px,rest_ttl_ms}，"
+                            "合计≤开仓量，首成起按实成量依序挂GTC，二选一")
+            elif plan:
+                opening += "。分档止盈可不附此项，成交后另行提交"
+            if completion:
+                opening += (
+                    "。首成档达90%撤余不补，否则首成30秒撤妥尝试一次IOC补差，原到期更早则按原约定。结束即复核"
+                )
+        if p.get("entry_reference"):
+            opening += (
+                "。仅OPEN可在顶层给basis_tf(主要依据周期，选"
+                + "/".join(BASIS_PERIODS)
+                + ")、horizon_min(自首笔成交起预计持有分钟，正整数)。有据则填，未知省略，不影响唤醒"
+            )
+        parts.append(opening)
+    if gtc and p["strategy"] == "aggressive" and ("OPEN" in actions or p.get("can_increase")):
+        parts.append(
+            "逆势按证据分批，通常只预挂最近1~2档，也可不挂。预留次数和风险，远端用watch只唤醒，复核时按需续设。"
+            "历史波动仅供参考。逆向放量加速、深度下降或价差扩大时先评估撤单、减仓或退出，勿机械补满。"
+            "新增前看止损距离、待增全成压力损益和剩余预算，须有承接或反向成交等新证据"
+        )
+    if completion and ("OPEN" in actions or "ADD" in actions):
+        parts.append(
+            "按依据周期对照短线ATR、盘口和往返成本。止损留正常波动空间，勿机械套倍数。"
+            "各档需独立依据，勿在同一波动区密集补仓或止损后照旧重开。历史盈利也是本金，勿因盈亏放大风险"
+        )
+    if "ADD" in actions:
+        parts.append(
+            "ADD仅补原单余量，须给replaces_order_id"
+            if p["add_replacement_only"]
+            else "ADD同向加仓。逆势加仓用why说明新增证据，结合近期波动、费用和剩余风险。小幅波动、重复信号或再次唤醒本身不算"
+        )
+        if protected and p["add_replacement_only"]:
+            parts.append("补单可在顶层附stop_mark_px同步收紧")
+        elif protected:
+            parts.append(
+                "ADD可在顶层附stop_mark_px同步收紧，整体审批。逆势按独立意图计次，挂单预占，分次成交与原余量撤换不重复计。"
+                "顺势滚仓须回合与余仓立即平仓均净赚，增仓后整回合压力退出净利须为正且不低于原保护及已锁底线，未成止盈不计。"
+                "可加顶层min_profit_usd指定更高正数底线"
+            )
+    if "PROTECT" in actions:
+        parts.append("PROTECT在通用字段外只给顶层stop_mark_px收紧现有保护，不下单")
+    if protected and ("PROTECT" in actions or "ADD" in actions):
+        parts.append("收紧时多头须高于原保护且低于现标记，空头相反，可越成本锁利")
+    if "REDUCE" in actions:
+        if p.get("market_reduce") and "multiple" not in f:
+            parts.append(
+                "REDUCE总量小于净仓绝对值，浮亏也可。分档止盈合计≤可挂减仓量，止损独立。"
+                "即使挂满，单笔非替换IOC仍可立即减，成交后撤超量止盈，原止损保余仓"
+            )
+        elif p.get("market_reduce"):
+            parts.append(
+                "REDUCE部分减仓须小于净仓绝对值，浮亏也可。单笔非替换IOC可立即减，成交后撤冲突止盈，原止损保余仓。其余减仓合计≤可减量"
+            )
+        else:
+            parts.append("REDUCE部分减仓≤可减量")
+    if "CLOSE" in actions:
+        parts.append(
+            "CLOSE总量须等于净仓绝对值，盈亏均可。仅单笔非替换CLOSE IOC同时撤冲突单并按抵达时实仓只减，可能未全成"
+        )
+    if any(a in ("OPEN", "ADD", "REDUCE", "CLOSE") for a in actions):
+        parts.append(
+            ("买卖" if protected else "交易")
+            + "给qty(本次数量BTC)、limit_px(买最高卖最低)、execution=IOC(即吃撤余)"
+            + ("或ALO(只挂)" if f["alo"] else "")
+            + ("或GTC(限价内先吃、余量挂)" if gtc and f["alo"] else "")
+        )
+        if f["alo"]:
+            parts.append(
+                ("兼顾时效和价格优先考虑GTC，立即吃单按taker、挂余成交按maker计费，未成交不收费。紧急退出用IOC。ALO/GTC" if gtc else "ALO")
+                + "须rest_ttl_ms(挂入起算)，到期撤余。可附on_expiry{action:IOC_REMAINDER,limit_px,until_ms(绝对Unix毫秒)}授权撤妥后吃余，期限须覆盖撤单及补单延迟"
+            )
+        if f.get("multiple", True):  # Older frozen prompts must render byte-for-byte.
+            ladder = "多档用legs数组替代顶层价量执行及到期字段，不给编号"
+            if plan and f["alo"]:
+                ladder += "，同一动作各档一次授权，过审后逐档执行，无需再确认。须等新证据时用watch仅唤醒"
+            if "OPEN" in actions:
+                ladder += "。多档OPEN须允许逆势加仓且额度覆盖总量减最小档"
+                if plan:
+                    ladder += "，整组计入首仓上限"
+            parts.append(ladder)
+    for short, old in p["replacements"].items():
+        side = "买" if old["side"] > 0 else "卖"
+        change = f"改单用单笔{'/'.join(old['actions'])}附replaces_order_id={short} {side}≤{old['qty']}BTC"
+        if "entry_risk" in old:
+            change += f"，原保护{old['entry_stop']}不得放宽，risk_usd≤{old['entry_risk']}"
+        parts.append(change)
+    return "。".join(parts)
+
+
+def _instructions(f):
+    if "protocol" in f:
+        return _contract(f)
+    actions = f["ledger"]["actions"]
+    parts = ["动作" + "/".join(actions)]
+    if "OPEN" in actions:
+        parts.append(
+            "OPEN给direction=LONG或SHORT、plan{allow_adverse_add,max_added_qty}，可附plan.take_profit{limit_px,rest_ttl_ms}"
+        )
+    if "CANCEL" in actions:
+        parts.append("CANCEL给order_id，可选review_after_cancel=true")
+    if "CLOSE" in actions:
+        parts.append("主动全平受当前引擎净亏损限制")
+    if any(a not in ("WAIT", "CANCEL") for a in actions):
+        execution = "IOC或ALO" if f["alo"] else "仅IOC"
+        parts.append("交易给qty、limit_px、execution=" + execution)
+        if f["alo"]:
+            parts.append(
+                "ALO给rest_ttl_ms，默认到期撤余量，可附on_expiry{action:IOC_REMAINDER,limit_px,until_ms}"
+            )
+            if f.get("multiple", True):
+                parts.append(
+                    "多档用legs替代顶层交易字段，每档另给intent_id，plan_id与batch_id由程序绑定"
+                )
+    if len(actions) > 1:
+        parts.append("非WAIT给ttl_ms")
+    return "。".join(parts)
+
+
+def _note(value):
+    return canonical(value).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _body(f, short_id, mode):
+    p = f["policy"]
+    ledger = f["ledger"]
+    lines = [
+        f"id={short_id} {f['utc']} next_min={p['min_minutes']}..{p['max_minutes']} "
+        + "唤醒="
+        + "、".join(f["wake"])
+    ]
+    lines.extend(ledger["lines"])
+    if f["prior"]:
+        lines.append("上次已处理 " + _note(f["prior"]))
+    elif not ledger["changes"]:
+        lines.append("无上轮")
+    if f["opening"]:
+        lines.append("原开仓依据 " + _note(f["opening"]["notes"]))
+    elif f["held"]:
+        lines.append("原依据及失效条件未记录")
+    lines.extend(ledger["changes"])
+    # A longer account history must not change which market features the model sees.
+    # Point to the already transmitted lines. No additional order book is persisted.
+    market_span = [len(lines), len(lines) + len(f["market"])]
+    lines.extend(f["market"])
+    # Calendar advice belongs to the current cut even in brief-news mode.
+    lines.extend((f.get("calendar") or {}).get("lines", ()))
+    lines.extend(f["news" if mode == "full" else "news_short"])
+    if "review_gate" in f:
+        lines.append(f["review_gate"]["line"])
+    lines.append(_instructions(f))
+    return "\n".join(lines), market_span
+
+
+def style_message(style, count):
+    """Same text and token validation during scenario preflight and dispatch."""
+    message = ROOT_PROMPT_HEADER + style
+    size = integer(count(message), minimum=1) if count else None
+    return message, size
+
+
+def render(frozen, *, count=None, max_input=None, reserve=64):
+    """Targets are diagnostic only. Only an explicit ceiling can drop ordinary news."""
+    integer(reserve)
+    if max_input is not None:
+        integer(max_input, minimum=1)
+        check(count is not None, "TOKENIZER_REQUIRED_FOR_LIMIT")
+    f = frozen.facts
+    full_id = frozen.fingerprint
+    short_id = full_id[:12]
+    target = 1500 if f["order_ids"] or len(f["news"]) > 3 else 1000 if f["held"] else 800
+    system = f["system"]
+    style, style_size = style_message(f["style"], count)
+    sizes = {"system": count(system), "style": style_size} if count else None
+    mode = "full"
+    body, market_span = _body(f, short_id, mode)
+    total = None
+    if count:
+        sizes["dynamic"] = count(body)
+        total = sum(sizes.values())
+        if max_input is not None and total + reserve > max_input and f["news_short"] != f["news"]:
+            mode = "brief_news"
+            body, market_span = _body(f, short_id, mode)
+            sizes["dynamic"] = count(body)
+            total = sum(sizes.values())
+    blocked = max_input is not None and total + reserve > max_input
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": style},
+        {"role": "user", "content": body},
+    ]
+    return dict(
+        id=short_id,
+        snapshot_hash=full_id,
+        **({"review_gate": f["review_gate"]["id"]} if not blocked and "review_gate" in f else {}),
+        schema=f["schema"],
+        **(
+            {"strategy": f["protocol"]["strategy"]} if f.get("protocol", {}).get("strategy") else {}
+        ),
+        **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
+        as_of=f["utc"],
+        cut=f["cut"],
+        previous=f["previous"],
+        account_version=f["account_version"],
+        config_version=f["config_version"],
+        template_hash=digest(system),
+        style_hash=digest(style),
+        held=f["held"],
+        min_minutes=f["policy"]["min_minutes"],
+        max_minutes=f["policy"]["max_minutes"],
+        **(
+            dict(
+                default_minutes=f["policy"]["default_minutes"],
+                timeout_ms=f["protocol"]["deadline_ms"] - f["now"],
+            )
+            if "protocol" in f
+            else {}
+        ),
+        market_id=f["market_id"],
+        market_span=market_span if not blocked else None,
+        **({"calendar": f["calendar"]} if (f.get("calendar") or {}).get("lines") else {}),
+        news_id=f["news_id"],
+        session=f["session"],
+        message_hash=digest(messages),
+        mode=mode,
+        actions=[] if blocked else f["ledger"]["actions"],
+        target=target,
+        local_tokens=sizes,
+        body_tokens=total,
+        reserve=reserve,
+        max_input=max_input,
+        blocked="INPUT_LIMIT" if blocked else None,
+        messages=[] if blocked else messages,
+    )

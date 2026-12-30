@@ -1,0 +1,6 @@
+{"recv_ms":1800000000000,"venue":"hl","kind":"context","payload":{"mark":"44470"},"exchange_ms":1800000000000}
+{"recv_ms":1800000000000,"venue":"hl","kind":"book","payload":{"book_id":"hl:0","bids":[["44468","1"]],"asks":[["44470","0.006"],["44471","1"]]},"exchange_ms":1800000000000}
+{"recv_ms":1800000000420,"venue":"hl","kind":"book","payload":{"book_id":"hl:420","bids":[["44446","1"]],"asks":[["44448","0.006"],["44449","1"]]},"exchange_ms":1800000000420}
+{"recv_ms":1800000000730,"venue":"hl","kind":"book","payload":{"book_id":"hl:730","bids":[["44488","1"]],"asks":[["44490","0.006"],["44491","1"]]},"exchange_ms":1800000000730}
+{"recv_ms":1800000000910,"venue":"hl","kind":"book","payload":{"book_id":"hl:910","bids":[["44490","1"]],"asks":[["44492","0.006"],["44493","1"]]},"exchange_ms":1800000000910}
+{"recv_ms":1800000001100,"venue":"hl","kind":"book","payload":{"book_id":"hl:1100","bids":[["44492","1"]],"asks":[["44494","0.006"],["44495","1"]]},"exchange_ms":1800000001100}

@@ -1,0 +1,9 @@
+{"kind":"Init","payload":{"initial_cash":"5000","sz_decimals":5,"min_notional":"10","maker_rate":"0.00015","taker_rate":"0.00045","leverage":"5","tiers":[{"lowerBound":"0","maxLeverage":"20"}],"exposure_target":"5","exposure_hard":"5.5","risk_target":{"mode":"fixed_usd","value":"100"},"risk_buffer":{"mode":"fixed_usd","value":"0"},"stress_bps":"0","funding_reserve":"0","order_latency_ms":100,"cancel_latency_ms":30,"stale_ms":3500,"exit_slippage_bps":"30","stop_distance_usd":"500"}}
+{"kind":"Session","model":"deepseek","daily_limit":"0.20","retry_ms":1000,"max_retries":2}
+{"kind":"Answer","delay_ms":100,"maximum":"0.02","actual":"0.009","reply":{"id":"$snapshot","action":"OPEN","direction":"LONG","plan":{"allow_adverse_add":true,"max_added_qty":"0.01"},"limit_px":"48005","qty":"0.01","execution":"IOC","ttl_ms":5000,"why":"模拟开仓","invalid_if":"买方承接消失","next_min":15}}
+{"kind":"Answer","delay_ms":100,"maximum":"0.02","actual":"0.005","reply":{"id":"$snapshot","action":"REDUCE","limit_px":"48005","qty":"0.004","execution":"IOC","ttl_ms":5000,"plan_state":"valid","why":"公布前锁定部分利润","next_min":10}}
+{"kind":"Answer","delay_ms":3000,"maximum":"0.02","reply":{"id":"$snapshot","action":"ADD","why":"原有买盘恢复","plan_state":"valid","qty":"0.002","execution":"IOC","limit_px":"48015","ttl_ms":5000,"next_min":3}}
+{"kind":"Answer","delay_ms":50,"maximum":"0.02","actual":"0.002","choice":{"finish_reason":"stop","message":{"content":""}}}
+{"kind":"Answer","delay_ms":100,"maximum":"0.02","actual":"0.008","reply":{"id":"$snapshot","action":"WAIT","why":"等消息核实","review":"观察盘口恢复","plan_state":"unknown","next_min":15}}
+{"kind":"Answer","delay_ms":100,"maximum":"0.02","actual":"0.007","reply":{"id":"$snapshot","action":"WAIT","why":"已止损","review":"等待波动缓和","next_min":10}}
+{"kind":"Answer","delay_ms":100,"maximum":"0.02","actual":"0.006","reply":{"id":"$snapshot","action":"WAIT","why":"数据已修订","review":"观察成交变化","next_min":10}}

@@ -1,0 +1,198 @@
+"""Small parameter DTOs. No history, order index, model response or prompt in JSON."""
+
+from decimal import localcontext
+
+from fly.decision.context import Texts
+from fly.model import check, integer, keys
+from fly.precision import CONTEXT, decimal, positive
+from fly.runtime.options import Options, ReviewOptions, read_options
+from fly.runtime.preferences import read_preferences, save_preferences
+from fly.runtime.risk_settings import risk_preset
+from fly.store import _unpack
+from fly.strategies import STRATEGIES, payload
+from . import mapper
+from .decisions import _text
+from .reader import _CHANNEL, _model, _status, validated_path
+
+
+def _number(value):
+    return format(decimal(value).normalize(), "f")
+
+
+def _input(raw, divisor=1):
+    check(isinstance(raw, str) and len(raw) <= 24, "INVALID_RISK")
+    return _number(positive(raw) / divisor)
+
+
+def parse_patch(data):
+    keys(data, "revision", "general risk")
+    revision = integer(data["revision"])
+    general = None
+    if "general" in data:
+        v = data["general"]
+        keys(v, "review ask mode hours min rounds")
+        check(integer(v["rounds"], minimum=1) < 2**53, "INVALID_ROUNDS")
+        general = ReviewOptions(
+            enabled=v["review"], ask_ai=v["ask"], mode=v["mode"], hours=v["hours"],
+            rounds=v["rounds"], min_hours=v["min"],
+        )
+    profiles = {}
+    if "risk" in data:
+        keys(data["risk"], "", " ".join(STRATEGIES))
+        check(data["risk"], "EMPTY_RISK")
+        with localcontext(CONTEXT):
+            for name, values in data["risk"].items():
+                keys(values, "first exposure risk")
+                profile = dict(
+                    first_multiple=_input(values["first"], 100),
+                    exposure_multiple=_input(values["exposure"]),
+                    risk_fraction=_input(values["risk"], 100),
+                )
+                risk_preset(name, profile)
+                profiles[name] = profile
+    check(profiles or general is not None, "EMPTY_SETTINGS")
+    return revision, profiles, general
+
+
+def _risk(style, profiles, initial):
+    if style in profiles:
+        preset = risk_preset(style, profiles[style])
+    elif initial and initial.get("strategy") == style:
+        preset = initial
+    else:
+        preset = payload(style)
+    return dict(
+        first=_number(positive(preset["first_multiple"]) * 100),
+        exposure=_number(preset["exposure_target"]),
+        risk=_number(positive(preset["risk_target"]["value"]) * 100),
+        adds=integer(preset["adverse_limit"]),
+    )
+
+
+def _read(out):
+    # Delay the import so Board can dispatch settings requests before _sync.
+    from .board import _Read
+
+    return _Read(validated_path(out))
+
+
+def _has_account(out):
+    path = out / "paper.sqlite"
+    check(not out.is_symlink() and not path.is_symlink(), "INVALID_ACCOUNT")
+    return path.exists()
+
+
+def parameters(out, saved=None):
+    saved = saved or read_preferences(out)
+    equity, initial, legacy = "5000", None, Options("")
+    if _has_account(out):
+        with _read(out) as reader:
+            # Both singleton rows and the first Init use existing PK / unique indexes.
+            account, mark = reader.db.execute(
+                "SELECT a.payload,m.mark FROM account a,market_state m WHERE a.id=1 AND m.id=1"
+            ).fetchone()
+            equity = _number(_unpack(account).equity(decimal(mark)))
+            if len(saved.profiles) < len(STRATEGIES):
+                first = reader.db.execute(
+                    "SELECT payload FROM inputs WHERE batch=1 AND ordinal=0"
+                ).fetchone()
+                check(first, "MISSING_INIT")
+                initial = _unpack(first[0]).payload
+            if not saved.review and (out / "settings.json").exists():
+                legacy = read_options(out, reader.checkpoint()["recorder"]["session"])
+    review = saved.effective(legacy).review
+    return dict(
+        revision=saved.revision,
+        equity=equity,
+        risk={style: _risk(style, saved.profiles, initial) for style in STRATEGIES},
+        general=dict(
+            review=review.enabled, ask=review.ask_ai, mode=review.mode,
+            rounds=review.rounds, hours=review.hours, min=review.min_hours,
+        ),
+    )
+
+
+def update(out, revision, profiles, general):
+    with localcontext(CONTEXT):
+        saved = save_preferences(out, revision, profiles=profiles, review=general)
+        return parameters(out, saved)
+
+
+def root_prompt(out, strategy):
+    check(strategy in STRATEGIES, "INVALID_STRATEGY")
+    text = None
+    if _has_account(out):
+        with _read(out) as reader:
+            cp = reader.checkpoint()
+        rt = cp["runtime"]
+        check(rt["trader"] in STRATEGIES, "INVALID_STRATEGY")
+        if strategy == rt["trader"]:
+            text = cp["style"]
+        else:
+            other = rt.get("strategy_state", {}).get("inactive", {}).get(strategy)
+            if other is not None:
+                text = other["style"]
+    # Validate the committed strategy and export only its portable trading text.
+    return (Texts.read(trader=strategy, saved_style=text).style + "\n").encode("utf-8")
+
+
+def header(out, token, now):
+    """Use the engine heartbeat and singleton checkpoint, never the position/decision caches."""
+    from fly import control
+
+    info = control.view(out) if token else None
+    active = info["strategy"] if info else None
+    status = dict(now=None, accountVersion=0, versions=dict(settings=read_preferences(out).revision))
+    health = dict.fromkeys(("book", "mark", "binance", "ai", "calendar"), "已停止")
+    if _has_account(out):
+        with _read(out) as reader:
+            cp = reader.checkpoint()
+            status["accountVersion"] = reader.db.execute("SELECT version FROM account WHERE id=1").fetchone()[0]
+        rt = cp["runtime"]
+        active = rt["trader"]
+        check(active in STRATEGIES, "INVALID_STRATEGY")
+        if info:
+            for attempt in range(2):
+                target = info.get("target") if info["pending"] == "switch" else None
+                if active in (info["strategy"], target):
+                    break
+                check(not attempt, "MISMATCHED_ACCOUNT")
+                newer = control.view(out)
+                check(newer["revision"] != info["revision"], "MISMATCHED_ACCOUNT")
+                info = newer
+        status["now"] = cp["now"]
+        monitor = _status(out / "status.json", cp["recorder"]["session"], now)
+        running = not rt["closing"] and (not info or info["mode"] != "STOPPED")
+        if running:
+            for field, channel in (("book", "hl_book"), ("mark", "hl_mark"), ("binance", "binance_book")):
+                health[field] = _CHANNEL.get(monitor.get(channel), "失联" if not monitor else "待机")
+            health["ai"] = "决策中" if cp["in_flight"] else "待机"
+            if not monitor.get("running"):
+                health["ai"] = "失联"
+            elif monitor.get("paused_until_ms") or (
+                info and info["mode"] == "PAUSED" and not decimal(monitor.get("qty_btc") or "0")
+            ):
+                health["ai"] = "暂停"
+            calendar = monitor.get("calendar") or {}
+            health["calendar"] = (
+                "未启用" if not cp.get("calendar_state")
+                else "未知" if "coverage_missing" not in calendar
+                else "缺失" if calendar["coverage_missing"] else "正常"
+            )
+        if not info:
+            status.update(model=_model(cp), running=running and bool(monitor.get("running")))
+    elif not info:
+        raise FileNotFoundError
+    else:
+        check(info["mode"] == "STOPPED" or info["pending"] == "start", "MISSING_LEDGER")
+    if info:
+        status.update(model=_text(info["model"], 96) or "未知", control=mapper.control(info, token))
+        if not info["online"]:
+            health.update(dict.fromkeys(health, "失联"))
+            health["calendar"] = "已停止"
+        elif info["pending"] in ("stop", "switch") or info["mode"] == "STOPPING":
+            health["ai"] = "已停止"
+    status.update(health=health, strategy=active)
+    if status["now"] is not None and (info or running):
+        mapper.apply_model_alert(status, monitor, rt)
+    return mapper.status(status, None, "settings")
