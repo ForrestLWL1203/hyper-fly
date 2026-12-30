@@ -69,7 +69,9 @@ def _order(o, entry_id):
         qty=o.qty,
         filled=o.filled,
         at=o.created_ms,
-        status="部分撤单" if o.filled and o.canceled else _STATUS[o.status],
+        status="待触发" if o.awaiting_trigger else (
+            "部分撤单" if o.filled and o.canceled else _STATUS[o.status]
+        ),
         active=o.active,
         execution=o.execution,
         decisionId=_decision(o, entry_id),
@@ -273,6 +275,8 @@ def _round(s, orders, fills, funding, events, closed, leverage, mark, equity):
             if plan.tp:
                 tp = decimal(plan.tp["limit_px"])
             reason = "待成交" if pending else "待核验"
+            if any(o.awaiting_trigger for o in active):
+                reason = "待触发"
         else:
             reason = _reason(orders[-1].reason, "未成交")
             ended = next((e["at"] for e in reversed(events) if e["action"] == "CANCEL"), None)

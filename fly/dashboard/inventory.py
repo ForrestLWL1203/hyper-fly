@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 
+from fly.decision.ledger import trigger_path
 from fly.precision import ZERO
 from .positions import TP_ORIGINS, _average, _entry_decision, _fill, _round, valuation
 
@@ -23,6 +24,8 @@ def _summary(item, orders, version):
             )
         if item["status"] == "pending":
             row.update(qty=ZERO, notional=ZERO)
+            if any(o.awaiting_trigger for o in opening):
+                row["awaiting"] = True
     else:
         for key in ("notional", "stop", "tp"):
             del row[key]
@@ -30,7 +33,7 @@ def _summary(item, orders, version):
 
 
 def _order(o, exiting):
-    return dict(
+    row = dict(
         id=o.order_id,
         action="TP" if o.origin in TP_ORIGINS else o.action,
         price=o.limit_px,
@@ -39,10 +42,15 @@ def _order(o, exiting):
         at=o.created_ms,
         execution=o.execution,
         cancelable=not exiting
-        and o.can_rest
+        and (o.can_rest or (o.trigger is not None and o.status == "PENDING"))
         and o.status != "CANCEL_PENDING"
         and o.origin != "GUARD",
     )
+    if o.awaiting_trigger:
+        t = o.trigger
+        row["condition"] = f"{trigger_path(t)} · 已达 {o.trigger_step}/{1 + len(t.get('then', ()))}"
+        row["expires"] = o.created_ms + t["ttl_ms"]
+    return row
 
 
 def _execution(order, rows, entry_id):

@@ -3,9 +3,15 @@ import test from "node:test";
 import {simulateManual} from "./fixtureActions.mjs";
 import {createDemo} from "../scripts/fixtures.mjs";
 import {demoPosition} from "../scripts/fixtures.mjs";
-import {fillProgress} from "../src/positionData.js";
+import {fillProgress, positionStatus} from "../src/positionData.js";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
+
+test("conditional entries distinguish waiting for a price from waiting for a fill", () => {
+  assert.equal(positionStatus({status:"pending", awaiting:true}), "待触发");
+  assert.equal(positionStatus({status:"pending"}), "待成交");
+  assert.equal(positionStatus({status:"held"}), "持仓中");
+});
 
 test("fill progress distinguishes tiny partials from zero or complete execution", () => {
   assert.equal(fillProgress("0", "0.1").label, "0%");

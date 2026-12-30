@@ -112,7 +112,19 @@ def _contract(f):
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
     focus = f.get("market_focus")
-    if focus and (f.get("idle_wait") or {}).get("price_path") == 1:
+    if p.get("entry_trigger") == 1:
+        watch = (
+            "只差价格确认且风险收益合适，优先预授权，不反复WAIT。用OPEN单笔IOC，加顶层"
+            'trigger={"operator":"<=","value":"100","then":["102"],"ttl_ms":900000}。'
+            "例为回踩收回。看HL最新成交，首价(>=或<=)须尚未满足。then可省或依次反向触达1～2个价格串。"
+            "trigger.ttl_ms独立，自接纳起60000～3600000毫秒。触发前可撤，完整命中后过风控执行一次，不再询问。"
+            "多单limit_px≥末价、止损低于整条路径，空单相反。勿带legs、watch、replaces_order_id或到期补单。"
+            "无trigger的IOC立即执行。条件单独立监听，若无提前撤单依据，next_min优先15。"
+            "仍需新证据可WAIT给watch数组(≤64项)仅复核。每项同上路径但去掉ttl_ms，加metric(price/mark/mid)"
+            "和候选direction(LONG/SHORT)。已满足的起点须先离开，任一命中即复核，仍WAIT后15分钟内不再触价唤醒。"
+            f"普通开仓附watch仅复核，距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单"
+        )
+    elif focus and (f.get("idle_wait") or {}).get("price_path") == 1:
         watch = (
             "空仓无单WAIT可给watch数组(≤64项，任一完整命中才提前复核，不下单)。"
             '仅HL，例{"metric":"price","operator":">=","value":"100","then":["98"],"direction":"SHORT"}。'
@@ -199,6 +211,8 @@ def _contract(f):
             "CANCEL给order_id="
             + _cancel_refs(f)
             + (
+                "，未触发的条件开仓可撤，不能改价或追加。WAIT保留原单，无新反证勿反复撤改，next_min优先15"
+                if p.get("awaiting_trigger") else
                 "，分步改价先撤活动ALO/GTC，可附review_after_cancel=true等撤妥后另判" if gtc else
                 "，改价先撤活动ALO并给review_after_cancel=true，撤妥后按实撤余量重新决策"
                 if plan else "，撤活动ALO可加review_after_cancel=true等确认再决策"
@@ -267,7 +281,8 @@ def _contract(f):
                 opening += "。分档止盈可不附此项，成交后另行提交"
             if completion:
                 opening += (
-                    ("。首仓达90%" if single else "。首成档达90%")
+                    ("。挂单首仓达90%" if p.get("entry_trigger") == 1 else
+                     "。首仓达90%" if single else "。首成档达90%")
                     + "撤余不补，否则首成30秒撤妥尝试一次IOC补差，原到期更早则按原约定。结束即复核"
                 )
         if p.get("entry_reference") and f.get("idle_wait"):
@@ -529,6 +544,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         ),
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
         **({"single_entry": True} if supports_policy(f.get("protocol", {}), 3) else {}),
+        **({"entry_trigger": 1} if f.get("protocol", {}).get("entry_trigger") == 1 else {}),
         **({"range_plan": ranges} if (ranges := offered(f.get("protocol", {}))) else {}),
         **({"defensive_trim": 1} if f.get("protocol", {}).get("defensive_trim") == 1 else {}),
         as_of=f["utc"],

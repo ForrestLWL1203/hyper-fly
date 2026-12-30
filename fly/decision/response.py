@@ -63,6 +63,11 @@ def inspect_reply(item, choice, *, expired=False):
     action = obj.get("action")
     if not isinstance(action, str) or action not in item["actions"] or item.get("blocked"):
         return "NOT_ALLOWED", None
+    if "trigger" in obj and not (
+        action == "OPEN" and item.get("strategy") and item.get("execution_plan") == 1
+        and item.get("single_entry") and item.get("held") is False and item.get("entry_trigger") == 1
+    ):
+        return "NOT_ALLOWED", None
     if item.get("held") and obj.get("plan_state") not in ("valid", "invalid", "unknown"):
         return "MISSING_PLAN_STATE", None
     idle = item.get("idle_wait") if action == "WAIT" and not item.get("held") else None

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 
+from fly.conditional import in_transit_until
 from fly.market.model import canonical, digest
 from fly.market.reviews import MARKET_SHOCKS, PRICE_METRICS, idle_price, priority
 from fly.model import check, identifier, integer, keys
@@ -445,6 +446,13 @@ class WakeScheduler:
                     events.append(deepcopy(item))
 
         due = self._scheduled is not None and now >= self._scheduled
+        if due and not events:
+            # A timer can coincide with the last price print. Do not ask the
+            # model for a flat decision in the middle of the one-shot IOC.
+            arrival = in_transit_until(state)
+            if arrival is not None and arrival > now:
+                self._scheduled = arrival
+                due = False
         idle = self.idle_wait and idle_account(state)
         if self.idle_wait and self._conditions:
             self._conditions = {

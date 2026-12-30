@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from fly.execution_plan import increases, pending_change, restore_room, retired
 from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, supports_policy, validate_command
 from fly.precision import CONTEXT, ZERO, decimal
+from fly.wake.scheduler import idle_account
 from .ledger import can_cancel
 from .legs import validate_stop, validate_trade
 from .ranges import bind_ranges, offered
@@ -39,6 +40,27 @@ def aligned(state, market, *, after=0):
         )
     except (KeyError, ValueError, TypeError, AttributeError):
         return False
+
+
+def _can_arm(state):
+    return (idle_account(state) and "Trade" not in state.gaps and state.trade_ms >= 0
+            and 0 <= state.now - state.trade_ms <= state.config.stale_ms)
+
+
+def _check_start(state, market, trigger):
+    """Never admit an already satisfied path or infer a trade from mark/mid."""
+    check(_can_arm(state), "STALE_EXECUTION")
+    try:
+        hl = market["venues"]["hl"]
+        stamp = hl["health"]["trade"]
+        check(stamp["status"] == "ok" and stamp["exchange_ms"] == state.trade_ms
+              and stamp["age_ms"] == state.now - state.trade_ms, "STALE_EXECUTION")
+        last = decimal(hl["flow"]["last_px"])
+        check(last > ZERO, "STALE_EXECUTION")
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("STALE_EXECUTION") from None
+    first = decimal(trigger["value"])
+    check(last < first if trigger["operator"] == ">=" else last > first, "TRIGGER_ALREADY_MET")
 
 
 def permissions(state, refs, records, actions, *, executable, timeout_ms):
@@ -117,6 +139,10 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
                 old.update(entry_stop=format(o.entry_stop, "f"), entry_risk=format(o.entry_risk, "f"))
             replacements[refs[oid]] = old
     management = {}
+    if executable and "OPEN" in actions and _can_arm(state):
+        management["entry_trigger"] = 1
+    if any(o.awaiting_trigger for o in live):
+        management["awaiting_trigger"] = True
     if cfg.strategy and plan and not plan.exit_reason and not plan.adjustment:
         if "CLOSE" in actions or (not pos and len(cancel) > 1):
             actions.append("MANAGE")
@@ -260,6 +286,7 @@ def _bind(ticket, choice, state, market):
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
         single_entry=supports_policy(p, 3),
+        entry_trigger=p.get("entry_trigger"),
         defensive_trim=p.get("defensive_trim"),
         range_plan=offered(p),
     )
@@ -350,6 +377,9 @@ def _bind(ticket, choice, state, market):
     else:
         if action in ("OPEN", "ADD"):
             check(aligned(state, market, after=f["cut"]["market"]), "STALE_EXECUTION")
+        if "trigger" in data:
+            _check_start(state, market, data["trigger"])
+            integer(now + data["trigger"]["ttl_ms"] + p["order_latency_ms"])
         _trade(cmd, data, f, now)
         if p.get("strategy") and action in ("OPEN", "ADD"):
             validate_stop(cmd, state)

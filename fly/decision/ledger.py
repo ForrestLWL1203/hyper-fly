@@ -40,6 +40,12 @@ _ACTION = {
     "FLAT": "仓位归零",
 }
 _REASONS = {
+    "INVALID_ENTRY_TRIGGER": "条件开仓参数无效",
+    "INVALID_TRIGGER_WINDOW": "条件开仓有效期无效",
+    "TRIGGER_LIMIT": "限价未覆盖最终触发价",
+    "TRIGGER_ALREADY_MET": "首个开仓条件已满足，未登记",
+    "TRIGGER_EXPIRED": "条件开仓已到期",
+    "TRIGGER_INVALIDATED": "条件开仓保护价已失效",
     "REPLAN": "组合调仓",
     "FILL_DURING_CANCEL": "撤单期间仓位变化",
     "CANCEL_UNCONFIRMED": "撤单未确认",
@@ -135,6 +141,7 @@ _TRIGGERS = {
     "ENTRY_INVALIDATED": "入场失效",
 }
 _ORDER_EVENTS = {
+    "ENTRY_TRIGGERED": "条件开仓已触发，进入IOC校验",
     "EXPIRY_WAIT": "补单待核验",
     "RECONCILING": "回执待核验",
     "RECONCILED": "回执已核验",
@@ -280,9 +287,31 @@ def _use(order):
     return label + {"EXPIRY": "到期补单", "REPLACE": "替换单"}.get(order.origin, "")
 
 
+def trigger_path(trigger):
+    """Only the authorized, alternating price comparisons, in observation order."""
+    up = trigger["operator"] == ">="
+    prices = (trigger["value"], *trigger.get("then", ()))
+    return "→".join(
+        ("≥" if up == (i % 2 == 0) else "≤") + "$" + _n(price)
+        for i, price in enumerate(prices)
+    )
+
+
 def _pending_terms(state, o):
+    if o.awaiting_trigger:
+        t = o.trigger
+        left = max(0, o.created_ms + t["ttl_ms"] - state.now)
+        return (
+            f"本地待触发，HL成交价依次{trigger_path(t)}，已达{o.trigger_step}/{1 + len(t.get('then', ()))}"
+            f"，余{left}ms，未提交可撤，触发且通过风控后自动提交IOC"
+        )
     arrive = state.timers["ARRIVE/" + o.order_id][0]
     text = f"在途{arrive - state.now}ms 截止余{o.valid_until_ms - state.now}ms"
+    if o.trigger:
+        if (state.now >= o.triggered_ms + state.config.order_latency_ms
+                and (state.book is None or state.book_ms <= o.triggered_ms)):
+            return f"条件已达，等待触发后的新盘口，最迟余{arrive - state.now}ms"
+        text = "条件已达 " + text
     return text + (f" 挂{o.ttl}ms" if o.can_rest else "")
 
 

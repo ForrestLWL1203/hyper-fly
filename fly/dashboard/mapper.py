@@ -124,6 +124,8 @@ def positions(page, usage, seq, inventory):
         row = pick(source, "id symbol side leverage status qty entry price pnl opened closed pending")
         if source["status"] != "closed":
             row.update(pick(source, "accountVersion stop tp notional"))
+            if source.get("awaiting") is True:
+                row["awaiting"] = True
             if source.get("progress"):
                 row["progress"] = pick(source["progress"], "filled qty")
         rows.append(row)
@@ -144,7 +146,12 @@ def positions(page, usage, seq, inventory):
 def position(detail, index, inventory):
     if not detail:
         return None
-    orders = [pick(o, "id action at execution price qty filled cancelable") for o in detail["orders"]]
+    orders = []
+    for o in detail["orders"]:
+        row = pick(o, "id action at execution price qty filled cancelable")
+        if o.get("condition"):
+            row.update(pick(o, "condition expires"))
+        orders.append(row)
     fills = []
     for f in detail["fills"]:
         row = pick(f, "action at price qty requested role fee pnl")

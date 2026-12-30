@@ -3,6 +3,7 @@
 import json
 from collections import Counter, defaultdict
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import date, timedelta
 from decimal import Decimal, localcontext
@@ -242,6 +243,11 @@ def _orders(state, commands, reviews, skipped, resting):
             ),
             expiry_skipped=skipped.get(o.order_id),
         )
+        if o.trigger:
+            details[o.order_id].update(
+                trigger=deepcopy(o.trigger),
+                trigger_step=o.trigger_step, triggered_ms=o.triggered_ms, expires_ms=o.valid_until_ms,
+            )
         if o.execution == "GTC":
             details[o.order_id]["by_role"] = {
                 role: dict(

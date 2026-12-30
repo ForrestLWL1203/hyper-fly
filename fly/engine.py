@@ -9,9 +9,12 @@ from copy import deepcopy
 from dataclasses import asdict
 from decimal import localcontext
 
-from . import add_guard as pace, execution_plan, managed, matching
+from . import add_guard as pace, conditional, execution_plan, managed, matching
 from .ledger import Account, apply_fill, apply_funding
-from .model import MANUAL_ACTIONS, ORDER_WORKSPACE, STRATEGY_FIELDS, Config, Event, check, keys, supports_policy
+from .model import (
+    MANUAL_ACTIONS, ORDER_WORKSPACE, STRATEGY_FIELDS, Config, Event, check, keys, supports_policy,
+    validate_command,
+)
 from .orders import ENTRY_WAIT_MS, Order, Plan, build_orders
 from .precision import CONTEXT, ZERO, decimal, positive, quantize_perp_price, quantize_size
 from .protection import protection_request, trim_ready
@@ -116,7 +119,7 @@ def manual_matches(state, request):
         and order.active
         and order.status != "CANCEL_PENDING"
         and order.origin != "GUARD"
-        and order.can_rest
+        and (order.can_rest or (order.trigger and order.status == "PENDING"))
     )
 
 
@@ -130,6 +133,7 @@ class Reducer:
         self.recheck_protection = False
         self.recheck_targets = None
         self.dirty = False
+        self.trigger_dirty = False
 
     def record(self, kind, **data):
         self.log.append(dict(kind=kind, time_ms=self.s.now, **data))
@@ -218,6 +222,7 @@ class Reducer:
                 self.gap(kind)
                 return
             s.book, s.book_ms = book, at
+            conditional.on_book(self)
             if s.queues:
                 matching.refresh_queues(s.queues, book, observed_ms=s.now)
         s.gaps.discard(kind)
@@ -547,6 +552,8 @@ class Reducer:
                 "STALE_DECISION",
             )
             check(p["valid_until_ms"] > s.now, "EXPIRED")
+            if "trigger" in p:
+                validate_command(p)
             if self.dirty and (p.get("position_policy") or (s.plan and s.plan.position_policy)):
                 # The version increments at group commit. A preceding fill in
                 # this millisecond has already invalidated the old snapshot.
@@ -621,6 +628,8 @@ class Reducer:
                     if "stop_mark_px" in p:
                         plan = managed.tightened(s, plan, p["stop_mark_px"])
             orders = build_orders(p, s.config, plan, s.now)
+            if "trigger" in p:
+                conditional.prepare(s, p, orders[0], plan)
             if action == "OPEN" and plan.ladder:
                 execution_plan.validate_targets(s, plan, orders)
             trim_now = self.immediate_trim(p)
@@ -823,7 +832,11 @@ class Reducer:
                 )
                 o.usage = "ADVERSE_ADD" if adverse else "TREND_ADD"
             s.orders[o.order_id] = o
-            self.schedule("ARRIVE", o.order_id, s.now + s.config.order_latency_ms)
+            if o.awaiting_trigger:
+                self.schedule("EXPIRY", o.order_id, o.valid_until_ms)
+                self.record("ENTRY_ARMED", order_id=o.order_id, expires_ms=o.valid_until_ms)
+            else:
+                self.schedule("ARRIVE", o.order_id, s.now + s.config.order_latency_ms)
         self.dirty = True
         return True
 
@@ -882,6 +895,7 @@ class Reducer:
             return
         qty = positive(p["qty"])
         check(quantize_size(qty, s.config.sz_decimals) == qty, "INVALID_TRADE_SIZE")
+        conditional.on_trade(self, px)
         executions = matching.match_trade(s.queues, s.orders, side, px, qty, s.trade_ms)
         # A single sweep may fill several legs after an intervening add
         # changed their cost basis. Test that sweep as one possible exit.
@@ -1014,6 +1028,8 @@ class Reducer:
             return
         try:
             check(s.now < o.valid_until_ms, "EXPIRED")
+            if o.trigger and not conditional.ready(self, o):
+                return
             if o.origin == "TP_LADDER" and (s.receipts or s.frozen):
                 execution_plan.defer_target(self, o)
                 return
@@ -1423,7 +1439,8 @@ class Reducer:
                 plan.trim = None
             self.invalidate_authorizations()
             for order in s.live():
-                self.cancel(order, plan.exit_reason)
+                invalid = order.trigger and plan.exit_reason == "STOP"
+                self.cancel(order, "TRIGGER_INVALIDATED" if invalid else plan.exit_reason)
         else:
             if (plan.trim and not plan.trim_pending and s.fresh("Mark")
                     and plan.side * (s.mark - decimal(plan.trim["mark_px"])) <= 0):
@@ -1636,14 +1653,17 @@ class Reducer:
                         o.status == "PARTIAL" and o.primary_entry(s.plan)
                         and time == s.plan.started_ms + ENTRY_WAIT_MS
                     )
-                    self.cancel(o, "ENTRY_TIMEOUT" if timeout else "EXPIRY")
+                    reason = "ENTRY_TIMEOUT" if timeout else "EXPIRY"
+                    self.cancel(o, "TRIGGER_EXPIRED" if o.trigger else reason)
                 elif kind == "CANCEL" and o.active:
                     self.finish(o, o.reason)
                     self.replace_expired(o)
             self.guard()
-        if self.dirty:
+        # A path step changes the visible order but must not invalidate a
+        # same-cut manual cancel of that exact order before it can arrive.
+        if self.dirty or self.trigger_dirty:
             s.version += 1
-            self.dirty = False
+            self.dirty = self.trigger_dirty = False
         self.metrics()
 
     def metrics(self):
@@ -1688,6 +1708,13 @@ def check_state(s):
         )
     check(not s.live() or s.plan, "ORPHAN_ORDER")
     for order in s.orders.values():
+        if order.trigger and order.active:
+            check(order.status == "PENDING" and order.action == "OPEN" and order.execution == "IOC"
+                  and not a.qty and order.plan_id == s.plan.plan_id
+                  and ("EXPIRY/" + order.order_id) in s.timers
+                  and (("ARRIVE/" + order.order_id) in s.timers) == (order.triggered_ms is not None)
+                  and (order.trigger_step == 1 + len(order.trigger.get("then", [])))
+                  == (order.triggered_ms is not None), "BAD_TRIGGER_STATE")
         check(
             order.remaining >= 0
             and order.filled >= 0

@@ -282,7 +282,7 @@ class Board:
                 inv.detail(query["id"], self.state), self.index, self.status["versions"]["inventory"]
             )
         if path == "decision":
-            return mapper.decision(self.index.detail(query["id"]), inv.rows)
+            return mapper.decision(self.index.detail(query["id"], orders=self.state.orders), inv.rows)
         if path == "exposure":
             return mapper.exposure(inv, self.state.version)
         raise ValueError("UNSUPPORTED_ROUTE")

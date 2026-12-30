@@ -167,6 +167,15 @@ class Order:
     # Bound by the server on new protected OPEN commands only. Historical
     # journals must never gain an automatic taker order during replay.
     complete_entry: bool = False
+    # A local conditional OPEN has no exchange arrival until the last print
+    # in the authorized price sequence. Keep its original terms for audit.
+    trigger: dict | None = None
+    trigger_step: int = 0
+    triggered_ms: int | None = None
+
+    @property
+    def awaiting_trigger(self):
+        return self.trigger is not None and self.status == "PENDING" and self.triggered_ms is None
 
     @property
     def enough(self):

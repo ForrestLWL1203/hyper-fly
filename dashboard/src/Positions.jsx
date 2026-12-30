@@ -1,8 +1,8 @@
 import React, {Fragment, useRef} from "react";
 import {FiArrowUpRight, FiChevronRight, FiShield} from "react-icons/fi";
 import {Chip, Contract, Info, Pnl, Side} from "./shared";
-import {actionColors, labels, money, orderType, price, quantity, stamp, statuses} from "./data";
-import {fillProgress} from "./positionData.js";
+import {actionColors, labels, money, orderType, price, quantity, stamp} from "./data";
+import {fillProgress, positionStatus} from "./positionData.js";
 import "./positions.css";
 
 const statusColors = {held:"green", pending:"amber", closed:"gray", exiting:"orange"};
@@ -55,8 +55,13 @@ function Cancel({p, order, ask, locked}) {
 }
 
 function Orders({p, orders, ask, locked}) {
+  const pending = orders.find(o => o.condition);
   return <>
-    <div className="pos-heading"><b>活动委托</b><Protection p={p}/></div>
+    <div className="pos-heading">
+      <b>活动委托</b>
+      {pending && <span className="muted">本地待触发 · HL 成交价{pending.condition} · {stamp(pending.expires,"full")} 到期</span>}
+      <Protection p={p}/>
+    </div>
     <table className="pos-lines pos-orders" aria-label="活动委托">
       <Columns widths={[14,8,11,14,16,14,14,9]}/>
       <thead><tr>
@@ -75,7 +80,7 @@ function Orders({p, orders, ask, locked}) {
         <td className="pos-left">
           <span className="pos-mobile">剩余 </span>{quantity(o.qty - o.filled)}<span className="pos-mobile"> {p.symbol}</span>
         </td>
-        <td className="pos-execution" title={o.execution === "GTC" ? "限价内立即吃单，余量挂单。按每次实际成交方式计费。" : undefined}>{orderType(o.execution)}</td>
+        <td className="pos-execution" title={o.execution === "GTC" ? "限价内立即吃单，余量挂单。按每次实际成交方式计费。" : undefined}>{o.condition ? "触发后 IOC" : orderType(o.execution)}</td>
         <td className="pos-command"><Cancel {...{p,order:o,ask,locked}}/></td>
       </tr>)}</tbody>
     </table>
@@ -154,7 +159,7 @@ function Position({p, shown, toggle, ...props}) {
       </td>
       <td className="pos-contract"><Contract symbol={p.symbol}/></td>
       <td className="pos-side"><Side side={p.side} leverage={p.leverage}/></td>
-      <td className="pos-status"><Chip color={statusColors[p.status]}>{pending ? "待成交" : statuses[p.status]}</Chip></td>
+      <td className="pos-status"><Chip color={statusColors[p.status]}>{positionStatus(p)}</Chip></td>
       <td className="pos-qty" data-label={"数量 (" + p.symbol + ")"}><Amount p={p}/></td>
       <td className="pos-entry" data-label={pending ? "委托价" : "开仓均价"}>
         {pending ? <><span className="pos-desktop muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
@@ -174,7 +179,7 @@ function Position({p, shown, toggle, ...props}) {
       <td className="pos-pnl" data-label={closed ? "已实现盈亏" : "浮动盈亏"}><Pnl v={p.pnl}/></td>
       <td className="pos-times">
         <span className="stack">
-          <span><small>{pending ? "挂" : "开"}<span className="pos-mobile">{pending ? "单于" : "仓于"}</span></small>{stamp(p.opened)}</span>
+          <span><small>{p.awaiting ? "登记" : pending ? "挂" : "开"}<span className="pos-mobile">{p.awaiting ? "于" : pending ? "单于" : "仓于"}</span></small>{stamp(p.opened)}</span>
           {p.closed != null && <span className="muted"><small>平<span className="pos-mobile">仓于</span></small>{stamp(p.closed)}</span>}
         </span>
       </td>

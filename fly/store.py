@@ -69,6 +69,8 @@ def _encode(value):
             del data["reduce_floor"]
         if cls is Order and not value.complete_entry:
             del data["complete_entry"]
+        if cls is Order and value.trigger is None and not value.trigger_step and value.triggered_ms is None:
+            del data["trigger"], data["trigger_step"], data["triggered_ms"]
         if cls is Plan and value.trigger_mark is None:
             del data["trigger_mark"]
         if cls is Plan and value.increase_cut_ms is None:
@@ -115,6 +117,8 @@ def _decode(value):
             data = dict(data, reduce_floor=None)
         if cls is Order and "complete_entry" not in data:
             data = dict(data, complete_entry=False)
+        if cls is Order and not {"trigger", "trigger_step", "triggered_ms"}.intersection(data):
+            data = dict(data, trigger=None, trigger_step=0, triggered_ms=None)
         if cls is Plan and "trigger_mark" not in data:
             data = dict(data, trigger_mark=None)
         if cls is Plan:
@@ -221,13 +225,16 @@ def _compact_identities(state):
 def _copy_live_state(state):
     """Detach even closed rows. Late funding can still amend a closed round.
 
-    Orders and the four ledger series are validated flat records of scalar
-    values. Clone *each* row, while avoiding recursive copies of millions of
+    Only conditional orders can contain a mutable trigger path. Clone
+    *each* row, while avoiding recursive copies of millions of
     immutable Decimal/string fields. Keep generic deepcopy for the plan,
     queues, receipts, book and every other mutable structure.
     """
     memo = {
-        id(state.orders): {key: copy(order) for key, order in state.orders.items()},
+        id(state.orders): {
+            key: deepcopy(order) if order.trigger else copy(order)
+            for key, order in state.orders.items()
+        },
         id(state.identities): state.identities.copy(),
     }
     for series in (state.fills, state.rounds, state.funding, state.costs):

@@ -3,7 +3,7 @@
 import re
 
 from fly.market.reviews import STRATEGY_WATCH_METRICS, idle_price, validate_watch
-from fly.model import MANAGEMENT_FIELDS, check, validate_management
+from fly.model import MANAGEMENT_FIELDS, check, validate_entry_trigger, validate_management
 from fly.precision import decimal, positive
 from fly.strategies import STRATEGIES
 from .response import inspect_reply
@@ -53,6 +53,15 @@ def _trade_fields(obj, allowed, item):
     execution_plan = item.get("execution_plan") == 1
     if obj["action"] == "OPEN":
         allowed.update(("direction", "plan", "invalid_if", *ENTRY_REFERENCES))
+        if "trigger" in obj:
+            check(obj.get("execution") == "IOC" and not {
+                "legs", "watch", "replaces_order_id", "rest_ttl_ms", "on_expiry",
+            }.intersection(obj), "INVALID_ENTRY_TRIGGER")
+            try:
+                validate_entry_trigger(obj["trigger"])
+            except (TypeError, ValueError):
+                raise ValueError("INVALID_ENTRY_TRIGGER") from None
+            allowed.add("trigger")
         # Invalid optional evidence is unknown. Never infer it from next_min or
         # reconstruct it from an untrusted explanation.
         for key in ENTRY_REFERENCES:

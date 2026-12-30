@@ -156,7 +156,8 @@ export function ManualDialog({intent,account,close,locked}){
           <dt>标记价</dt><dd>{price(p.price)}</dd>
           <dt>浮动盈亏</dt><dd><Pnl v={p.pnl}/></dd></>}
     </dl>
-    <p>{order?"仅撤销这笔委托的剩余数量。已成交部分和现有仓位的止损保留。":
+    <p>{order?.condition?"撤销这笔本地条件开仓计划。确认撤销后，触价也不会再提交该委托。":
+      order?"仅撤销这笔委托的剩余数量。已成交部分和现有仓位的止损保留。":
       "程序将撤销关联挂单，按最新盘口市价平掉该仓位。成交可能有滑点，当前运行或暂停状态保持不变。"}</p>
     {changed&&<p className="negative" role="alert">账户状态或连接已变化，请返回后重新核对。</p>}
   </Dialog>

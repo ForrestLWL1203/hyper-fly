@@ -169,12 +169,30 @@ def validate_management(p, *, range_validator=None):
             check(field == "stop_mark_px" or "add" in p, "ADD_REQUIRED")
 
 
+def validate_entry_trigger(trigger):
+    """An explicit order mandate. A watch or a free text note is never one."""
+    keys(trigger, "operator value ttl_ms", "then")
+    check(trigger["operator"] in (">=", "<="), "INVALID_ENTRY_TRIGGER")
+    check(60_000 <= integer(trigger["ttl_ms"]) <= 3_600_000, "INVALID_TRIGGER_WINDOW")
+    check(type(trigger["value"]) is str, "INVALID_ENTRY_TRIGGER")
+    previous = positive(trigger["value"])
+    if "then" in trigger:
+        steps = trigger["then"]
+        check(type(steps) is list and 1 <= len(steps) <= 2, "INVALID_ENTRY_TRIGGER")
+        down = trigger["operator"] == ">="
+        for raw in steps:
+            check(type(raw) is str, "INVALID_ENTRY_TRIGGER")
+            level = positive(raw)
+            check(level < previous if down else level > previous, "INVALID_ENTRY_TRIGGER")
+            previous, down = level, not down
+
+
 def validate_command(p):
     base = "command_id decision_id account_version config_version snapshot_id valid_until_ms action"
     keys(
         p,
         base,
-        "order_id direction plan plan_id batch_id legs qty limit_px execution "
+        "order_id direction plan plan_id batch_id legs qty limit_px execution trigger "
         "rest_ttl_ms on_expiry replaces_order_id intent_id release_reductions complete_entry position_policy " + MANAGEMENT_FIELDS,
     )
     for name in ("command_id", "decision_id", "snapshot_id", "plan_id", "intent_id", "batch_id"):
@@ -218,6 +236,12 @@ def validate_command(p):
                 positive(p[name])
     if action == "OPEN":
         opt += " direction plan"
+        if "trigger" in p:
+            opt += " trigger"
+            check(supports_policy(p, 4) and p.get("execution") == "IOC"
+                  and not {"legs", "on_expiry", "rest_ttl_ms", "replaces_order_id"}.intersection(p),
+                  "INVALID_ENTRY_TRIGGER")
+            validate_entry_trigger(p["trigger"])
         if "complete_entry" in p:
             check(p["complete_entry"] is True, "INVALID_ENTRY_POLICY")
             opt += " complete_entry"

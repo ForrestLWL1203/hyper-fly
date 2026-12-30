@@ -1,3 +1,10 @@
+import {statuses} from "./data.js";
+
+export function positionStatus(p) {
+  if (p.status !== "pending") return statuses[p.status];
+  return p.awaiting ? "待触发" : "待成交";
+}
+
 // Never round a live remainder to "100%" or hide a very small partial fill.
 export function fillProgress(filled, requested) {
   const done = Number(filled), size = Number(requested);

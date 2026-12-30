@@ -26,7 +26,7 @@ from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
-    _month, _projected, _stale_execution, _text, _wake_detail,
+    _entry_condition, _month, _projected, _stale_execution, _text, _wake_detail,
 )
 
 
@@ -147,10 +147,10 @@ def _command(db, batch, cid):
 def _entry(db, batch, cid):
     cmd = _command(db, batch, cid)
     if not cmd:
-        return None, None
+        return None, None, None
     check(cmd["action"] == "OPEN" and cmd["direction"] in ("LONG", "SHORT"), "INVALID_OPEN")
     check(_DECISION_ID.fullmatch(cmd["plan_id"]), "INVALID_PLAN_ID")
-    return cmd["plan_id"], cmd["direction"]
+    return cmd["plan_id"], cmd["direction"], cmd.get("trigger")
 
 
 class DecisionIndex:
@@ -237,10 +237,20 @@ class DecisionIndex:
             short = cid[-12:]
             return short if self._links.get(short) == cid else cid
 
-    def detail(self, cid):
+    def detail(self, cid, *, orders=None):
         with self._lock:
             if row := self._rows.get(self._links.get(cid, cid)):
-                return row.render(detail=True)
+                item = row.render(detail=True)
+                if orders and row.action == "OPEN" and row.success:
+                    # A conditional entry is a single IOC keyed by its command ID.
+                    # Zero-fill cancellations have no position page to link to.
+                    o = orders.get(row.id)
+                    if o and o.trigger and not o.active:
+                        if o.filled:
+                            item["result"] += "已全部成交。" if o.filled == o.qty else "部分成交，余量已撤。"
+                        else:
+                            item["result"] += _REASON.get(o.reason, "委托已结束") + "，未成交。"
+                return item
 
     def usage(self, now):
         with self._lock:
@@ -364,7 +374,7 @@ class DecisionIndex:
             # The model may have requested a trade, but there is no submitted
             # order to link to a position. Keep billing and the verified intent.
             action, success = "WAIT", None
-        plan = side = leverage = None
+        plan = side = leverage = condition = None
         if action not in ("WAIT", "ERROR"):
             if version != self._config:
                 for number, raw in db.execute(
@@ -381,7 +391,7 @@ class DecisionIndex:
                 check(version == self._config and self._leverage, "MISSING_DASHBOARD_CONFIG")
             leverage = self._leverage
             if action == "OPEN":
-                plan, side = _entry(db, batch, cid)
+                plan, side, condition = _entry(db, batch, cid)
                 if success:
                     check(plan, "MISSING_OPEN_COMMAND")
                     self._plan = plan, side
@@ -393,6 +403,8 @@ class DecisionIndex:
                 # however, must never inherit the previous round's direction.
                 plan, side = self._plan
         detail = _RESULTS[action] if success else stale or fail
+        if success and condition:
+            detail = _entry_condition(condition) + "。"
         if success and action == "MANAGE":
             cmd = _command(db, batch, cid)
             if parts := _management(cmd):

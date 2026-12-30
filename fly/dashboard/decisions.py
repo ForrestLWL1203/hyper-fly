@@ -11,7 +11,7 @@ import re
 import sqlite3
 
 from fly.decision.context import TRIGGERS
-from fly.decision.ledger import _ACTION, _REASONS
+from fly.decision.ledger import _ACTION, _REASONS, trigger_path
 from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
@@ -445,6 +445,17 @@ def _management(cmd):
     return "、".join(parts)
 
 
+def _entry_condition(trigger):
+    # A successful decision registers an instruction. Its eventual fills belong
+    # to the inventory view and must not be inferred from this receipt.
+    ttl = trigger["ttl_ms"]
+    duration = f"{ttl // 60000} 分钟" if ttl % 60000 == 0 else f"{_amount(Decimal(ttl) / 1000)} 秒"
+    return (
+        f"已登记条件开仓，HL 成交价{trigger_path(trigger)}，有效期 {duration}。"
+        "满足条件且通过风控后提交 IOC，成交以持仓记录为准"
+    )
+
+
 def _orders(row, cmd, orders, cancel, volume):
     if cmd.get("action") == "MANAGE":
         # Never average entry and exit prices or imply acceptance equals a fill.
@@ -477,6 +488,8 @@ def _orders(row, cmd, orders, cancel, volume):
         price=legs[0]["limit_px"] if len(legs) == 1 else None,
     )
     detail = []
+    if cmd.get("trigger") and row["outcome"] == "已执行":
+        detail.append(_entry_condition(cmd["trigger"]))
     if len(legs) > 1:
         detail.append(
             "分笔委托 "
@@ -487,6 +500,8 @@ def _orders(row, cmd, orders, cancel, volume):
     filled = sum(o.filled for o in orders)
     if any(o.status == "CANCEL_PENDING" for o in orders):
         row["outcome"] = "撤单中"
+    elif any(o.awaiting_trigger for o in orders):
+        row["outcome"] = "待触发"
     elif any(o.active for o in orders):
         row["outcome"] = (
             "部分成交"

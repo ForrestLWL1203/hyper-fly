@@ -6,6 +6,7 @@ from threading import Event as ThreadEvent
 from types import SimpleNamespace
 
 from fly import diagnostics
+from fly.conditional import in_transit_until
 from fly.execution_plan import increases
 from fly.decision.context import Texts
 from fly.decision.limits import Limits
@@ -370,6 +371,10 @@ class LiveSession(Session):
         self._next_worker = worker
         if not self._group:
             self._group = _Group(now)
+        if self.state and any(o.trigger for o in self.state.live()):
+            # A conditional entry is still a local mandate of the old model.
+            # Fence even a triggered IOC before same-cut arrival timers run.
+            self._group.revoke_increases = True
 
     def _apply_change(self, now):
         change = self._change
@@ -642,6 +647,7 @@ class LiveSession(Session):
             and not self.control_pending
             and (first or self.state.mode == "RUNNING" or self.state.manage_paused)
             and (self.starting or self.deferred)
+            and in_transit_until(self.state) is None
             and not self.worker.busy
             and not self.stopping
             and not self._change
@@ -866,6 +872,9 @@ class LiveSession(Session):
                     return
                 action = d.command["action"]
                 if increases(d.command, observed) and not self._ready(admission):
+                    d.reason = "STALE_EXECUTION"
+                    return
+                if "trigger" in d.command and admission - observed.trade_ms > self.feed.stale_ms:
                     d.reason = "STALE_EXECUTION"
                     return
                 needs_mark = (
