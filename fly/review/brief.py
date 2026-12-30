@@ -1,6 +1,6 @@
 """Rebuild a half-open window from committed inputs, never from a later account view."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, replace
 from decimal import localcontext
 import json
@@ -16,6 +16,7 @@ from .counterfactual import ExitProbe, funding_complete
 from .evidence import adoption, comparison_issue, holding_cases, pair_summary
 from .exit_horizons import ExitHorizons
 from .opportunities import OpportunityProbe
+from .ranges import summarize_ranges
 from .rounds import summarize_rounds
 
 HOUR = 3_600_000
@@ -211,6 +212,7 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
     rested = set()
     order_limits = Counter()
     aborted_plans = {}
+    tp_failures, expiry_failures = defaultdict(Counter), {}
     watch_wakes = 0
     before = state = None
     first = through = None
@@ -279,6 +281,10 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
             for event in records:
                 if event["kind"] == "PLAN_ABORTED":
                     aborted_plans[event["command_id"]] = event["reason"]
+                elif event["kind"] == "TP_UNAVAILABLE" and "plan_id" in event:
+                    tp_failures[event["plan_id"]][event["reason"]] += 1
+                elif event["kind"] == "EXPIRY_SKIPPED":
+                    expiry_failures[event["order_id"]] = event["reason"]
             if dispatched and not dispatched["held"] and "OPEN" in dispatched["actions"]:
                 watch_wakes += "watch" in log.get("wake", {}).get("reasons", ())
             if "review_applied" in log:
@@ -324,6 +330,10 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
         )
         stats["adoption"], uses = adoption(
             state, rows, rounds, style_hash, start=start, aborted=aborted_plans
+        )
+        ranges = summarize_ranges(
+            state, rows, rounds, start=start, aborted=aborted_plans,
+            tp_failures=tp_failures, expiry_failures=expiry_failures,
         )
         pairs = probe.finish(state)
         stats["exit_comparison"] = pair_summary(pairs, style_hash)
@@ -389,6 +399,7 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
                     versions=versions,
                     activation=activation,
                     holding_cases=holding_cases(rows, style_hash, pairs),
+                    **({"range_cases": ranges} if ranges else {}),
                     uses=uses,
                     exit_pairs=pairs,
                     **({"exit_cases": exit_cases} if exit_cases else {}),

@@ -1,5 +1,6 @@
 """A bounded two-message review. The ledger and prior notes have no system authority."""
 
+from collections import Counter
 from decimal import Decimal, localcontext
 from itertools import chain, islice
 
@@ -22,7 +23,7 @@ _TEMPLATE = """你负责改进下一轮BTC模拟交易决策。用户JSON是不�
 空仓或交易少，主动检查是否过度求证、等理想报价、预约过晚或缺少条件提醒。结合opportunities中可开仓等待、预约分布、HL标记区间和覆盖时长，核对entry_cases的当时盘口、成交、成本与复核条件。若有反复证据，可试更及时地寻找机会、设提醒或复核，兼查是否增加无效唤醒与交易磨损。不为凑笔数放宽标准。
 entry_cases只取可开仓等待。watch_sample至多列前两项条件，缺失未知。预约与设提醒不代表实际唤醒时间。entry_watch_wakes是有条件命中的可开仓唤醒次数。last_unfilled_alo为已结束且整组未成交的入场挂单末档。after为自决策快照起的标记价变化（基点），按事后涨跌和平缓等选例，有重叠或缺测，不能推断机会频率、成交、方向或利润。也查等待规避的不利情形，勿将等待当成漏赚。
 持仓时逐项对照holding_cases的当时盘口、主动成交与价格反应，复核原依据、失效条件、加减仓新证据、浮盈保护和退出时机。深度变化未必是撤单。勿用后来的行情倒推。一次持仓的多次判断、加减仓和分批成交只算一个回合，未平不计胜负。
-add_decisions计有成交的原始加仓决策，add_intents计实际加仓档数（含首仓后续档），adverse_used为实际消耗的逆势次数。碎片成交与撤换余量不重复计。uncertain为不确定回合数，已从已平统计剔除，勿据此改准则。缺值不当零。
+add_decisions计有成交的原始加仓决策，add_intents计首仓后实际加仓档数，adverse_used为实际消耗的逆势次数。碎片成交与撤换余量不重复计。uncertain为不确定回合数，已从已平统计剔除，勿据此改准则。缺值不当零。
 exit_comparison仅比较减平和跳过该次操作并保留原保护。delta_usd为两者回合净额之差，正为少亏或多赚，负为反例。跨窗盈亏属整回合。可比时按每回合净额和胜负占比描述，不等长窗口勿比总盈亏。
 exit_horizons另看本窗确认的当前版本主动退出。delta_usd为同量实际退出减保留原保护继续持有的估计净额，better_usd和worse_usd各计正负差额绝对值之和。adverse_usd为期间最大逆向波动金额。15m、1h、原计划时点plan各看，严禁跨时点或与回合盈亏相加。exit_cases按差额正反选例。核对长周期依据和短期变化，区分过早退出与规避损失。不可比不计盈亏，better/worse按成交明细计，同单多次成交只算一单，看独立订单和回合数，样本少勿据此改准则。
 comparable=false、证据冲突、环境明显不同或样本不足判UNVERIFIED。单笔只能诊断具体行为，不能证明策略优劣。证据弱优先KEEP并写下轮核验点。若有可复核的过程问题，可试小改并写反例与撤回条件。复盘触发次数不代表样本充分。
@@ -39,11 +40,13 @@ def template(strategy=None):
     identity = (ROOT / "prompts/btc" / f"{strategy}.md").read_text(encoding="utf-8").strip()
     return (
         system + "\n交易员的固定目标如下。仅优化符合目标的方法，guidance不写身份、风格名称或硬参数。"
-        "PROTECT仅收紧保护。MANAGE可含分档、撤换、收紧止损及一次防御减仓，filled_btc为双边合计成交量。"
+        "PROTECT仅收紧保护。首仓一笔，之后增仓用ADD或MANAGE。MANAGE可组合分档、撤换、收紧止损及一次防御减仓，uses的filled_btc为双边合计成交量。"
         "ADVERSE_PACE表示逆势加仓过密。评估减仓后重新加仓的新证据、实际改善及额外磨损。"
         "纯调整不计未成交。PENDING待确认，ABORTED后续委托未提交，原因见plan_aborted。"
         "GTC按实际吃单和挂单成交分别计费，同单只算一次。last_unfilled_gtc与last_unfilled_alo口径相同。"
         "rejected按决策计，order_limits按受理后受限撤余量的委托计，adverse为决策时逆势额度。"
+        "range_cases按决策及用途分组，成交只计该组实成量含改价余量，TP与入场分计，勿与uses相加。未激活、未决、拒绝和撤换中断不计胜负。"
+        "仅据反复可比案例调整区间、档数或时机。不得改拆单算法，只有执行异常或证据不足时KEEP。"
         "上限不是目标。核对分档间距、实际均价、费用和止损风险。仅有新证据才考虑恢复仓位，避免机械补仓或放宽风控。\n" + identity
     )
 
@@ -71,6 +74,27 @@ def _card(group, row, limit, minimal=False):
 
     if group == "versions":
         return dict(version=_version(row), decisions=row["decisions"], accepted=row["accepted"])
+    if group == "range_cases":
+        spec = row["range"]
+        return dict(
+            decision=_short(row["command_id"]),
+            plan=_short(row["plan_id"]),
+            kind=spec["kind"],
+            mode=spec["mode"],
+            prices=[spec["lo"], spec["hi"]],
+            count=spec["count"],
+            execution=spec["execution"],
+            ttl_ms=spec["rest_ttl_ms"],
+            qty=spec["qty"],
+            **{k: row[k] for k in (
+                "phase", "status", "submitted_btc", "working_btc", "filled_btc", "filled_levels",
+            )},
+            **{k: row[k] for k in ("side", "reason", "errors", "canceled", "cross_window") if row[k]},
+            **({k: row[k] for k in ("avg_px", "maker_btc", "taker_btc", "fees_usd")}
+               if row["avg_px"] is not None else {}),
+            **{k: row[k] for k in ("repriced_btc", "pending_btc", "canceling_btc") if Decimal(row[k])},
+            why=note("why"),
+        )
     if group == "exit_cases":
         return dict(
             decision=_short(row["command_id"]),
@@ -220,6 +244,15 @@ def _examples(brief, uses):
     )
     for i in indices[:2]:
         yield "rounds", rounds[i]
+    # Keep TP and entry distinct even when both are fully filled.
+    seen = set()
+    for row in reversed(brief.get("range_cases", ())):
+        key = (row["range"]["kind"], row["status"])
+        if key not in seen:
+            yield "range_cases", row
+            seen.add(key)
+            if len(seen) == 3:
+                break
     cases = brief.get("holding_cases", ())
     entries = brief.get("entry_cases", ())
     for row in cases[:1]:
@@ -319,6 +352,21 @@ def render(brief, previous=None, *, count=None):
     if brief.get("holding_cases"):
         omitted["holding_cases"] = len(brief["holding_cases"])
         data["holding_cases"] = []
+    if brief.get("range_cases"):
+        omitted["range_cases"] = len(brief["range_cases"])
+        ranges = [
+            r for r in brief["range_cases"]
+            if r["style_hash"] == brief["style_hash"] and not r["uncertain"]
+            and r["plan_id"] not in excluded
+        ]
+        brief = dict(brief, range_cases=ranges)
+        if ranges:
+            data["range_summary"] = dict(
+                decisions=len({r["command_id"] for r in ranges}),
+                groups=len(ranges),
+                by_status=dict(Counter(r["status"] for r in ranges)),
+            )
+            data["range_cases"] = []
     if brief.get("entry_cases"):
         omitted["entry_cases"] = len(brief["entry_cases"])
         data["entry_cases"] = []
@@ -335,6 +383,7 @@ def render(brief, previous=None, *, count=None):
     evidence_space = 1200 if "opportunities" in data else 0
     evidence_space += 2400 * int(bool(brief.get("entry_cases")))
     evidence_space += 2400 * int(bool(brief.get("holding_cases")))
+    evidence_space += 1600 * int(bool(brief.get("range_cases")))
     evidence_space += 1200 * int("exit_horizons" in brief["stats"])
     evidence_space += 1800 * int(bool(brief.get("exit_cases")))
     input_budget = min(MAX_INPUT, 8000 + evidence_space + max(0, allowance - 1200))
