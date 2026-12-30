@@ -290,7 +290,7 @@ def freeze(
         cut = Cut(batch, cursor, events["through_cursor"] if events else 0)
         records = list(store.records(after_batch=previous.batch))
         check(store.last_batch == batch, "LEDGER_MOVED")
-        view = project(state, records, excursions)
+        view = project(state, records, excursions, compact=True)
         feedback = (
             Counter(intercepted).items()
             if state.execution_version == 2

@@ -13,6 +13,7 @@ from fly.precision import CONTEXT, ZERO, lot
 from fly.risk import assess, closes_at_loss
 from fly.state import State
 from fly.valuation import exit_estimate, stress_net
+from .compact_orders import order_runs, remaining_targets
 
 
 _MODE = {"RUNNING": "运行正常", "PAUSED": "暂停", "STOPPING": "平仓停机中", "STOPPED": "已停止"}
@@ -310,6 +311,26 @@ def _order(state, order, ref):
     return text
 
 
+def _compact_orders(state, live, refs):
+    lines, groups = [], {}
+    for batch in order_runs(state, live, refs):
+        first = batch[0]
+        ids = [refs[o.order_id] for o in batch]
+        if len(batch) == 1 or not all(can_cancel(o) for o in batch):
+            lines.extend(_order(state, o, ref) for o, ref in zip(batch, ids))
+            continue
+        name = "g" + ids[0][1:]
+        groups[name] = ids
+        side = "买" if first.side > 0 else "卖"
+        step = batch[1].limit_px - first.limit_px
+        lines.append(
+            f"{name}({ids[0]}–{ids[-1]}含首尾) {_use(first)} {first.execution}{side}"
+            f"{len(batch)}档各余{_n(first.remaining)}@{_n(first.limit_px)}至{_n(batch[-1].limit_px)}"
+            f"步{_n(step)} 挂单余{first.accepted_ms + first.ttl - state.now}ms 到期撤余"
+        )
+    return lines, groups
+
+
 def _exit(state):
     if not state.fresh("Book"):
         return "盘口失效，退出无法试算"
@@ -372,7 +393,7 @@ def _performance(state, item, floating):
     )
 
 
-def _protection(state, live, add_left, adverse_left):
+def _protection(state, live, add_left, adverse_left, *, compact=False):
     p = state.plan
     if state.config.strategy:
         text = f"保护v{p.protection_version} 标记止损{_n(p.stop)}"
@@ -408,7 +429,9 @@ def _protection(state, live, add_left, adverse_left):
             text += f" 若按硬线成交余仓估净{_n(estimate, 6)}USD(含交易费，未计滑点和资金费)"
     if p.adjustment:
         text += " 组合调仓待撤妥并重验"
-    if p.ladder and p.started_ms is None:
+    if compact and p.ladder and (targets := remaining_targets(state, _n)):
+        text += targets
+    elif p.ladder and p.started_ms is None:
         text += " 首成按实仓依次止盈" + "/".join(
             f"{_n(t['qty'])}@{_n(t['limit_px'])}" for t in p.ladder)
     elif not any(o.origin == "TP" for o in live):
@@ -417,6 +440,9 @@ def _protection(state, live, add_left, adverse_left):
         elif p.tp:
             status = "待挂" if p.tp_refresh or p.first_fill_px is None else "未挂"
             text += f" 预设止盈{_n(p.tp['limit_px'])}{status}"
+            if compact:
+                text += (f"余{max(0, p.tp_until - state.now)}ms" if p.tp_until
+                         else f"首成起{p.tp['rest_ttl_ms']}ms")
     if p.trim_pending:
         return text + " 防御减仓期间禁增仓"
     if state.config.strategy and pending_change(live):
@@ -760,10 +786,11 @@ def _strategy_lines(state, view, increases, item):
     return lines, adverse_left
 
 
-def project(state: State, records, excursions=()) -> dict:
+def project(state: State, records, excursions=(), *, compact=False) -> dict:
     """Project only current facts and the unacknowledged Store.records interval."""
     with localcontext(CONTEXT):
         cfg, a, p = state.config, state.account, state.plan
+        compact = compact and state.execution_version == 2 and bool(cfg.strategy)
         refs = order_refs(state)
         live = state.live()
         # Same account and scenario inputs as fly.report.summary, without
@@ -813,7 +840,14 @@ def project(state: State, records, excursions=()) -> dict:
         if state.receipts:
             flags.append("回执待核验" + "、".join(refs[oid] for oid in state.receipts))
         lines = [" ".join(flags)]
-        lines.extend(_order(state, o, refs[o.order_id]) for o in live)
+        metadata = {}
+        if compact and live and p:
+            order_lines, groups = _compact_orders(state, live, refs)
+            lines.extend(order_lines)
+            if groups:
+                metadata = dict(order_groups=groups, order_line_count=len(order_lines))
+        else:
+            lines.extend(_order(state, o, refs[o.order_id]) for o in live)
         cancelable = any(can_cancel(o) for o in live)
         if state.receipts:
             for o in state.orders.values():
@@ -832,7 +866,7 @@ def project(state: State, records, excursions=()) -> dict:
         elif a.qty:
             lines.append(_performance(state, item, view["unrealized"]))
         if p:
-            lines.append(_protection(state, live, add_left, adverse_left))
+            lines.append(_protection(state, live, add_left, adverse_left, compact=compact))
             if state.execution_version == 2 and a.qty:
                 if additions := _additions(state):
                     lines.append(additions)
@@ -876,4 +910,5 @@ def project(state: State, records, excursions=()) -> dict:
             lines=lines,
             changes=_changes(state, list(records), refs),
             actions=_actions(state, available, reducible, add_left, risk, cancelable, adverse_left),
+            **metadata,
         )

@@ -28,6 +28,21 @@ def tokenizer(path):
     return count
 
 
+def _cancel_refs(frame):
+    refs = frame["protocol"]["cancel"]
+    groups = frame["ledger"].get("order_groups")
+    if not groups:
+        return "/".join(refs)
+    # Only the individual ID is valid for CANCEL. Don't enumerate every ID
+    # a second time, or turn a group into a single-order cancellation.
+    runs = {members[0]: members for members in groups.values()}
+    others = {ref for members in groups.values() for ref in members[1:]}
+    return "/".join(
+        f"{ref}–{runs[ref][-1]}" if ref in runs else ref
+        for ref in sorted(refs, key=lambda r: int(r[1:])) if ref not in others
+    ) + "中一个o编号"
+
+
 def _contract(f):
     p, actions = f["protocol"], f["ledger"]["actions"]
     protected = bool(p.get("strategy"))
@@ -86,7 +101,7 @@ def _contract(f):
     if "CANCEL" in actions:
         parts.append(
             "CANCEL给order_id="
-            + "/".join(p["cancel"])
+            + _cancel_refs(f)
             + (
                 "，分步改价先撤活动ALO/GTC，可附review_after_cancel=true等撤妥后另判" if gtc else
                 "，改价先撤活动ALO并给review_after_cancel=true，撤妥后按实撤余量重新决策"
