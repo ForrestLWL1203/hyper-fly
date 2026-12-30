@@ -116,7 +116,10 @@ class PathTests(_EntrySession):
         self.actor.pulse(T + 11)
         r = self.actor.log["result"]
         self.assertEqual((r["outcome"], r["watch"]), ("ACCEPTED", [dict(SHORT, id="w7")]))
-        self.assertEqual(r["notes"]["watch_skipped"], {"price": 2, "path": 1, "format": 3})
+        self.assertEqual(r["notes"]["watch_skipped"],
+                         {"price": 2, "path": 1, "format": 1, "source": 1, "extra": 1})
+        self.assertEqual(r["notes"]["review"], "下一次复核")
+        self.actor.recorder.restore(self.actor.recorder.to_dict())
         self.assertNotIn("not-persisted", str(self.actor.log))
         self.assertIsNone(self.actor.alarm)
         self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 45 * 60000)
@@ -124,6 +127,10 @@ class PathTests(_EntrySession):
         self.assertEqual(len(self.worker.requests), 1)
         self.quote(40, 49000)
         self.assertEqual(len(self.worker.requests), 2)
+        current = self.worker.requests[-1]["messages"][-1]["content"]
+        self.assertIn("程序未登记提醒的原因", current)
+        self.assertIn("提醒含多余字段", current)
+        self.assertNotIn("not-persisted", current)
         self.assertFalse(self.actor.state.orders)
         self.actor.close(T + 42)
         self.assertTrue(self.db.verify())
@@ -142,6 +149,23 @@ class PathTests(_EntrySession):
                 decode(raw(data), dict(item, idle_wait=dict(item["idle_wait"], price_path=1)))
             with self.assertRaisesRegex(ValueError, "WRONG_ID"):
                 decode(raw(dict(data, id="wrong")), item)
+        self.actor.close(T + 2)
+
+    def test_watch_diagnostics_distinguish_invalid_fields_without_echoing_values(self):
+        self.quote(0, 48900)
+        item, = self.worker.requests
+        for issue, bad in (
+            ("source", dict(SHORT, venue="other")),
+            ("operator", dict(SHORT, operator="≥")),
+            ("missing", {k: v for k, v in SHORT.items() if k != "metric"}),
+            ("extra", dict(SHORT, review="not-persisted")),
+            ("extra", dict(SHORT, id="not-persisted")),
+        ):
+            with self.subTest(issue=issue):
+                result = decode(raw(reply(0, id=item["id"], watch=[bad])["reply"]), item)
+                self.assertEqual(result["watch_skipped"], {issue: 1})
+                self.assertEqual(result["watch"], [])
+                self.assertNotIn("not-persisted", str(result))
         self.actor.close(T + 2)
 
     def test_unqualified_2332_touch_cannot_ask_the_model_for_the_missing_second_leg(self):

@@ -15,7 +15,7 @@ from fly.decision.ledger import _ACTION, _REASONS, trigger_path
 from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
-from fly.market.reviews import WATCH_CHECKS
+from fly.market.reviews import WATCH_CHECKS, WATCH_SKIP_REASONS
 from fly.models.budget import Budget, _usage
 from fly.precision import positive
 from fly.review.history import _path, _tables
@@ -227,14 +227,7 @@ def _skipped_watches(notes):
     if not isinstance(skipped, dict):
         return ""
     reasons = []
-    for key, label in (
-        ("incomplete", "缺少方向或核对内容"),
-        ("format", "提醒格式无效"),
-        ("path", "价格顺序无效"),
-        ("price", "提醒价格无效"),
-        ("split", "疑似拆分同一价格路径"),
-        ("reviewed", "同向提醒已复核"),
-    ):
+    for key, label in WATCH_SKIP_REASONS:
         count = skipped.get(key)
         if type(count) is int and 1 <= count <= 64:
             reasons.append(f"{count} 项{label}")

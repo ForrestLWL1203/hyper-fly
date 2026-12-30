@@ -52,6 +52,19 @@ PRICE_METRICS = frozenset(("price", "mid", "mark"))
 # question for the model, never a signal or an authorization to trade.
 WATCH_CHECKS = {"flow": "主动成交", "depth": "盘口深度", "oi": "持仓量"}
 
+WATCH_SKIP_REASONS = (
+    ("incomplete", "缺少方向或核对内容"),
+    ("format", "提醒格式无效"),
+    ("missing", "缺少价格条件字段"),
+    ("extra", "提醒含多余字段"),
+    ("source", "价格来源无效"),
+    ("operator", "比较符无效"),
+    ("path", "价格顺序无效"),
+    ("price", "提醒价格无效"),
+    ("split", "疑似拆分同一价格路径"),
+    ("reviewed", "同向提醒已复核"),
+)
+
 
 def idle_price(c):
     return c.get("venue", "hl") == "hl" and c["metric"] in PRICE_METRICS

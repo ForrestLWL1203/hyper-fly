@@ -113,9 +113,9 @@ def _entry_terms(f):
         )
     return terms + (
         "WAIT默认只定时。仅当到价后还差一项可改变决定的新证据，才加提前复核提醒，不下单。"
-        '例"watch":[{"direction":"LONG","metric":"price","operator":"<=","value":"100","then":["102"],"check":"flow"}]。'
-        "每项必给候选LONG/SHORT、HL的price成交/mark标记/mid中价及check=flow主动成交/depth盘口深度/oi持仓量，"
-        "review写明如何判定。回踩收回用<=再>=，冲高回落反之。价格用字符串，then只填1～2个依次反向的价格，不填对象。单触价省略then。"
+        'WAIT顶层片段示例："review":"收回后若主动买入恢复则做多","watch":[{"direction":"LONG","metric":"price","operator":"<=","value":"100","then":["102"],"check":"flow"}]。'
+        "review只写在顶层。watch每项严格照例，勿加id、说明或其他字段。direction选LONG/SHORT，metric选HL的price成交/mark标记/mid中价，"
+        "check选flow主动成交/depth盘口深度/oi持仓量。operator只用<=或>=。回踩收回用<=再>=，冲高回落反之。价格用字符串，then只填1～2个依次反向的价格，不填对象。单触价省略then。"
         "最多64项独立候选，任一完整命中即复核，连续条件勿拆项。同方向同metric同check的相反单点会忽略。"
         "已满足的起点须先离开。仍WAIT后15分钟内不再触价唤醒。"
         f"普通开仓附watch去掉direction、check和then，仅复核，距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单"

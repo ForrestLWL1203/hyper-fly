@@ -126,13 +126,21 @@ def _review_problem(w):
     if (w.get("direction") not in ("LONG", "SHORT") or not isinstance(w.get("check"), str)
             or w["check"] not in WATCH_CHECKS):
         return "incomplete"
+    if not {"metric", "operator", "value"} <= w.keys():
+        return "missing"
+    if w.get("venue", "hl") != "hl" or w["metric"] not in ("price", "mid", "mark"):
+        return "source"
+    if w["operator"] not in (">=", "<="):
+        return "operator"
     try:
         validate_watch({"conditions": [w]}, now=0, idle=True, allow_check=True)
     except (TypeError, ValueError) as error:
         code = str(error).partition(":")[0]
+        if code == "UNKNOWN_FIELD":
+            return "extra"
         if code == "INVALID_WATCH_PATH":
             return "path"
-        if code in ("INVALID_DECIMAL", "MUST_BE_POSITIVE"):
+        if code in ("INVALID_DECIMAL", "MUST_BE_POSITIVE", "UNSUPPORTED_WATCH"):
             return "price"
         return "format"
 
@@ -146,8 +154,11 @@ def _entry_reviews(obj, reviewed):
         return
     skipped, valid = Counter(), []
     for i, candidate in enumerate(conditions, 1):
-        if not isinstance(candidate, dict) or "id" in candidate:
+        if not isinstance(candidate, dict):
             skipped["format"] += 1
+            continue
+        if "id" in candidate:
+            skipped["extra"] += 1
             continue
         w = dict(candidate, id=f"w{i}")
         if reason := _review_problem(w):

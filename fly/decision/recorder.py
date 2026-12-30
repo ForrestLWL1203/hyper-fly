@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict
 
 from fly.market.model import canonical
+from fly.market.reviews import WATCH_SKIP_REASONS
 from fly.model import check, identifier, integer, keys
 from fly.review.gate import offer
 from .context import Cut, Frozen, Texts, freeze
@@ -189,9 +190,13 @@ class Recorder:
         self._prior.pop("review_vote", None)
         self._prior.pop("review_window", None)
         self._prior.pop("ranges", None)
-        # Only the accepted watch list can produce a future trigger. Keep
-        # diagnostic counters in the log, outside the model's prior narrative.
-        self._prior.pop("watch_skipped", None)
+        # Annotate only the one-turn handoff, never edit the model's logged
+        # review. Do not echo a rejected field name or value into a prompt.
+        skipped = self._prior.pop("watch_skipped", None)
+        if skipped and action == "WAIT":
+            labels = [label for key, label in WATCH_SKIP_REASONS if key in skipped]
+            if labels:
+                self._prior["review"] += "【程序未登记提醒的原因：" + "、".join(labels) + "】"
         if action == "OPEN":
             entry = {k: notes[k] for k in ENTRY_NOTES if k in notes}
             self._opening = (
