@@ -1,5 +1,6 @@
 """Decode one v2 reply before the server binds any IDs, versions or deadlines."""
 
+from collections import Counter
 import re
 
 from fly.market.reviews import STRATEGY_WATCH_METRICS, WATCH_CHECKS, idle_price, validate_watch
@@ -108,46 +109,70 @@ def _trade_fields(obj, allowed, item):
             _fields(leg["on_expiry"], {"action", "limit_px", "until_ms"})
 
 
-def _watch(conditions, *, idle, explicit=False):
+def _watch(conditions, *, idle):
     check(isinstance(conditions, list) and len(conditions) <= 64, "INVALID_WATCH")
     for i, condition in enumerate(conditions, 1):
         check(isinstance(condition, dict) and "id" not in condition, "INVALID_WATCH")
         condition["id"] = f"w{i}"
-        if explicit and ("direction" not in condition or not isinstance(condition.get("check"), str)
-                         or condition["check"] not in WATCH_CHECKS):
-            # An incomplete advisory must not turn a valid WAIT into a paid retry.
-            condition.pop("check", None)
     try:
         # The caller owns the lifetime. The wire format has no watch deadline.
-        validate_watch({"conditions": conditions}, now=0, idle=idle, allow_check=explicit)
+        validate_watch({"conditions": conditions}, now=0, idle=idle)
     except (ValueError, TypeError):
         raise ValueError("INVALID_WATCH") from None
 
 
+def _review_problem(w):
+    """Return only a fixed diagnostic, never a model field or exception text."""
+    if (w.get("direction") not in ("LONG", "SHORT") or not isinstance(w.get("check"), str)
+            or w["check"] not in WATCH_CHECKS):
+        return "incomplete"
+    try:
+        validate_watch({"conditions": [w]}, now=0, idle=True, allow_check=True)
+    except (TypeError, ValueError) as error:
+        code = str(error).partition(":")[0]
+        if code == "INVALID_WATCH_PATH":
+            return "path"
+        if code in ("INVALID_DECIMAL", "MUST_BE_POSITIVE"):
+            return "price"
+        return "format"
+
+
 def _entry_reviews(obj, reviewed):
-    """Keep independent, actionable reviews. Never infer a path or an order."""
+    """Only for idle WAIT. Isolate malformed reminders, never salvage a partial path."""
+    conditions = obj["watch"]
+    if not isinstance(conditions, list) or len(conditions) > 64:
+        obj["watch"] = []
+        obj["watch_skipped"] = {"format": 1}
+        return
+    skipped, valid = Counter(), []
+    for i, candidate in enumerate(conditions, 1):
+        if not isinstance(candidate, dict) or "id" in candidate:
+            skipped["format"] += 1
+            continue
+        w = dict(candidate, id=f"w{i}")
+        if reason := _review_problem(w):
+            skipped[reason] += 1
+        elif w["direction"] in reviewed:
+            skipped["reviewed"] += 1
+        else:
+            valid.append(w)
+
     def key(w):
-        return w.get("direction"), w["metric"], w.get("check")
+        return w["direction"], w["metric"], w["check"]
 
     # Two opposing single levels for the same question could mean an OR
     # or a sequence. Only the model can authorize the intended ordering.
-    singles = {(key(w), w["operator"]) for w in obj["watch"] if "then" not in w}
-    accepted, skipped = [], {}
-    for w in obj["watch"]:
+    singles = {(key(w), w["operator"]) for w in valid if "then" not in w}
+    accepted = []
+    for w in valid:
         opposite = "<=" if w["operator"] == ">=" else ">="
-        if "check" not in w:
-            reason = "incomplete"
-        elif w["direction"] in reviewed:
-            reason = "reviewed"
-        elif "then" not in w and (key(w), opposite) in singles:
-            reason = "split"
+        if "then" not in w and (key(w), opposite) in singles:
+            skipped["split"] += 1
         else:
             accepted.append(w)
-            continue
-        skipped[reason] = skipped.get(reason, 0) + 1
     obj["watch"] = accepted
     if skipped:
-        obj["watch_skipped"] = skipped
+        obj["watch_skipped"] = dict(skipped)
 
 
 def decode(choice, item) -> dict:
@@ -211,13 +236,13 @@ def decode(choice, item) -> dict:
             )
     if "watch" in obj:
         policy = (item.get("idle_wait") or {}) if action == "WAIT" and not item.get("held") else {}
-        idle = policy.get("price_path") in (1, 2)
-        explicit = policy.get("price_path") == 2
-        _watch(obj["watch"], idle=idle, explicit=explicit)
+        if policy.get("price_path") == 2:
+            _entry_reviews(obj, policy.get("reviewed", ()))
+            return obj
+        idle = policy.get("price_path") == 1
+        _watch(obj["watch"], idle=idle)
         if idle:
             obj["watch"] = [w for w in obj["watch"] if idle_price(w) and decimal(w["value"]) > 0]
-            if explicit:
-                _entry_reviews(obj, policy.get("reviewed", ()))
         elif item.get("strategy"):
             # A removed optional reminder cannot invalidate a protective exit.
             # Never reinterpret a one-minute threshold as a five-minute one.

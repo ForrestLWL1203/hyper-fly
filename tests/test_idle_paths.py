@@ -4,11 +4,13 @@ from decimal import Decimal
 
 from fly.decision.wire import decode
 from fly.market.reviews import Watch
+from fly.models.gateway import _interpret
 from fly.review.opportunities import _watch_sample
 from tests.market.test_paper import T, book, gap, mark, trade
 from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import raw, reply
 from tests.test_entry_attention import _EntrySession
+from tests.test_model_adapters import COUNTS
 
 SHORT = dict(metric="price", operator=">=", value="49100", then=["49000"], direction="SHORT", check="flow")
 
@@ -92,14 +94,54 @@ class PathTests(_EntrySession):
             return decode(raw(data), dict(item, **overrides))["watch"]
         for path in ([], ["49100"], ["49101"], ["49060", "49020"], ["49060", "49100", "49000"],
                      ["0"], [49060], "49060"):
-            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "INVALID_WATCH"):
-                read(dict(SHORT, then=path))
-        with self.assertRaisesRegex(ValueError, "INVALID_WATCH"):
-            read(dict(SHORT, direction="SELL"))
+            with self.subTest(path=path):
+                self.assertEqual(read(dict(SHORT, then=path)), [])
+        self.assertEqual(read(dict(SHORT, direction="SELL")), [])
         with self.assertRaisesRegex(ValueError, "INVALID_WATCH"):
             read(SHORT, idle_wait=None)
         self.assertEqual(read(dict(metric="spread_bps", operator=">=", value="1")), [])
         self.assertEqual(read(dict(metric="price", operator=">=", value="49999", venue="binance")), [])
+        self.actor.close(T + 2)
+
+    def test_bad_optional_watch_preserves_wait_timer_and_other_full_candidates(self):
+        self.quote(0, 48900)
+        item, = self.worker.requests
+        mixed = [dict(SHORT, then=["49200"]), dict(SHORT, value=49100),
+                 dict(SHORT, then=[{"operator": "<=", "value": "49000"}]),
+                 dict(SHORT, metric=[]), dict(SHORT, mystery="not-persisted"), None, SHORT]
+        data = reply(0, id=item["id"], next_min=45, watch=mixed)["reply"]
+        self.assertEqual(_interpret(item, raw(data), COUNTS, 10, ()), ("CANDIDATE", "WAIT"))
+        self.worker.answer("WAIT", next_min=45, watch=mixed)
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        r = self.actor.log["result"]
+        self.assertEqual((r["outcome"], r["watch"]), ("ACCEPTED", [dict(SHORT, id="w7")]))
+        self.assertEqual(r["notes"]["watch_skipped"], {"price": 2, "path": 1, "format": 3})
+        self.assertNotIn("not-persisted", str(self.actor.log))
+        self.assertIsNone(self.actor.alarm)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 45 * 60000)
+        self.quote(30, 49100)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.quote(40, 49000)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertFalse(self.actor.state.orders)
+        self.actor.close(T + 42)
+        self.assertTrue(self.db.verify())
+
+    def test_invalid_watch_envelope_only_degrades_for_flat_wait(self):
+        self.quote(0, 48900)
+        item, = self.worker.requests
+        for watch in (None, {}, "price", SHORT, [SHORT] * 65):
+            data = reply(0, id=item["id"], watch=watch)["reply"]
+            result = decode(raw(data), item)
+            self.assertEqual((result["watch"], result["watch_skipped"]), ([], {"format": 1}))
+            trade_data = reply(0, "OPEN", id=item["id"], plan=PLAN, watch=watch)["reply"]
+            with self.assertRaisesRegex(ValueError, "INVALID_WATCH"):
+                decode(raw(trade_data), item)
+            with self.assertRaisesRegex(ValueError, "INVALID_WATCH"):
+                decode(raw(data), dict(item, idle_wait=dict(item["idle_wait"], price_path=1)))
+            with self.assertRaisesRegex(ValueError, "WRONG_ID"):
+                decode(raw(dict(data, id="wrong")), item)
         self.actor.close(T + 2)
 
     def test_unqualified_2332_touch_cannot_ask_the_model_for_the_missing_second_leg(self):

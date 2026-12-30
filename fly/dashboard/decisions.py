@@ -229,6 +229,9 @@ def _skipped_watches(notes):
     reasons = []
     for key, label in (
         ("incomplete", "缺少方向或核对内容"),
+        ("format", "提醒格式无效"),
+        ("path", "价格顺序无效"),
+        ("price", "提醒价格无效"),
         ("split", "疑似拆分同一价格路径"),
         ("reviewed", "同向提醒已复核"),
     ):

@@ -24,6 +24,9 @@ class WatchDetailTests(TestCase):
         result = dict(action="WAIT", outcome="APPROVED", notes=notes)
         self.assertEqual(_wake_detail("", True, result),
                          "未设提醒（1 项缺少方向或核对内容，2 项疑似拆分同一价格路径，3 项同向提醒已复核）。")
+        malformed = dict(result, notes=dict(watch_skipped=dict(format=2, path=1, price=1)))
+        self.assertEqual(_wake_detail("", True, malformed),
+                         "未设提醒（2 项提醒格式无效，1 项价格顺序无效，1 项提醒价格无效）。")
         self.assertEqual(_wake_detail("旧记录。", False, result), "旧记录。")
         for change in (dict(outcome="REJECTED"), dict(action="OPEN"), dict(notes={})):
             self.assertEqual(_wake_detail("旧记录。", True, dict(result, **change)), "旧记录。")
