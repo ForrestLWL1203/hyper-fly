@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from fly.execution_plan import increases, pending_change, restore_room, retired
-from fly.model import check, integer, validate_command
+from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, supports_policy, validate_command
 from fly.precision import CONTEXT, ZERO, decimal
 from .ledger import can_cancel
 from .legs import validate_stop, validate_trade
@@ -134,7 +134,8 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
             {"strategy": cfg.strategy, "market_reduce": True, "order_plan": 1,
              "entry_completion": 1, "execution_plan": 1,
              # Keep existing rounds on their original entry/completion semantics.
-             "position_policy": 3 if not plan or plan.single_entry else 2,
+             "position_policy": CURRENT_POSITION_POLICY if not plan or plan.single_entry else 2,
+             "order_workspace": ORDER_WORKSPACE,
              **({"defensive_trim": 1} if "MANAGE" in actions and pos and not plan.trim_pending else {})}
             if cfg.strategy else {}
         ),
@@ -177,7 +178,7 @@ def _trade(cmd, source, f, now):
     check("complete_entry" not in source, "INVALID_FIELDS")
     if action == "OPEN" and p.get("entry_completion"):
         cmd["complete_entry"] = True
-    if p.get("position_policy") in (1, 2, 3):
+    if supports_policy(p):
         cmd["position_policy"] = p["position_policy"]
     cmd["plan_id"] = cmd["command_id"] if action == "OPEN" else f["plan_id"]
     if action == "ADD" and p["add_replacement_only"]:
@@ -251,7 +252,7 @@ def _bind(ticket, choice, state, market):
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
-        single_entry=p.get("position_policy") == 3,
+        single_entry=supports_policy(p, 3),
         defensive_trim=p.get("defensive_trim"),
         range_plan=offered(p),
     )
@@ -298,7 +299,7 @@ def _bind(ticket, choice, state, market):
         for leg in data.get("replace", []):
             leg["order_id"] = resolve(leg["order_id"])
         cmd.update(data, plan_id=f["plan_id"])
-        if p.get("position_policy") in (1, 2, 3):
+        if supports_policy(p):
             cmd["position_policy"] = p["position_policy"]
         validate_command(cmd)
         if not item["held"]:

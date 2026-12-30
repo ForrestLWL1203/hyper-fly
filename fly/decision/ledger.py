@@ -60,6 +60,7 @@ _REASONS = {
     "LOSS_EXIT_BLOCKED": "亏损全平受阻",
     "INCREASE_BLOCKED": "禁止增仓",
     "EXIT_PENDING": "待退出",
+    "ORDER_CAPACITY": "委托总量超出处理容量，减少档数",
     "RECONCILING": "待核验或冻结",
     "PAUSE": "暂停",
     "NOT_RUNNING": "未运行",
@@ -279,6 +280,12 @@ def _use(order):
     return label + {"EXPIRY": "到期补单", "REPLACE": "替换单"}.get(order.origin, "")
 
 
+def _pending_terms(state, o):
+    arrive = state.timers["ARRIVE/" + o.order_id][0]
+    text = f"在途{arrive - state.now}ms 截止余{o.valid_until_ms - state.now}ms"
+    return text + (f" 挂{o.ttl}ms" if o.can_rest else "")
+
+
 def _order(state, order, ref):
     o, now = order, state.now
     side = "买" if o.side > 0 else "卖"
@@ -286,10 +293,7 @@ def _order(state, order, ref):
     if o.filled:
         text += f" 已成{_n(o.filled)}"
     if o.status == "PENDING":
-        arrive = state.timers["ARRIVE/" + o.order_id][0]
-        text += f" 在途{arrive - now}ms 截止余{o.valid_until_ms - now}ms"
-        if o.can_rest:
-            text += f" 挂{o.ttl}ms"
+        text += " " + _pending_terms(state, o)
     elif o.status == "CANCEL_PENDING":
         cancel = state.timers["CANCEL/" + o.order_id][0]
         text += f" 撤单在途{cancel - now}ms"
@@ -323,10 +327,12 @@ def _compact_orders(state, live, refs):
         groups[name] = ids
         side = "买" if first.side > 0 else "卖"
         step = batch[1].limit_px - first.limit_px
+        terms = (_pending_terms(state, first) if first.status == "PENDING"
+                 else f"挂单余{first.accepted_ms + first.ttl - state.now}ms")
         lines.append(
             f"{name}({ids[0]}–{ids[-1]}含首尾) {_use(first)} {first.execution}{side}"
             f"{len(batch)}档各余{_n(first.remaining)}@{_n(first.limit_px)}至{_n(batch[-1].limit_px)}"
-            f"步{_n(step)} 挂单余{first.accepted_ms + first.ttl - state.now}ms 到期撤余"
+            f"步{_n(step)} {terms} 到期撤余"
         )
     return lines, groups
 

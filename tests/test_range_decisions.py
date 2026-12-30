@@ -8,6 +8,7 @@ from fly.decision.context import Frozen
 from fly.decision.prompt import render
 from fly.decision.wire import decode
 from fly.market.model import canonical
+from fly.model import ORDER_WORKSPACE
 from fly.models.gateway import _interpret
 from tests import test_decision_protection as protection
 from tests.test_decision_protocol import reply, raw
@@ -33,6 +34,80 @@ class RangeDecisions(TestCase):
             quotes=(mark(200, "48200"), book(200, "48199", "48201"), *quotes))
         self.cuts = {f.facts["now"] - T: (f, item) for f, item in case.cuts}
         return case.state
+
+    def test_arrival_ties_consume_depth_in_submission_order_only_on_new_policy(self):
+        for policy in (3, 4):
+            for managed in (True, False):
+                for exact in (True, False):
+                    with self.subTest(policy=policy, managed=managed, exact=exact), patch(
+                        "fly.decision.protocol.CURRENT_POSITION_POLICY", policy
+                    ):
+                        b = book(250, "48290", "48291", buy_qty="0.002")
+                        b[2]["bids"].append(["48210", "0.003"])
+                        legs = ([price(n, "0.00090") for n in range(48200, 48300, 10)]
+                                if exact else ladder(lo="48200", hi="48290", count=10, qty="0.009"))
+                        row = manage(reduce=legs) if managed else reply(300, "REDUCE", held=True, legs=legs)
+                        s = self.paper(row, quotes=(b,))
+                        limits = [s.orders[x["order_id"]].limit_px for x in s.fills[1:]]
+                        if policy == 3:
+                            self.assertEqual(limits, [48200, 48290, 48210, 48210])
+                            self.assertEqual(s.account.qty, D("0.00730"))
+                        else:
+                            self.assertEqual(limits, [48200, 48210, 48220])
+                            self.assertEqual(s.account.qty, D("0.008"))
+                            self.assertEqual(s.account.fees, D("0.2594655"))
+
+    def test_attached_targets_preserve_priority_on_both_sides(self):
+        for short in (True, False):
+            with self.subTest(short=short):
+                case = protection.ProtectionContractTests()
+                self.addCleanup(case.doCleanups)
+                if short:
+                    b = book(190, "46999", "47000", sell_qty="0.002")
+                    b[2]["asks"].append(["47080", "0.003"])
+                else:
+                    b = book(190, "48290", "48291", buy_qty="0.002")
+                    b[2]["bids"].append(["48210", "0.003"])
+                targets = dict(lo="47000" if short else "48200", hi="47090" if short else "48290",
+                               count=10, qty="0.010", rest_ttl_ms=5000)
+                plan = dict(protection.PLAN, stop_mark_px="48500" if short else "47500", take_profits=targets)
+                case.paper(reply(10, "OPEN", plan=plan, direction="SHORT" if short else "LONG",
+                                 limit_px="47995" if short else "48005"), strategy="aggressive", quotes=(b,))
+                s = case.state
+                self.assertEqual([s.orders[x["order_id"]].limit_px for x in s.fills[1:]],
+                                 [47090, 47080] if short else [48200, 48210])
+                self.assertEqual(s.account.qty, D("-0.008" if short else "0.008"))
+
+    def test_capacity_rejects_before_expansion_or_mutation(self):
+        tp = dict(lo="49000", hi="51999", count=3000, qty="0.03", rest_ttl_ms=5000)
+        plan = dict(protection.PLAN, risk_usd="90", take_profits=tp)
+        old = [price(49000), price(49100)]
+        group = ladder(count=ORDER_WORKSPACE, hi="49999", qty="0.005")
+        with patch("fly.decision.ranges.expand", side_effect=AssertionError("oversized expansion")):
+            s = self.paper(opening=reply(10, "OPEN", qty="0.03", plan=plan))
+            self.assertEqual(self.results[0]["reason"], "ORDER_CAPACITY")
+            self.assertFalse(s.orders or s.plan)
+            for change in (
+                dict(reduce=dict(group, mode="APPEND")),
+                dict(reduce=dict(group, mode="REPLACE", targets=["o2"])),
+                dict(reduce=dict(group, mode="REPLACE", targets=["o2", "o3"]), add=[price(47900)]),
+            ):
+                s = self.paper(manage(reduce=old), manage(600, stop_mark_px="47600", **change),
+                               reply(950, held=True))
+                self.assertEqual(self.results[2]["reason"], "ORDER_CAPACITY")
+                self.assertEqual([o.limit_px for o in s.live()], [49000, 49100])
+                self.assertEqual(s.plan.stop, 47500)
+                self.assertIn("减少档数", self.cuts[950][1]["messages"][-1]["content"])
+
+    def test_capacity_credits_confirmed_replacements_and_never_blocks_immediate_exit(self):
+        group = ladder(count=ORDER_WORKSPACE, hi="49999", qty="0.005", mode="REPLACE", targets=["g2"])
+        for action in ("REDUCE", "CLOSE"):
+            with self.subTest(action=action):
+                row = reply(950, action, held=True, qty="0.001" if action == "REDUCE" else "0.01")
+                s = self.paper(manage(reduce=ladder()), manage(600, reduce=group), row)
+                self.assertEqual([r["outcome"] for r in self.results], ["APPROVED"] * 4)
+                self.assertEqual(s.account.qty, D("0.009" if action == "REDUCE" else "0"))
+                self.assertEqual(len(s.live()), ORDER_WORKSPACE if action == "REDUCE" else 0)
 
     def test_compact_and_precise_orders_execute_identically(self):
         quotes = (book(470, "49049", "49050"),)

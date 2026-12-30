@@ -6,9 +6,15 @@ from fly.precision import ZERO, decimal
 def _identity(state, order, serial):
     """Do not let similar prices merge separate authorizations."""
     o = order
-    if (o.status != "RESTING" or not o.can_rest or o.filled or o.canceled or o.parent
+    if (not o.can_rest or o.filled or o.canceled or o.parent
             or o.fallback_px is not None or o.order_id in state.receipts
-            or o.plan_id != state.plan.plan_id or o.accepted_ms + o.ttl <= state.now):
+            or o.plan_id != state.plan.plan_id):
+        return None
+    if o.status == "RESTING" and o.accepted_ms + o.ttl > state.now:
+        timing = o.accepted_ms
+    elif o.status == "PENDING" and state.plan.position_policy >= 4:
+        timing = state.timers["ARRIVE/" + o.order_id][0], o.valid_until_ms
+    else:
         return None
     if o.origin == "TP_LADDER":
         # Attached levels each have a distinct generated command ID. They may
@@ -27,7 +33,7 @@ def _identity(state, order, serial):
     else:
         return None
     return (o.decision_id, o.origin, batch, o.action, o.usage, o.side, o.execution, o.add_kind,
-            o.opening, o.complete_entry, o.created_ms, o.accepted_ms, o.ttl, o.remaining)
+            o.opening, o.complete_entry, o.created_ms, timing, o.ttl, o.remaining)
 
 
 def _runs(rows):

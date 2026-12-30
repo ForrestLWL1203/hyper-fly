@@ -76,6 +76,15 @@ class RangeReplayTests(TestCase):
             self.assertEqual(self.snapshot("split"), whole)
         return whole
 
+    def test_tied_arrivals_keep_order_and_rounding_across_checkpoint(self):
+        with patch.dict(SPEC, count=10, qty="0.00501"):
+            self.scenario(adjustment(stop_mark_px="47600"))
+        pending, *_ = self.snapshot("split", 3)
+        self.assertEqual([o.status for o in pending.live()], ["PENDING"] * 10)
+        s, *_ = self.compare(4, 5)
+        self.assertEqual([o.accepted_seq for o in s.live()], list(range(2, 12)))
+        self.assertEqual([o.qty for o in s.live()], [D("0.00051")] + [D("0.00050")] * 9)
+
     def test_group_replacement_persists_exact_legs_and_ignores_redelivery(self):
         self.scenario(adjustment(reduce=NEW))
         pending, *_ = self.snapshot("split", 3)

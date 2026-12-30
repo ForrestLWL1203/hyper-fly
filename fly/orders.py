@@ -61,7 +61,7 @@ class Plan:
     @property
     def single_entry(self):
         # v1 paces increases, v2 reconciles immediate reductions, v3 keeps
-        # one entry intent. Use the existing field for older dashboard readers.
+        # one entry intent, v4 preserves submission order on tied arrivals.
         return self.position_policy >= 3
 
     @property

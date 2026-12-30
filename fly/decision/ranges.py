@@ -1,6 +1,7 @@
 """Bind optional range instructions once to the exact orders in a frozen paper cut."""
 
-from fly.model import check
+from fly.execution_plan import check_capacity
+from fly.model import check, supports_policy
 from fly.precision import decimal
 from .range_legs import expand, validate_spec
 
@@ -12,7 +13,7 @@ VERSION = 1
 
 def capability(p, actions, *, held, resting):
     if not (VERSION and p.get("strategy") and p.get("execution_plan") == 1
-            and p.get("position_policy") in (2, 3) and p.get("order_plan") and resting):
+            and supports_policy(p, 2) and p.get("order_plan") and resting):
         return None
     kinds = []
     if "OPEN" in actions:
@@ -28,7 +29,7 @@ def capability(p, actions, *, held, resting):
 def offered(p):
     """Only the capability recorded at issue time can be used or advertised."""
     if (p.get("strategy") and p.get("execution_plan") == 1 and p.get("order_plan") == 1
-            and p.get("position_policy") in (2, 3)):
+            and supports_policy(p, 2)):
         return p.get("range_plan")
     return None
 
@@ -92,7 +93,7 @@ def bind_ranges(data, f, state):
         groups.append((data["plan"], "take_profits", "TP"))
     elif action in ("ADD", "REDUCE"):
         groups.append((data, "legs", action))
-    notes = []
+    pending = []
     for owner, field, kind in groups:
         spec = owner.get(field)
         if not isinstance(spec, dict):
@@ -103,7 +104,12 @@ def bind_ranges(data, f, state):
         else:
             long = decimal(f["protocol"]["position"]) > 0
             mode, targets = _targets(spec, kind, f, state, data)
-        buy = long if kind == "ADD" else not long
+        pending.append((owner, field, kind, mode, targets, long if kind == "ADD" else not long))
+    if "order_workspace" in f["protocol"]:
+        check_capacity(state, data, refs=f["protocol"]["cancel"])
+    notes = []
+    for owner, field, kind, mode, targets, buy in pending:
+        spec = owner[field]
         owner[field] = expand(spec, is_buy=buy, sz_decimals=f["protocol"]["sz_decimals"],
                               attached=kind == "TP")
         notes.append(dict(spec, v=1, kind=kind, mode=mode, targets=targets,

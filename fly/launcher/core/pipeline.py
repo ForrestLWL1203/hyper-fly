@@ -58,18 +58,26 @@ def execute(cfg, phase, step, emit):
                         publication.staged[unit] = release.stage(ex, cfg, unit, emit, source=source)
             try:
                 with step("activate"):
-                    for unit in publication.units:
-                        publication.activate(unit)
+                    publication.preflight()
+                    publication.activate(publication.units[0])
                 if "dashboard" in publication.units and cfg.mode == "vps":
                     from . import domain
 
                     with step("domain"):
                         emit(domain.apply(ex, cfg))
+                if cfg.scope == "all":
+                    with step("activate_runtime"):
+                        # Publish and remember the working reader and its route
+                        # before disturbing the engine that protects open positions.
+                        publication.commit_dashboard()
+                        targets.save(cfg)
+                        publication.activate("runtime")
             except Exception:
                 publication.rollback()
                 raise
             with step("save"):
-                targets.save(cfg)
+                if cfg.scope != "all":
+                    targets.save(cfg)
                 for unit in publication.units:
                     try:
                         if not release.prune(ex, cfg, unit, publication.previous[unit]):
@@ -108,10 +116,12 @@ class Job:
                 steps["dashboard"] = "构建并预检 Dashboard"
             if cfg.scope != "dashboard":
                 steps["runtime"] = "打包并预检模拟引擎"
-            steps["activate"] = "切换版本并检查服务"
+            steps["activate"] = "切换并检查 Dashboard" if cfg.scope == "all" else "切换版本并检查服务"
             if cfg.mode == "vps" and cfg.scope != "runtime":
                 steps["domain"] = "核对域名与 HTTPS"
-            steps["save"] = "保存目标并清理旧版"
+            if cfg.scope == "all":
+                steps["activate_runtime"] = "切换并检查模拟引擎"
+            steps["save"] = "清理旧版" if cfg.scope == "all" else "保存目标并清理旧版"
         self.add("begin", steps=[dict(id=k, title=v) for k, v in steps.items()])
 
     def add(self, kind, **data):

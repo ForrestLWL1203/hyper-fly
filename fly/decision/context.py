@@ -311,6 +311,7 @@ def freeze(
                 "RANGE_PRICE_COLLISION": "区间内有效报价不足或舍入重价",
                 "RANGE_SIZE": "总量不足以按最小单位分档",
                 "RANGE_TOO_LARGE": "展开超出消息容量",
+                "ORDER_CAPACITY": "委托总量超出处理容量，减少档数",
             }.get(reason, reason)
             label = "回复" if action == "REPLY" else action
             view["changes"].append(f"{label}提交前被拒({why})" + (f"×{count}" if count > 1 else ""))

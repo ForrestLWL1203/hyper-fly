@@ -4,7 +4,7 @@ from copy import copy, deepcopy
 from dataclasses import replace
 
 from . import managed, matching
-from .model import check, integer
+from .model import ORDER_WORKSPACE, check, integer
 from .orders import build_orders
 from .precision import ZERO, decimal, quantize_perp_price, quantize_size
 
@@ -21,6 +21,43 @@ def restore_room(s):
 
 def _targets(p):
     return [*p.get("cancel", []), *(leg["order_id"] for leg in p.get("replace", []))]
+
+
+def check_capacity(s, p, *, refs=None):
+    """Bound the whole working set before expansion and before committing a command."""
+    def width(group):
+        return group["count"] if isinstance(group, dict) else len(group)
+
+    action = p["action"]
+    if action == "MANAGE":
+        count = sum(width(p.get(key, ())) for key in ("add", "reduce", "replace"))
+        if count == 1 and p.get("reduce") and p["reduce"][0]["execution"] == "IOC":
+            return
+    elif action in ("OPEN", "ADD", "REDUCE", "CLOSE"):
+        legs = p.get("legs", (p,))
+        count = width(legs)
+        if action in ("REDUCE", "CLOSE") and count == 1 and legs[0].get("execution") == "IOC":
+            return  # A single immediate exit must work even at capacity.
+        if action == "OPEN":
+            plan = p["plan"]
+            count += width(plan.get("take_profits", ())) + int("take_profit" in plan)
+    else:
+        return
+    if not count:
+        return  # Cancel, tighten protection or adjust a defensive trigger.
+    check(count <= ORDER_WORKSPACE, "ORDER_CAPACITY")
+    # MANAGE installs new orders only after its explicit cancels are confirmed.
+    targets = {refs.get(k) if refs is not None else k for k in _targets(p)}
+    live = s.live()
+    count += sum(o.order_id not in targets for o in live)
+    if s.plan:
+        entering = any(o.primary_entry(s.plan) for o in live)
+        for t in s.plan.ladder or ():
+            if t.get("due") or (entering and t.get("allocated", ZERO) < decimal(t["qty"])):
+                count += 1
+        if s.plan.tp and not any(o.origin == "TP" for o in live):
+            count += 1
+    check(count <= ORDER_WORKSPACE, "ORDER_CAPACITY")
 
 
 def increases(p, state):
@@ -243,6 +280,8 @@ def activate(r, cid):
         # new orders require the original inventory, including its cost basis.
         if p.get("add") or p.get("reduce"):
             check(len(s.fills) == pending["filled"], "FILL_DURING_CANCEL")
+        if s.plan.position_policy >= 4:
+            check_capacity(s, p)
         staged, plan = _candidate(r, p, preview=False)
         plan.adjustment = None
         _install(r, staged, plan, cid)

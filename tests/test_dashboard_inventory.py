@@ -4,9 +4,14 @@ from decimal import Decimal as D
 from unittest import TestCase
 
 from fly.dashboard.inventory import Inventory
-from tests import test_dashboard_api
-from tests.market.test_paper import T, book, stream, trade
+from fly.dashboard.positions import project
+from fly.strategies import payload
+from tests import test_dashboard_api, test_decision_protocol
+from tests.market.test_paper import T, book, mark, stream, trade
+from tests.market.test_wake import clock
 from tests.test_controls import send
+from tests.test_decision_protection import PLAN
+from tests.test_decision_protocol import reply
 from tests.test_managed_protection import enter, flat, market
 
 
@@ -98,6 +103,52 @@ class PairedInventory(TestCase):
         self.assertEqual((summary["opens"], summary["pending"]), (1, 1))
         (attached,) = detail["orders"]
         self.assertEqual((attached["action"], attached["cancelable"]), ("TP", True))
+
+
+class EntryAttribution(TestCase):
+    paper = test_decision_protocol.ProtocolTests.paper
+
+    def setUp(self):
+        test_decision_protocol.ProtocolTests.setUp(self)
+        self.init = dict(kind="Init", payload=payload("conservative"))
+
+    def test_attached_targets_and_initial_stop_follow_filled_open_after_requote(self):
+        single = dict(take_profit=dict(limit_px="48500", rest_ttl_ms=90000))
+        exact = dict(take_profits=[
+            dict(limit_px=px, qty="0.005", rest_ttl_ms=90000) for px in ("48500", "48600")
+        ])
+        interval = dict(take_profits=dict(lo="48500", hi="48600", qty="0.009", count=3, rest_ttl_ms=90000))
+        fallback = dict(
+            execution="ALO", limit_px="47998", rest_ttl_ms=100,
+            on_expiry=dict(action="IOC_REMAINDER", limit_px="48005", until_ms=T + 10000),
+        )
+        for targets, options in ((single, {}), (exact, fallback), (interval, {})):
+            with self.subTest(targets=targets):
+                depth = book(0)
+                depth[2]["asks"].append(["49000", "1"])
+                result = self.paper(
+                    mark(0), depth,
+                    (1100, "trade", dict(tid="high", px="48501", side="BUY", qty="0.01")),
+                    clock(1400),
+                    replies=[
+                        reply(10, "OPEN", plan=PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
+                        reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
+                        reply(500, "OPEN", plan=dict(PLAN, **targets), replaces_order_id="o1", **options),
+                    ],
+                )
+                pid, cancellation, entry = (d["command_id"] for d in result["decisions"])
+                state = self.state
+                self.assertEqual(state.orders[state.fills[0]["order_id"]].origin,
+                                 "EXPIRY" if options else "REPLACE")
+                detail = inventory(state).detail(pid, state)
+                self.assertEqual([(f["action"], f["decisionId"]) for f in detail["fills"]],
+                                 [("TP", entry), ("OPEN", entry)])
+                _, (row,) = project(state, self.records, {1: state.config.leverage})
+                self.assertEqual(row["id"], pid)
+                self.assertEqual(row["orders"][-1]["decisionId"], pid)
+                self.assertEqual(row["events"][-1]["decisionId"], cancellation)
+                self.assertEqual({o["decisionId"] for o in row["orders"][:-1]}, {entry})
+                self.assertEqual({e["decisionId"] for e in row["events"][:-1]}, {entry})
 
 
 class InventoryIndex(TestCase):

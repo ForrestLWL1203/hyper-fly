@@ -3,7 +3,7 @@
 from decimal import localcontext
 
 from fly.market.model import canonical
-from fly.model import check, integer
+from fly.model import MODEL_REQUEST_BYTES, check, integer
 from fly.precision import CONTEXT, lot, positive, quantize_perp_price
 
 from .legs import _price, _size
@@ -12,7 +12,7 @@ from .legs import _price, _size
 _FIELDS = {"lo", "hi", "qty", "count", "rest_ttl_ms"}
 # Match the model gateway's input byte budget without importing the gateway
 # (which itself depends on the decision protocol). This is per expansion.
-_MAX_BYTES = 256 * 1024
+_MAX_BYTES = MODEL_REQUEST_BYTES
 
 
 def validate_spec(spec, *, attached=False) -> None:

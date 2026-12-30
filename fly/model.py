@@ -7,6 +7,13 @@ from decimal import Decimal, localcontext
 from .precision import CONTEXT, ZERO, decimal, lot, positive
 from .strategies import STRATEGIES
 
+# Commands retain their admission and matching semantics during journal replay.
+CURRENT_POSITION_POLICY = 4
+MODEL_REQUEST_BYTES = 256 * 1024
+# Keep half the model envelope for facts/history and allow 512 bytes per
+# uncompressed working order, including its references and pending receipt.
+ORDER_WORKSPACE = MODEL_REQUEST_BYTES // 2 // 512
+
 # Only these fields may change when the operator replaces a flat trader.
 # Fees, starting capital, venue limits and latency belong to the same account.
 STRATEGY_FIELDS = (
@@ -24,6 +31,12 @@ STRATEGY_FIELDS = (
 RISK_PROFILE_FIELDS = (
     "strategy", "first_multiple", "exposure_target", "exposure_hard", "risk_target"
 )
+
+
+def supports_policy(fields, since=1):
+    """Frozen model frames and exact commands may predate a policy feature."""
+    version = fields.get("position_policy")
+    return type(version) is int and since <= version <= CURRENT_POSITION_POLICY
 
 
 def check(ok, code):
@@ -171,7 +184,7 @@ def validate_command(p):
         integer(p[name])
     action = p["action"]
     if "position_policy" in p:
-        check(type(p["position_policy"]) is int and p["position_policy"] in (1, 2, 3), "INVALID_POSITION_POLICY")
+        check(supports_policy(p), "INVALID_POSITION_POLICY")
     if action == "MANAGE":
         keys(p, base + " plan_id", MANAGEMENT_FIELDS + " position_policy")
         validate_management(p)
@@ -208,7 +221,7 @@ def validate_command(p):
         if "complete_entry" in p:
             check(p["complete_entry"] is True, "INVALID_ENTRY_POLICY")
             opt += " complete_entry"
-        if p.get("position_policy") == 3:
+        if supports_policy(p, 3):
             check(p.get("complete_entry"), "INVALID_ENTRY_POLICY")
             check("legs" not in p or (isinstance(p["legs"], list) and len(p["legs"]) == 1),
                   "SINGLE_ENTRY_REQUIRED")

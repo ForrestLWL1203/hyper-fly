@@ -729,7 +729,7 @@ class LiveSession(Session):
             request = self.scheduler.observe(
                 state, records, group.hits, conditions=group.conditions, external=external
             )
-            if (not request and self.scheduler.orders.reduction_due_ms is not None
+            if (not request and self.scheduler.fill_review_pending
                     and self.log.get("result", {}).get("reason") == "STALE_REQUEST"):
                 # The expired response cannot execute. Let the receipt window
                 # take a fresh snapshot instead of retrying on every fragment.

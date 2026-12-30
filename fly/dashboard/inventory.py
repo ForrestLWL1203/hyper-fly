@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections import defaultdict
 
 from fly.precision import ZERO
-from .positions import TP_ORIGINS, _average, _decision, _fill, _round, valuation
+from .positions import TP_ORIGINS, _average, _entry_decision, _fill, _round, valuation
 
 SIZE = 8
 _FIELDS = "id symbol side leverage status qty entry price notional pnl opened closed stop tp".split()
@@ -45,9 +45,9 @@ def _order(o, exiting):
     )
 
 
-def _execution(order, rows):
+def _execution(order, rows, entry_id):
     px, _, qty = _average([(f["px"], f["qty"]) for f in rows])
-    event = _fill(order, rows[-1])
+    event = _fill(order, rows[-1], entry_id)
     fee = sum(f["fee"] for f in rows)
     return dict(
         id=order.order_id,
@@ -60,7 +60,7 @@ def _execution(order, rows):
         role="Maker+Taker" if len({f["role"] for f in rows}) > 1 else event["role"],
         fee=fee,
         pnl=sum(f["realized"] for f in rows) - fee,
-        decisionId=_decision(order),
+        decisionId=event["decisionId"],
         cancelled=bool(order.canceled),
     )
 
@@ -174,7 +174,8 @@ class Inventory:
         for f in fills:
             grouped[f["order_id"]].append(f)
         exiting = self.rows[pid]["status"] == "exiting"
-        executions = [_execution(state.orders[oid], details) for oid, details in grouped.items()]
+        entry_id = _entry_decision(state, fills)
+        executions = [_execution(state.orders[oid], details, entry_id) for oid, details in grouped.items()]
         return dict(
             orders=[_order(o, exiting) for o in reversed(live)],
             fills=sorted(executions, key=lambda f: f["at"], reverse=True),

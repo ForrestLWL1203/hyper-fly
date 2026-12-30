@@ -9,6 +9,7 @@ from fly.decision.context import Frozen
 from fly.decision.ledger import order_refs, project
 from fly.decision.prompt import render
 from fly.market.model import canonical
+from fly.model import ORDER_WORKSPACE
 from fly.review.brief import _trace
 from fly.store import _pack, _unpack
 from tests import test_decision_order_plan as plans
@@ -42,6 +43,37 @@ def sweep(s, px, qty, side):
 
 
 class CompactOrderTests(TestCase):
+    def test_exact_command_cannot_bypass_engine_preflight_or_cancel_existing_orders(self):
+        s, _ = enter(flat(), qty="0.03")
+        levels = [dict(row, execution="GTC", qty="0.0001") for row in targets(ORDER_WORKSPACE + 1)]
+        s, _ = request(s, "MANAGE", plan_id=s.plan.plan_id, position_policy=4, reduce=levels[:1])
+        old, = s.live()
+        for change in (dict(reduce=levels[1:]), dict(cancel=[old.order_id], reduce=levels)):
+            s, rows = request(s, "MANAGE", plan_id=s.plan.plan_id, stop_mark_px="99500", **change)
+            self.assertEqual(rows[-1]["reason"], "ORDER_CAPACITY")
+            self.assertEqual(s.plan.stop, 99000)
+            self.assertIsNone(s.plan.adjustment)
+            self.assertEqual(s.live(), [old])
+
+    def test_pending_targets_report_arrival_and_deadline_without_claiming_acceptance(self):
+        plan = dict(risk_usd="100", stop_mark_px="99000", allow_adverse_add=True,
+                    max_added_qty="0.05", take_profits=targets(17))
+        s, _ = request(flat(order_latency_ms=100), "OPEN", qty="0.03", direction="LONG",
+                       plan=plan, execution="IOC", limit_px="100000", position_policy=4, complete_entry=True)
+        s, rows = send(s, "Clock", {}, 100)
+        view = project(s, rows, compact=True)
+        self.assertEqual(view["order_groups"], {"g2": [f"o{i}" for i in range(2, 19)]})
+        self.assertIn("17档各余0.001@101000至101160步10 在途100ms 截止余5000ms 挂4900ms", view["lines"][1])
+        self.assertEqual(project(_unpack(_pack(s)), rows, compact=True), view)
+        old = replace(s, plan=replace(s.plan, position_policy=3))
+        self.assertNotIn("order_groups", project(old, rows, compact=True))
+        s.live()[0].valid_until_ms -= 1
+        s.timers["ARRIVE/" + s.live()[-1].order_id] = (s.now + 110, 4, s.live()[-1].order_id, "ARRIVE")
+        view = project(s, rows, compact=True)
+        self.assertEqual(view["order_groups"], {"g3": [f"o{i}" for i in range(3, 18)]})
+        self.assertIn("截止余4999ms", view["lines"][1])
+        self.assertIn("在途110ms", view["lines"][3])
+
     def test_regular_both_sides_roundtrip_and_checkpoint(self):
         for short in (False, True):
             with self.subTest(short=short):

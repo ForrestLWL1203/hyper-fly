@@ -28,6 +28,8 @@ class ReductionAttentionTests(TestCase):
                        for i in range(10)]
             p.answer(10, "OPEN", plan=dict(PLAN, take_profits=targets))
             p.advance(111)
+            self.assertEqual(len(p.worker.requests), 1)
+            p.advance(211)
         else:
             p.open()
         return p
@@ -89,8 +91,8 @@ class ReductionAttentionTests(TestCase):
     def test_ten_targets_show_only_live_remainder_and_capacity_after_reduction(self):
         p = self.paper(ladder=True)
         self.assertEqual(len(p.db.state.live()), 10)
-        p.answer(120, "REDUCE", qty="0.0025")
-        p.advance(1221)
+        p.answer(220, "REDUCE", qty="0.0025")
+        p.advance(1321)
         self.check_result(p, "0.0025")
         self.assertIn("可挂减仓0.0005", p.prompt())
         self.assertIn("标记止损47500", p.prompt())

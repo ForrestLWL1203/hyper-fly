@@ -43,17 +43,25 @@ def _source(o):
     return "程序" if o.origin in ("GUARD", "EXPIRY") or o.origin in TP_ORIGINS else "AI"
 
 
-def _decision(o):
+def _entry_decision(state, fills):
+    # Requoting a wholly unfilled OPEN preserves plan_id but can change its
+    # protection and targets. An expiry IOC inherits its parent's decision_id.
+    if fills:
+        first = state.orders[fills[0]["order_id"]]
+        if first.action == "OPEN":
+            return first.decision_id
+    return None
+
+
+def _decision(o, entry_id):
     if o.origin == "GUARD" and o.usage != "DEFENSIVE_TRIM":
         return None
-    # An attached TP comes from the entry plan. An expiry IOC keeps the
-    # parent decision_id, even though the child has its own command_id.
     if o.origin in TP_ORIGINS:
-        return o.plan_id
+        return entry_id
     return o.decision_id
 
 
-def _order(o):
+def _order(o, entry_id):
     return dict(
         id=o.order_id,
         action="TP" if o.origin in TP_ORIGINS else o.action,
@@ -64,7 +72,7 @@ def _order(o):
         status="部分撤单" if o.filled and o.canceled else _STATUS[o.status],
         active=o.active,
         execution=o.execution,
-        decisionId=_decision(o),
+        decisionId=_decision(o, entry_id),
         source=_source(o),
         reason=_reason(o.reason),
     )
@@ -89,7 +97,7 @@ def _event(rec, action, note, *, source="程序", price=None, qty=None, decision
     )
 
 
-def _fill(o, rec):
+def _fill(o, rec, entry_id):
     action, note = o.action, ""
     if o.origin in TP_ORIGINS:
         action, note = "TP", "预设止盈成交"
@@ -114,14 +122,14 @@ def _fill(o, rec):
         source=_source(o),
         price=rec["px"],
         qty=rec["qty"],
-        decision=_decision(o),
+        decision=_decision(o, entry_id),
         role=rec["role"].title(),
         fee=rec["fee"],
         pnl=rec["realized"] - rec["fee"],
     )
 
 
-def _timeline(s, records):
+def _timeline(s, records, entries):
     """Keep each fill separately and preserve the journal order for equal timestamps."""
     cancels = defaultdict(list)
     for key, raw in s.identities.items():
@@ -142,7 +150,8 @@ def _timeline(s, records):
         if kind == "REJECTED":
             rejected.add(rec.get("command_id"))
         elif kind == "FILL":
-            result[rec["plan_id"]].append(_fill(s.orders[rec["order_id"]], rec))
+            pid = rec["plan_id"]
+            result[pid].append(_fill(s.orders[rec["order_id"]], rec, entries.get(pid)))
         elif kind == "ORDER_END" and rec["canceled"]:
             o = s.orders[rec["order_id"]]
             manual = rec["reason"] in ("MANUAL", "MANUAL_CANCEL")
@@ -156,7 +165,7 @@ def _timeline(s, records):
                     source="AI" if asked else "手动" if manual else "程序",
                     qty=rec["canceled"],
                     price=o.limit_px,
-                    decision=by if asked else None if manual else _decision(o),
+                    decision=by if asked else None if manual else _decision(o, entries.get(o.plan_id)),
                 )
             )
         elif kind == "FUNDING" and rec["amount"] and rec.get("plan_id"):
@@ -192,7 +201,7 @@ def _timeline(s, records):
                     "PROTECT",
                     "首笔成交，保护生效",
                     price=rec["stop"],
-                    decision=rec["plan_id"],
+                    decision=entries.get(rec["plan_id"]),
                 )
             )
         elif kind in ("STOP_TRIGGERED", "LIQUIDATION_TRIGGERED"):
@@ -217,6 +226,7 @@ def _average(rows):
 
 def _round(s, orders, fills, funding, events, closed, leverage, mark, equity):
     pid = orders[0].plan_id
+    entry_id = _entry_decision(s, fills)
     plan = s.plan if s.plan and s.plan.plan_id == pid else None
     active = [o for o in orders if o.active]
     entries = [(f["px"], f["qty"]) for f in fills if not s.orders[f["order_id"]].reduce_only]
@@ -286,7 +296,7 @@ def _round(s, orders, fills, funding, events, closed, leverage, mark, equity):
         opened=fills[0]["time_ms"] if fills else orders[0].created_ms,
         closed=ended,
         reason=reason,
-        orders=[_order(o) for o in reversed(orders)],
+        orders=[_order(o, entry_id) for o in reversed(orders)],
         events=list(reversed(events)),
     )
 
@@ -312,11 +322,12 @@ def project(s, records, leverages, *, mark_valid=True):
     mark, equity, available, unrealized = valuation(s, active, mark_valid)
     orders, fills = defaultdict(list), defaultdict(list)
     funding = defaultdict(lambda: ZERO)
-    by_plan = _timeline(s, records)
     for o in s.orders.values():
         orders[o.plan_id].append(o)
     for f in s.fills:
         fills[f["plan_id"]].append(f)
+    entries = {pid: _entry_decision(s, rows) for pid, rows in fills.items()}
+    by_plan = _timeline(s, records, entries)
     for payment in s.funding:
         funding[payment["plan_id"]] += payment["amount"]
     closed = {r["plan_id"]: r for r in s.rounds}

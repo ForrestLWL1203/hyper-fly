@@ -30,6 +30,7 @@ class ExecutionViews(TestCase):
         self.index = DecisionIndex()
 
     def manage(self, **fields):
+        self.pair.pulse(T + 211)  # Include attached target receipts in the entry review.
         item = self.right.worker.requests[-1]
         data = dict(
             id=item["id"], action="MANAGE", why="核对调仓", next_min=5, ttl_ms=5000,
@@ -37,8 +38,8 @@ class ExecutionViews(TestCase):
         )
         cid = "d-" + item["snapshot_hash"]
         self.right.worker.ready = Completion(cid, "CANDIDATE", raw(data))
-        self.pair.pulse(T + 120)
-        self.pair.pulse(T + 121)
+        self.pair.pulse(T + 220)
+        self.pair.pulse(T + 221)
         return cid
 
     def report(self):
@@ -95,7 +96,7 @@ class ExecutionViews(TestCase):
                             take_profits=[target(48500), target(48600)]))
         cid = self.manage(add=[limit(47900, "0.001"), limit(47850, "0.001")],
                           reduce=[limit(48900)], stop_mark_px="47700")
-        self.pair.pulse(T + 231)
+        self.pair.pulse(T + 331)
         row, stats, detail = self.current()
         self.assertEqual((row["tp"], row["stop"], stats["pending"]), (48500, 47700, 5))
         self.assertCountEqual([o["action"] for o in detail["orders"]], ["TP"] * 2 + ["ADD"] * 2 + ["REDUCE"])
@@ -106,10 +107,10 @@ class ExecutionViews(TestCase):
         self.assertEqual(self.report()["decisions"]["add_requested"], 1)
         self.assertEqual(window(self.right.store, preview=True)["uses"][-1]["status"], "UNFILLED")
         for event in stream(
-            book(240, "47840", "47902"), trade(250, "two-levels", "0.002", px="47849")
+            book(340, "47840", "47902"), trade(350, "two-levels", "0.002", px="47849")
         ):
             self.pair.add(event)
-        self.pair.pulse(T + 260)
+        self.pair.pulse(T + 360)
         brief = window(self.right.store, preview=True)
         self.assertEqual(brief["uses"][-1]["status"], "PARTIAL")
         self.assertEqual(D(brief["uses"][-1]["filled_btc"]), D(".002"))
@@ -140,9 +141,9 @@ class ExecutionViews(TestCase):
         self.refresh()
         self.assertTrue(self.index.detail(cid)["success"])
         self.assertEqual(window(self.right.store, preview=True)["uses"][-1]["status"], "PENDING")
-        for event in stream(gap(130, "book")):
+        for event in stream(gap(230, "book")):
             self.pair.add(event)
-        self.pair.pulse(T + 151)
+        self.pair.pulse(T + 251)
         page = self.refresh()
         self.assertFalse(self.index.detail(cid)["success"])
         self.assertIn("调仓未完成", self.index.detail(cid)["result"])

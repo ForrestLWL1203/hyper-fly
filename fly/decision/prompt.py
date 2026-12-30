@@ -5,7 +5,7 @@ from pathlib import Path
 from fly.add_guard import FRACTION, WINDOW_MS
 from fly.market.model import canonical, digest
 from fly.market.reviews import WATCH_METRICS
-from fly.model import check, integer
+from fly.model import check, integer, supports_policy
 from .ranges import offered
 from .wire import BASIS_PERIODS
 
@@ -106,8 +106,8 @@ def _contract(f):
     # Frozen requests before this revision retain their original instructions.
     plan = p.get("order_plan") == 1
     gtc = protected and p.get("execution_plan") == 1
-    flexible = p.get("position_policy") in (2, 3)
-    single = plan and gtc and p.get("position_policy") == 3
+    flexible = supports_policy(p, 2)
+    single = plan and gtc and supports_policy(p, 3)
     ranges = offered(p)
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
@@ -185,7 +185,7 @@ def _contract(f):
                 if p.get("restore_room"):
                     spec += (f"。有新依据可随add给restore_qty重新授权已减量≤{p['restore_room']}BTC且≤本次新增量，"
                              "不重置逆势次数、亏损或费用")
-                    if p.get("position_policy") in (1, 2, 3):
+                    if supports_policy(p):
                         spec += "。减仓后可据新盘口重新加仓，说明哪些证据改变了减仓判断，单次反弹不足为据"
             else:
                 spec += "。禁增仓及改增仓单"
@@ -239,7 +239,7 @@ def _contract(f):
                 + "/".join(BASIS_PERIODS)
                 + ")、horizon_min(自首笔成交起预计持有分钟，正整数)。有据则填，未知省略，不影响唤醒"
             )
-        if p.get("position_policy") in (1, 2, 3):
+        if supports_policy(p):
             opening += ("。OPEN仅一笔首仓，实成后加仓用ADD。逆势增量" if single else "。首成档外的逆势增量")
             opening += (f"含待成，滚动{WINDOW_MS // 60000}分钟≤"
                         f"扣除同期逆势增量后的实仓×{FRACTION:.0%}，成交前复核")
@@ -252,7 +252,7 @@ def _contract(f):
         if f["held"]:
             parts.append("逆势用why说明新增证据，比较均价改善、费用及止损增损。小波动或重复信号不足，可用watch只唤醒。"
                          "逆向放量或深度骤降先评估撤单或退出")
-    elif p.get("position_policy") in (1, 2, 3) and ("OPEN" in actions or p.get("can_increase")):
+    elif supports_policy(p) and ("OPEN" in actions or p.get("can_increase")):
         watch = "可用watch只唤醒" if flexible else "通常只预挂最近1~2档，远端用watch只唤醒"
         parts.append(
             "逆势须有独立新证据，why简述。对比均价改善、费用和止损净损失增量，改善微弱勿堆仓。"
@@ -293,7 +293,7 @@ def _contract(f):
     if protected and ("PROTECT" in actions or "ADD" in actions):
         parts.append("收紧时多头须高于原保护且低于现标记，空头相反，可越成本锁利")
     if "REDUCE" in actions:
-        if p.get("position_policy") in (1, 2, 3):
+        if supports_policy(p):
             parts.append("立即减仓先撤全部增仓及补单，不得同时增仓。被动止盈每次成交也撤增仓，再加须重新决策")
         if single:
             parts.append("REDUCE总量<绝对仓位，浮亏也可。即使挂满，非替换纯IOC单笔或整批可立即减，"
@@ -352,6 +352,8 @@ def _contract(f):
             parts.append(ladder)
     if ranges:
         parts.append(_range_contract(f, ranges["kinds"]))
+    if p.get("order_workspace") and any(a in actions for a in ("OPEN", "ADD", "REDUCE", "MANAGE")):
+        parts.append(f"含首仓、保留委托和预设止盈，展开后合计≤{p['order_workspace']}笔，单笔IOC减平不受限")
     for short, old in p["replacements"].items():
         side = "买" if old["side"] > 0 else "卖"
         change = f"改单用单笔{'/'.join(old['actions'])}附replaces_order_id={short} {side}≤{old['qty']}BTC"
@@ -471,7 +473,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
             {"strategy": f["protocol"]["strategy"]} if f.get("protocol", {}).get("strategy") else {}
         ),
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
-        **({"single_entry": True} if f.get("protocol", {}).get("position_policy") == 3 else {}),
+        **({"single_entry": True} if supports_policy(f.get("protocol", {}), 3) else {}),
         **({"range_plan": ranges} if (ranges := offered(f.get("protocol", {}))) else {}),
         **({"defensive_trim": 1} if f.get("protocol", {}).get("defensive_trim") == 1 else {}),
         as_of=f["utc"],

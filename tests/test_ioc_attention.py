@@ -47,6 +47,9 @@ class IocAttentionTests(TestCase):
             plan["take_profit"] = dict(limit_px="48400", rest_ttl_ms=600000)
         self.answer(10, "OPEN", plan=plan)
         self.advance(111)
+        if tp:
+            self.assertEqual(len(self.worker.requests), 1)
+            self.advance(211)
         self.assertEqual(len(self.worker.requests), 2)
 
     def prompt(self):
@@ -58,23 +61,23 @@ class IocAttentionTests(TestCase):
 
     def test_partial_close_rechecks_actual_remaining_and_cancelled_tp_once(self):
         self.open(tp=True)
-        self.answer(120, "CLOSE", plan_state="invalid")
-        self.quote(200, 47995, "0.003")
-        self.advance(220)
+        self.answer(220, "CLOSE", plan_state="invalid")
+        self.quote(300, 47995, "0.003")
+        self.advance(320)
         self.assertEqual(len(self.worker.requests), 2)
-        self.advance(221)
+        self.advance(321)
         self.assertEqual(len(self.worker.requests), 3)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["EXIT_INCOMPLETE"])
         for fact in ("平仓IOC实成0.003/0.01000BTC", "余量已撤", "多0.007 BTC",
                      "标记止损47500", "止盈已撤", "不自动补单"):
             self.assertIn(fact, self.prompt())
-        self.answer(230, "WAIT")
-        self.quote(300)
+        self.answer(330, "WAIT")
+        self.quote(400)
         self.assertEqual(self.db.state.account.qty, D("0.007"))
         self.assertFalse(self.db.state.live())
         self.assertEqual(len(self.worker.requests), 3)
-        self.assertEqual(self.actor.scheduler.next_due_ms, T + 900230)
-        self.finish(310)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 900330)
+        self.finish(410)
 
     def test_fully_filled_exit_does_not_invite_a_new_trade(self):
         self.open()

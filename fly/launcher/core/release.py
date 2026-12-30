@@ -131,6 +131,25 @@ def current(ex, cfg, unit):
     return result
 
 
+def _policy(ex, cfg, unit, rel):
+    """Read the package's supported journal format, not its Git revision.
+
+    Releases preceding the explicit marker are upgrade sources only. Some of
+    them can decode a new checkpoint but cannot replay its command history.
+    """
+    if not rel:
+        return 0
+    probe = "from fly import model; print(getattr(model, 'CURRENT_POSITION_POLICY', 0))"
+    result = check(
+        ex,
+        f"cd {cfg.app_dir}/{unit}/{rel} && .venv/bin/python -EsSB -c {_q(probe)}",
+        f"无法核验 {unit} 账本版本",
+    )
+    if not re.fullmatch(r"[0-9]{1,6}", result):
+        raise ValueError(f"{unit} 账本版本无效")
+    return int(result)
+
+
 def _export_git(ex, unit, source, folder):
     """Build the checked-out revision on the target using its own bundle allowlist."""
     root, sha = source
@@ -323,6 +342,9 @@ class Publication:
         self.changed = []
         self.was_active = {}
         self.old_cfg = cfg
+        self.incompatible_dashboard = False
+        self.policy_change = False
+        self.runtime_started = False
 
     def inspect(self):
         states = self.svc.status()
@@ -344,6 +366,37 @@ class Publication:
                     raise ValueError("旧版 Dashboard 端口无效")
                 self.old_cfg = replace(self.cfg, port=int(value))
 
+    def preflight(self):
+        """Check both sides under the deployment lock before stopping a service."""
+        versions = {}
+        for unit in ("dashboard", "runtime"):
+            rel = current(self.ex, self.cfg, unit)
+            if unit in self.previous and self.previous[unit] != rel:
+                raise ValueError("发布期间目标版本已变动，请重新检查")
+            versions[unit] = _policy(self.ex, self.cfg, unit, rel)
+        installed = versions["runtime"]
+        self.incompatible_dashboard = bool(
+            self.previous.get("dashboard") and versions["dashboard"] < installed
+        )
+        for unit in self.units:
+            versions[unit] = _policy(self.ex, self.cfg, unit, self.staged[unit])
+            if not versions[unit]:
+                raise ValueError(f"{unit} 未声明账本版本，不能安全发布")
+        if versions["runtime"] < installed:
+            raise ValueError("旧引擎无法回放新版账本，已阻止降级")
+        if versions["dashboard"] < versions["runtime"]:
+            raise ValueError("请先升级 Dashboard 或完整发布，当前页面不支持目标引擎的账本")
+        self.policy_change = versions["runtime"] > installed
+
+    def commit_dashboard(self):
+        # Domain configuration and PORT now refer to this version. Keep the
+        # compatible reader even if engine activation subsequently fails.
+        self.changed.remove("dashboard")
+
+    def _start(self, unit):
+        ensure(self.svc.action("start", unit), f"{unit} 启动失败，请检查日志")
+        healthy(self.ex, self.cfg, self.svc, unit)
+
     def activate(self, unit):
         if current(self.ex, self.cfg, unit) != self.previous[unit]:
             raise ValueError("发布期间目标版本已变动，请重新检查")
@@ -357,22 +410,46 @@ class Publication:
         switch(self.ex, self.cfg, unit, self.staged[unit])
         ensure(self.svc.install(unit), f"{unit} 服务安装失败")
         if active or not self.previous[unit]:
-            ensure(self.svc.action("start", unit), f"{unit} 启动失败，请检查日志")
-            healthy(self.ex, self.cfg, self.svc, unit)
+            if unit == "runtime":
+                # A timeout or failed health check does not prove that the
+                # process never wrote to the journal.
+                self.runtime_started = True
+            try:
+                self._start(unit)
+            except Exception:
+                if (unit != "runtime" or not self.policy_change
+                        or self.svc.status()[unit] not in ("failed", "inactive")
+                        or current(self.ex, self.cfg, unit) != self.staged[unit]):
+                    raise
+                self.emit("新版引擎未运行，使用同一版本重试一次")
+                self._start(unit)
         else:
             self.emit(f"{unit} 保持停止")
 
     def rollback(self):
         from . import services
 
+        if self.runtime_started and self.policy_change:
+            # Never interrupt a possibly healthy writer or point a subsequent
+            # systemd restart at a binary unable to replay its new entries.
+            self.emit("引擎可能已写入新版账本，保留新引擎和 Dashboard，禁止自动降级")
+            return
+
         old = services.for_mode(self.ex, self.old_cfg)
         failures = []
         for unit in reversed(self.changed):
             try:
-                if current(self.ex, self.cfg, unit) == self.staged[unit]:
+                if unit == "dashboard" and self.incompatible_dashboard:
+                    self.emit("旧 Dashboard 无法读取当前账本，已阻止自动降级")
+                    failures.append(unit)
+                    continue
+                rel = current(self.ex, self.cfg, unit)
+                if rel == self.staged[unit]:
                     if self.svc.status()[unit] != "missing":
                         ensure(self.svc.action("stop", unit), "停止异常")
                     switch(self.ex, self.cfg, unit, self.previous[unit])
+                elif rel != self.previous[unit]:
+                    raise ValueError("目标版本已变动")
                 if self.previous[unit]:
                     ensure(old.install(unit), "配置还原失败")
                     if self.was_active[unit]:

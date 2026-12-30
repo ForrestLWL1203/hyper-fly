@@ -10,7 +10,7 @@ from fly import diagnostics
 from fly.decision.protocol import SCHEMA
 from fly.decision.wire import STYLE_USES, _UNSAFE, decode
 from fly.market.model import canonical, digest
-from fly.model import check, integer
+from fly.model import MODEL_REQUEST_BYTES, check, integer
 from fly.replay import load_json
 from fly.strategies import STRATEGIES
 
@@ -18,7 +18,7 @@ from . import adapters, transport
 from .budget import FORMAT_ERRORS
 from .catalog import KEYS, Profile
 
-_BOUND = 256 * 1024
+_BOUND = MODEL_REQUEST_BYTES
 _ACTIONS = frozenset(("WAIT", "OPEN", "ADD", "REDUCE", "CLOSE", "CANCEL", "PROTECT", "MANAGE"))
 _SECRET = re.compile(
     r"(?<![a-z0-9])sk-[\w-]{12,}|AIza[\w-]{20,}|\bbearer\s+\S+|-----BEGIN [^-]*PRIVATE KEY", re.I

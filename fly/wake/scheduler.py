@@ -18,6 +18,21 @@ _IOC_RESULTS = ("EXIT_INCOMPLETE", "ENTRY_MISSED")
 # off. There is less urgency when the account is flat and no entry filled.
 _EXIT_GAPS = (5_000, 30_000, 3 * MINUTE)
 _ENTRY_GAPS = (30_000, 3 * MINUTE, 3 * MINUTE)
+_TARGET_ACK_MS = 1_000
+
+
+def _await_targets(state, notice):
+    """Only an ordinary first-entry review may wait for its attached TP receipts."""
+    plan = state.plan
+    if (notice["reason"] not in ("ENTRY_RESULT", "ALO_FILLED")
+            or not plan or plan.position_policy < 4 or plan.exit_reason
+            or state.now >= notice["at_ms"] + _TARGET_ACK_MS):
+        return False
+    order = state.orders.get(notice["order_id"])
+    return order and order.primary_entry(plan) and any(
+        o.plan_id == plan.plan_id and o.origin in ("TP", "TP_LADDER")
+        and o.status in ("PENDING", "CANCEL_PENDING") for o in state.live()
+    )
 
 
 @dataclass
@@ -99,6 +114,7 @@ class WakeScheduler:
         self._after_cancel = set()
         self._external_seen = set()
         self._ioc = None
+        self._entry = None
 
     def to_dict(self):
         # Keep insertion order and both namespaces for transient watch hits.
@@ -117,6 +133,7 @@ class WakeScheduler:
             after_cancel=sorted(self._after_cancel),
             external_seen=sorted(self._external_seen),
             **({"ioc": asdict(self._ioc)} if self._ioc else {}),
+            **({"entry": self._entry.copy()} if self._entry else {}),
         )
 
     @classmethod
@@ -124,7 +141,7 @@ class WakeScheduler:
         keys(
             data,
             "version policy orders now cursor scheduled earliest conditions jump after_cancel external_seen",
-            "reference_only ioc",
+            "reference_only ioc entry",
         )
         check(integer(data["version"]) == 1, "INVALID_WAKE_VERSION")
         result = cls(WakePolicy.parse(data["policy"]))
@@ -136,6 +153,18 @@ class WakeScheduler:
             integer(orders.reduction_due_ms, minimum=result._now + 1)
         if "ioc" in data:
             result._ioc = _IocWindow.parse(data["ioc"], result._now)
+        if "entry" in data:
+            row = data["entry"]
+            check(isinstance(row, dict), "INVALID_ENTRY_WAKE")
+            fields = "reason at_ms order_id filled"
+            if row.get("reason") == "ENTRY_RESULT":
+                keys(row, fields + " requested taker")
+            else:
+                keys(row, fields + " intent_id plan_id origin action side limit_px remaining")
+                check(row["reason"] == "ALO_FILLED", "INVALID_ENTRY_WAKE")
+            check(integer(row["at_ms"]) <= result._now < row["at_ms"] + _TARGET_ACK_MS
+                  and isinstance(row["order_id"], str) and row["order_id"], "INVALID_ENTRY_WAKE")
+            result._entry = row.copy()
         result._cursor = integer(data["cursor"])
         result._earliest = integer(data["earliest"])
         if data["scheduled"] is not None:
@@ -176,8 +205,14 @@ class WakeScheduler:
             self._now = now
 
     @property
+    def fill_review_pending(self):
+        return self._entry is not None or self.orders.reduction_due_ms is not None
+
+    @property
     def next_due_ms(self):
         times = [self._scheduled, self.orders.next_due_ms]
+        if self._entry:
+            times.append(self._entry["at_ms"] + _TARGET_ACK_MS)
         if self._ioc and self._ioc.pending:
             times.append(self._ioc.due)
         if self._conditions:
@@ -262,9 +297,18 @@ class WakeScheduler:
         notices = self.orders.observe(state, records)
         missed = [item for item in notices if item["reason"] in _IOC_RESULTS]
         events = [item for item in notices if item["reason"] not in _IOC_RESULTS]
+        if self._entry:
+            notice, self._entry = self._entry, None
+            order = state.orders.get(notice["order_id"])
+            if order and order.primary_entry(state.plan) and not state.plan.exit_reason:
+                events.insert(0, notice)
         for item in events:
             if item["reason"] in ("ALO_STALLED", "ALO_NEAR_MISS"):
                 item["ioc_preview"] = chase_preview(state, item["order_id"])
+        # Receipts advance the account version. Keep the original timestamp
+        # so additional observations cannot slide the bounded wait forward.
+        if len(events) == 1 and _await_targets(state, events[0]):
+            self._entry = events.pop()
         events.extend(self._confirmed(state))
         if any(row["kind"] == "PLAN_ABORTED" and row["time_ms"] == now for row in records):
             events.append(dict(reason="PLAN_ABORTED", at_ms=now))
@@ -317,6 +361,9 @@ class WakeScheduler:
         reduction = self.orders.take_reduction(state, waking=waking or bool(events))
         if reduction:
             events.append(reduction)
+        if self._entry and (events or due or condition_due):
+            events.insert(0, self._entry)
+            self._entry = None
         urgent = bool(events)
         if not (urgent or due or condition_due):
             return None

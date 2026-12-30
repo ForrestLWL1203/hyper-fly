@@ -4,12 +4,13 @@ from contextlib import nullcontext
 from dataclasses import replace
 import io
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from zipfile import ZipFile
 
-from fly.launcher.core import environment, pipeline, release
+from fly.launcher.core import domain, environment, pipeline, release, services, targets
 from fly.launcher.core.model import DeployConfig, PROJECT
 from fly.launcher.core.ssh import LocalExecutor, ExecResult
 
@@ -186,3 +187,126 @@ class LauncherReleaseTest(TestCase):
                         ex, replace(cfg, confirm_runtime=True), svc, "runtime"
                     )
         svc.action.assert_not_called()
+
+
+class LauncherCompatibilityTest(TestCase):
+    """Use real release pointers and interpreter probes with offline service doubles."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ex = LocalExecutor()
+        self.cfg = DeployConfig.parse(dict(mode="vps", host="example.invalid", key_path="/test",
+                                           app_dir=str(self.root), confirm_runtime=True))
+        environment.layout(self.ex, self.cfg, create=True)
+        self.svc = Mock()
+        self.svc.status.return_value = dict(dashboard="active", runtime="active")
+        self.svc.action.return_value = self.svc.install.return_value = ExecResult(0, "")
+        self.enterContext(patch.object(pipeline, "connect", return_value=self.ex))
+        self.enterContext(patch.object(environment, "validate_platform"))
+        self.enterContext(patch.object(pipeline.source_access, "checkout", return_value=nullcontext(SOURCE)))
+        self.enterContext(patch.object(services, "for_mode", return_value=self.svc))
+        self.healthy = self.enterContext(patch.object(release, "healthy"))
+        self.domain = self.enterContext(patch.object(domain, "apply"))
+        self.save = self.enterContext(patch.object(targets, "save"))
+        self.enterContext(patch.object(release, "prune", return_value=True))
+        self.seq = 0
+        for unit in ("dashboard", "runtime"):
+            release.switch(self.ex, self.cfg, unit, self.package(unit, None))
+
+    def package(self, unit, policy):
+        self.seq += 1
+        rel = f"releases/{self.seq:012x}-000000000000"
+        base = self.root / unit / rel
+        (base / ".venv/bin").mkdir(parents=True)
+        (base / ".venv/bin/python").symlink_to(sys.executable)
+        (base / "fly").mkdir()
+        (base / "fly/__init__.py").touch()
+        (base / "fly/model.py").write_text(
+            "" if policy is None else f"CURRENT_POSITION_POLICY = {policy!r}\n"
+        )
+        (base / "PORT").write_text(str(self.cfg.port))
+        return rel
+
+    def pointers(self):
+        return tuple(release.current(self.ex, self.cfg, u) for u in ("dashboard", "runtime"))
+
+    def deploy(self, scope="all", policy=4):
+        def stage(ex, cfg, unit, *args, **kwargs):
+            return self.package(unit, policy)
+
+        with patch.object(release, "stage", side_effect=stage):
+            pipeline.execute(replace(self.cfg, scope=scope), "deploy", nullcontext, Mock())
+
+    def test_independent_releases_use_policy_not_revision_and_prevent_downgrades(self):
+        before = self.pointers()
+        with self.assertRaisesRegex(ValueError, "先升级 Dashboard"):
+            self.deploy("runtime")
+        self.svc.action.assert_not_called()
+        self.assertEqual(self.pointers(), before)
+        self.deploy("dashboard")
+        dashboard, runtime = self.pointers()
+        self.assertEqual(runtime, before[1])
+        self.deploy("runtime")
+        after = self.pointers()
+        self.assertEqual(after[0], dashboard)
+        self.assertNotEqual(after[1], runtime)
+        self.svc.action.reset_mock()
+        for scope, policy in (("dashboard", 3), ("runtime", 3), ("all", 3), ("all", None)):
+            with self.subTest(scope=scope, policy=policy), self.assertRaises(ValueError):
+                self.deploy(scope, policy)
+        self.svc.action.assert_not_called()
+        self.assertEqual(self.pointers(), after)
+
+    def test_domain_failure_does_not_touch_running_engine(self):
+        before = self.pointers()
+        self.domain.side_effect = ValueError("HTTPS unavailable")
+        with self.assertRaisesRegex(ValueError, "HTTPS unavailable"):
+            self.deploy()
+        self.assertEqual(self.pointers(), before)
+        self.assertTrue(all(c.args[1] == "dashboard" for c in self.svc.action.call_args_list))
+        self.save.assert_not_called()
+
+    def test_health_failure_cannot_downgrade_writer_or_reader_after_cutover(self):
+        before = self.pointers()
+        self.healthy.side_effect = [None, ValueError("lost response")]
+        with self.assertRaisesRegex(ValueError, "lost response"):
+            self.deploy()
+        self.assertTrue(all(a != b for a, b in zip(before, self.pointers())))
+        self.assertEqual(self.svc.action.call_args_list, [
+            call("stop", "dashboard"), call("start", "dashboard"),
+            call("stop", "runtime"), call("start", "runtime"),
+        ])
+        self.save.assert_called_once()
+
+    def test_install_failure_before_new_writer_starts_restores_running_engine(self):
+        before = self.pointers()
+        self.svc.install.side_effect = [ExecResult(0, ""), ExecResult(1, ""), ExecResult(0, "")]
+        with self.assertRaisesRegex(ValueError, "服务安装失败"):
+            self.deploy()
+        dashboard, runtime = self.pointers()
+        self.assertNotEqual(dashboard, before[0])
+        self.assertEqual(runtime, before[1])
+        self.assertEqual(self.svc.action.call_args_list[-1], call("start", "runtime"))
+
+    def test_failed_writer_retries_new_package_and_compatible_rollback_still_works(self):
+        starts = []
+
+        def action(op, unit):
+            if unit == "runtime" and op == "start":
+                starts.append(self.pointers()[1])
+                if len(starts) == 1:
+                    self.svc.status.return_value["runtime"] = "failed"
+                    return ExecResult(1, "")
+                self.svc.status.return_value["runtime"] = "active"
+            return ExecResult(0, "")
+
+        self.svc.action.side_effect = action
+        self.deploy()
+        after = self.pointers()
+        self.assertEqual(starts, [after[1], after[1]])
+        self.healthy.side_effect = [ValueError("unhealthy"), None]
+        with self.assertRaisesRegex(ValueError, "unhealthy"):
+            self.deploy("runtime")
+        self.assertNotEqual(starts[-2], after[1])
+        self.assertEqual(starts[-1], after[1])
+        self.assertEqual(self.pointers(), after)

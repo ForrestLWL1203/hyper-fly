@@ -11,7 +11,7 @@ from decimal import localcontext
 
 from . import add_guard as pace, execution_plan, managed, matching
 from .ledger import Account, apply_fill, apply_funding
-from .model import MANUAL_ACTIONS, STRATEGY_FIELDS, Config, Event, check, keys
+from .model import MANUAL_ACTIONS, ORDER_WORKSPACE, STRATEGY_FIELDS, Config, Event, check, keys, supports_policy
 from .orders import ENTRY_WAIT_MS, Order, Plan, build_orders
 from .precision import CONTEXT, ZERO, decimal, positive, quantize_perp_price, quantize_size
 from .protection import protection_request, trim_ready
@@ -531,7 +531,7 @@ class Reducer:
             and "replaces_order_id" not in p
             and (
                 (p.get("execution") == "IOC" and "legs" not in p)
-                or (p.get("position_policy") in (2, 3) and "legs" in p
+                or (supports_policy(p, 2) and "legs" in p
                     and all(leg["execution"] == "IOC" for leg in p["legs"]))
             )
         )
@@ -554,6 +554,8 @@ class Reducer:
             if action == "WAIT":
                 self.record("WAIT", command_id=cid)
                 return
+            if supports_policy(p, 4) or (s.plan and s.plan.position_policy >= 4):
+                execution_plan.check_capacity(s, p)
             if action == "MANAGE":
                 execution_plan.manage(self, p)
                 return
@@ -696,6 +698,9 @@ class Reducer:
         cid = orders[0].command_id
         reducing = orders[0].reduce_only
         active = self.review_inventory(orders)
+        if plan.position_policy >= 4 and orders[0].origin in ("TP", "TP_LADDER"):
+            # A fragmented entry can allocate several children at one level.
+            check(len(active) + len(orders) <= ORDER_WORKSPACE, "ORDER_CAPACITY")
         immediate = orders[0].usage == "IMMEDIATE_CLOSE"
         if (s.config.strategy and max(policy, plan.position_policy) >= 2
                 and all(o.action == "REDUCE" and o.origin == "AI" and o.execution == "IOC"
@@ -1610,6 +1615,10 @@ class Reducer:
             time, _, owner, kind = min(s.timers.values())
             if time > s.now:
                 break
+            if kind == "ARRIVE" and s.plan and s.plan.position_policy >= 4:
+                # Timers persist in submission order. Keep the historical time
+                # and event priorities, but do not sort order IDs as strings.
+                owner = next(t[2] for t in s.timers.values() if t[0] == time and t[3] == kind)
             del s.timers[kind + "/" + owner]
             if kind == "GUARD":
                 self.protect(trim=owner == "trim")

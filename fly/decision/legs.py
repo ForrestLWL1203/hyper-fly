@@ -3,7 +3,7 @@
 from decimal import localcontext
 
 from fly.managed import tightened
-from fly.model import check, integer
+from fly.model import check, integer, supports_policy
 from fly.orders import stop_price
 from fly.precision import CONTEXT, ZERO, decimal, quantize_perp_price, quantize_size
 
@@ -125,7 +125,7 @@ def validate_trade(
             check(planned <= total, "REDUCE_LIMIT")
         if action == "REDUCE":
             check(total < abs(pos), "REDUCE_LIMIT")
-            batch_ioc = (command.get("position_policy") in (2, 3) and "legs" in command
+            batch_ioc = (supports_policy(command, 2) and "legs" in command
                          and all(leg["execution"] == "IOC" for leg in command["legs"]))
             if not (command.get("release_reductions") or batch_ioc):
                 check(total <= decimal(reducible), "REDUCE_LIMIT")
