@@ -213,7 +213,9 @@ def _script(path, start, wake_policy):
                 wake_policy.minutes(minutes)
             integer(response + minutes * 60_000)
         watch = row.get("watch", [])
-        validate_watch(dict(conditions=watch), response, idle=dynamic_wait)
+        # Direct scripts replay admitted reminders, including legacy ones
+        # without an evidence tag. Model replies go through wire.decode above.
+        validate_watch(dict(conditions=watch), response, idle=dynamic_wait, allow_check=True)
         confirm = row.get("review_after_cancel", False)
         check(
             type(confirm) is bool and (not confirm or cmd["action"] == "CANCEL"), "INVALID_CANCEL_WATCH"

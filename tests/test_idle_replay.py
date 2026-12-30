@@ -59,7 +59,8 @@ class IdleReplayTests(TestCase):
         return report
 
     def test_ordered_price_confirmation_survives_partial_replay(self):
-        condition = dict(metric="mark", operator=">=", value="49100", then=["49000"], direction="SHORT")
+        condition = dict(metric="mark", operator=">=", value="49100", then=["49000"],
+                         direction="SHORT", check="depth")
         for session in (False, True):
             with self.subTest(session=session):
                 result = self.drive(reply(0, watch=[condition]), mark(30, "49100"), mark(40, "49060"),
@@ -67,7 +68,9 @@ class IdleReplayTests(TestCase):
                                     session=session, resume=4)
                 hit, = [w for w in result["wakeups"] if "watch" in w["reasons"]]
                 self.assertEqual(hit["at_ms"], T + 50)
-                self.assertEqual(hit["observations"][0]["path"], ["49100", "49000"])
+                observation, = hit["observations"]
+                self.assertEqual(observation["path"], ["49100", "49000"])
+                self.assertEqual((observation["direction"], observation["check"]), ("SHORT", "depth"))
 
     def test_recovered_quotes_cannot_authorize_a_pre_gap_open(self):
         for session in (False, True):
@@ -83,7 +86,7 @@ class IdleReplayTests(TestCase):
                     self.assertEqual((result["outcome"], result["reason"]), ("REJECTED", "MARKET_GAP"))
 
     def test_explicit_disconnect_retires_wait_but_silent_timer_preserves_watch_across_resume(self):
-        watch = [dict(metric="mark", operator=">=", value="48500")]
+        watch = [dict(metric="mark", operator=">=", value="48500", direction="LONG", check="flow")]
         for session in (False, True):
             with self.subTest(session=session):
                 data = self.drive(reply(0, delay=40, watch=watch), gap(10, "context"),
@@ -95,6 +98,14 @@ class IdleReplayTests(TestCase):
                 self.assertEqual(data["decisions"][0]["outcome"], "ACCEPTED")
                 touches = [w for w in data["wakeups"] if "watch" in w["reasons"]]
                 self.assertEqual([w["at_ms"] for w in touches], [T + 3900])
+
+    def test_direct_wait_replays_admitted_path_with_its_original_question(self):
+        path = dict(id="w3", metric="mark", direction="LONG", operator="<=",
+                    value="47950", then=["48000"], check="oi")
+        result = self.drive(wait(0, watch=[path]), mark(20, "47950"), mark(40, "48000"), clock(50))
+        hit, = [w for w in result["wakeups"] if "watch" in w["reasons"]]
+        event, = hit["observations"]
+        self.assertEqual((hit["at_ms"], event["watch_id"], event["check"]), (T + 40, "w3", "oi"))
 
     def test_direct_wait_uses_the_same_default_and_limit_as_a_reply(self):
         default = reply(0)

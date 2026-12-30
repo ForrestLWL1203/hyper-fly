@@ -137,7 +137,7 @@ class EntryAttentionTests(_EntrySession):
         self.worker.answer(next_min=15, watch=[
             dict(metric="cvd_1m", operator="<=", value="-1"),
             dict(metric="change_10s_pct", operator=">=", value="0"),
-            dict(metric="mark", operator=">=", value="49000"),
+            dict(metric="mark", operator=">=", value="49000", direction="LONG", check="oi"),
         ])
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 11)

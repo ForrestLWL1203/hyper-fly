@@ -304,6 +304,8 @@ def _bind(ticket, choice, state, market):
     minutes = data.pop("next_min")
     integer(now + minutes * 60_000)
     notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
+    if "watch_skipped" in data:
+        notes["watch_skipped"] = data.pop("watch_skipped")
     if ranges:
         notes["ranges"] = ranges
     if item["review_gate"]:

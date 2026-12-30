@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from fly.market.model import canonical, digest
-from fly.market.reviews import MARKET_SHOCKS
+from fly.market.reviews import MARKET_SHOCKS, WATCH_CHECKS
 from fly.model import check, integer
 from fly.news.snapshot import snapshot as news_snapshot
 from fly.precision import CONTEXT, decimal
@@ -226,6 +226,8 @@ def _trigger(request, refs, now):
                     line += " 已依次触达" + "→".join(event["path"])
                 if event.get("direction") in ("LONG", "SHORT"):
                     line += " 原候选" + ("做多" if event["direction"] == "LONG" else "做空")
+                if evidence := WATCH_CHECKS.get(str(event.get("check"))):
+                    line += " 待核对" + evidence
             else:
                 line += f" {event['observed']}bp"
             if event["recv_ms"] < now:
@@ -397,10 +399,16 @@ def freeze(
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
-                    price_path=1,
+                    price_path=2,
                 )
-                if request and any(e["reason"] == "watch" for e in request.get("observations", ())):
+                hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"]
+                if hits:
                     data["recheck_entry"] = True
+                    # Bind the reviewed side to the actual trigger, never to
+                    # prose, an old unconfirmed observation or the new reply.
+                    data["idle_wait"]["reviewed"] = sorted({
+                        e["direction"] for e in hits if e.get("direction") in ("LONG", "SHORT")
+                    })
         if calendar_view is not None and events is None:
             # In calendar-only sessions an empty window consumes no prompt tokens.
             data["news"] = []

@@ -138,6 +138,9 @@ def restore_boundary(actor, cp, start_ms, *, stalled=False, recovery_close=None)
     actor.alarm = None
     actor.paused_until = 0
     actor.cooldown.interrupt()
+    # commit_gap bypasses Watch.evaluate. As on a feed gap, a new quote
+    # cannot confirm a path that began before observations stopped.
+    actor.watch.steps.clear()
     # A strategy switch has a separate journal notice which includes the new
     # identity and whether the previous position was flattened.
     if rt.get("strategy_state", {}).get("since_ms") == cp["now"]:

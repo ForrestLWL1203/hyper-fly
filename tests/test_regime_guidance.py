@@ -87,8 +87,8 @@ class RegimeGuidanceTests(TestCase):
                     actor.worker.answer(
                         "WAIT", why=why, review="看边缘受阻或突破",
                         next_min=15, watch=[
-                            dict(metric="price", operator=">=", value="46000"),
-                            dict(metric="price", operator="<=", value="43000"),
+                            dict(metric="price", operator=">=", value="46000", direction="LONG", check="flow"),
+                            dict(metric="price", operator="<=", value="43000", direction="SHORT", check="depth"),
                         ],
                     )
                     actor.pulse(T + 220)
@@ -104,6 +104,6 @@ class RegimeGuidanceTests(TestCase):
                     self.assertEqual(evidence["current_style"], saved)
                     self.assertIn(why, [case["why"] for case in evidence["entry_cases"]])
                     self.assertIn(
-                        ["hl.price>=46000", "hl.price<=43000"],
+                        ["hl.price>=46000 LONG flow", "hl.price<=43000 SHORT depth"],
                         [case["watch_sample"] for case in evidence["entry_cases"]],
                     )

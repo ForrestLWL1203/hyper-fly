@@ -15,6 +15,7 @@ from fly.decision.ledger import _ACTION, _REASONS, trigger_path
 from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
+from fly.market.reviews import WATCH_CHECKS
 from fly.models.budget import Budget, _usage
 from fly.precision import positive
 from fly.review.history import _path, _tables
@@ -160,8 +161,12 @@ def _watch_price(item, *, hit):
     side = {"LONG": "候选多 ", "SHORT": "候选空 "}.get(str(item.get("direction")), "")
     label = side + ("币安" if venue == "binance" else "") + name + " → ".join(steps)
     if hit:
-        return label + "，实际 $" + _amount(observed)
-    return label + ("（按序确认）" if len(levels) > 1 else "（单次触价）")
+        label += "，实际 $" + _amount(observed)
+    else:
+        label += "（按序确认）" if len(levels) > 1 else "（单次触价）"
+    check = item.get("check")
+    evidence = WATCH_CHECKS.get(check) if isinstance(check, str) else None
+    return label + ("，需核对" + evidence if evidence else "")
 
 
 def _watch_note(rows, *, hit):
@@ -217,9 +222,25 @@ def _display_wake(batch, entry, deferred):
     return _wake_info(wake)
 
 
+def _skipped_watches(notes):
+    skipped = notes.get("watch_skipped") if isinstance(notes, dict) else None
+    if not isinstance(skipped, dict):
+        return ""
+    reasons = []
+    for key, label in (
+        ("incomplete", "缺少方向或核对内容"),
+        ("split", "疑似拆分同一价格路径"),
+        ("reviewed", "同向提醒已复核"),
+    ):
+        count = skipped.get(key)
+        if type(count) is int and 1 <= count <= 64:
+            reasons.append(f"{count} 项{label}")
+    return "未设提醒（" + "，".join(reasons) + "）。" if reasons else ""
+
+
 def _wake_detail(touch, idle, result):
     if idle and result.get("action") == "WAIT" and result.get("outcome") in ("ACCEPTED", "APPROVED"):
-        return touch + _watch_note(result.get("watch", ()), hit=False)
+        return touch + _watch_note(result.get("watch", ()), hit=False) + _skipped_watches(result.get("notes"))
     return touch
 
 

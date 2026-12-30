@@ -56,7 +56,9 @@ class DecisionFreshnessTests(TestCase):
     def test_idle_mark_timeout_still_accepts_wait_and_keeps_watch(self):
         self.silent_mark()
         self.worker.answer(
-            "WAIT", next_min=60, watch=[dict(metric="mark", operator=">=", value="48500")]
+            "WAIT", next_min=60, watch=[
+                dict(metric="mark", operator=">=", value="48500", direction="LONG", check="flow")
+            ]
         )
         self.actor.pulse(T + 3700)
         self.actor.pulse(T + 3701)

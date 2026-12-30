@@ -18,7 +18,9 @@ class HistoricalWakeTests(_EntrySession):
         out = Path(self.db.db.execute("PRAGMA database_list").fetchone()[2]).parent
         self.feed(mark(0), book(0), trade(0, "seed", "0.01", "48000"))
         self.actor.pulse(T + 1)
-        self.worker.answer(next_min=60, watch=[dict(metric="price", operator="<=", value="47500")])
+        self.worker.answer(next_min=60, watch=[
+            dict(metric="price", operator="<=", value="47500", direction="SHORT", check="depth")
+        ])
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 11)
         self.feed(mark(30, "47499"), book(30, "47499", "47501"), trade(30, "bid", "0.01", "47499"))
@@ -32,7 +34,9 @@ class HistoricalWakeTests(_EntrySession):
         self.actor.pulse(T + 51)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["RECOVERY"])
         index.refresh(self.db.db, self.db.decision_checkpoint(), out)
-        self.worker.answer(next_min=60, watch=[dict(metric="mark", operator=">=", value="48500")])
+        self.worker.answer(next_min=60, watch=[
+            dict(metric="mark", operator=">=", value="48500", direction="LONG", check="flow")
+        ])
         self.actor.pulse(T + 60)
         self.actor.pulse(T + 61)
         cp = self.db.decision_checkpoint()
@@ -49,8 +53,8 @@ class HistoricalWakeTests(_EntrySession):
         finally:
             self.db.db.set_trace_callback(None)
         self.assertEqual(len(queries), 2, queries)
-        self.assertIn("成交价≤$47500，实际 $47499", result)
-        self.assertIn("标记价≥$48500（单次触价）", result)
+        self.assertIn("候选空 成交价≤$47500，实际 $47499，需核对盘口深度", result)
+        self.assertIn("候选多 标记价≥$48500（单次触价），需核对主动成交", result)
         old = collect(self.db, cp, out)["decisions"][0]
         self.assertEqual(old["trigger"], "条件触发")
         self.assertIn("实际 $47499", old["detail"])

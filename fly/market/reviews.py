@@ -48,21 +48,27 @@ def priority(observations, *, state=None):
 
 
 PRICE_METRICS = frozenset(("price", "mid", "mark"))
+# The price path can be observed locally. These describe the separate
+# question for the model, never a signal or an authorization to trade.
+WATCH_CHECKS = {"flow": "主动成交", "depth": "盘口深度", "oi": "持仓量"}
 
 
 def idle_price(c):
     return c.get("venue", "hl") == "hl" and c["metric"] in PRICE_METRICS
 
 
-def validate_watch(p, now, *, idle=False):
+def validate_watch(p, now, *, idle=False, allow_check=False):
     keys(p, "conditions", "until_ms")
     conditions = p["conditions"]
     check(type(conditions) is list and len(conditions) <= 64, "INVALID_CONDITIONS")
     if "until_ms" in p:
         check(integer(p["until_ms"]) > now, "WATCH_EXPIRED")
+    optional = "venue then direction" if idle else "venue"
+    if idle and allow_check:
+        optional += " check"
     seen = set()
     for c in conditions:
-        keys(c, "id metric operator value", "venue then direction" if idle else "venue")
+        keys(c, "id metric operator value", optional)
         identifier(c["id"])
         check(c["id"] not in seen, "DUPLICATE_WATCH")
         seen.add(c["id"])
@@ -77,6 +83,9 @@ def validate_watch(p, now, *, idle=False):
             check(idle_price(c) and first > 0, "UNSUPPORTED_WATCH")
         if "direction" in c:
             check(c["direction"] in ("LONG", "SHORT"), "INVALID_WATCH_DIRECTION")
+        if "check" in c:
+            check("direction" in c and isinstance(c["check"], str)
+                  and c["check"] in WATCH_CHECKS, "INVALID_WATCH_CHECK")
         if "then" in c:
             path = c["then"]
             check(type(path) is list and 1 <= len(path) <= 2, "INVALID_WATCH_PATH")
@@ -256,7 +265,7 @@ class Watch:
         if data["until_ms"] is not None:
             payload["until_ms"] = data["until_ms"]
         # An already expired watch stays expired. Do not extend its deadline.
-        validate_watch(payload, now=0, idle=True)
+        validate_watch(payload, now=0, idle=True, allow_check=True)
         watch = cls()
         watch.replace(payload, integer(data["seq"]))
         ids = {c["id"] for c in watch.conditions}
@@ -330,6 +339,8 @@ class Watch:
                     item["path"] = [c["value"], *tail]
                 if "direction" in c:
                     item["direction"] = c["direction"]
+                if "check" in c:
+                    item["check"] = c["check"]
                 item["watch_id"] = item["reason"]
                 item["reason"] = "watch"
                 item["threshold"] = threshold

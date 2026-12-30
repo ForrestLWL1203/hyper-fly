@@ -17,8 +17,8 @@ from tests.test_entry_attention import _EntrySession
 from tests.test_runtime_session import Controlled
 
 
-def level(value="48500", metric="price", operator=">="):
-    return dict(metric=metric, operator=operator, value=value)
+def level(value="48500", metric="price", operator=">=", *, direction="LONG", check="flow"):
+    return dict(metric=metric, operator=operator, value=value, direction=direction, check=check)
 
 
 class IdleWakeTests(_EntrySession):
@@ -59,7 +59,7 @@ class IdleWakeTests(_EntrySession):
         self.assertIn("48500", self.worker.requests[-1]["messages"][-1]["content"])
         self.assertFalse(self.actor.watch.conditions)
         self.assertIsNone(self.actor.scheduler.next_due_ms)
-        self.wait(65, level("48500.0"))
+        self.wait(65, level("48500.0", direction="SHORT"))
         self.tick(80)
         self.tick(90, 48499)
         self.tick(100)
@@ -73,7 +73,7 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(1050, level("48490", "mark", "<="))
+        self.wait(1050, level("48490", "mark", "<=", direction="SHORT"))
         self.tick(1070, 48480)
         due = 1050 + 15 * MINUTE
         self.assertEqual(self.actor.scheduler.next_due_ms, T + due)
@@ -90,7 +90,7 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48520"))
+        self.wait(50, level("48520", direction="SHORT"))
         self.tick(70, 48521)
         due = 50 + 15 * MINUTE
         self.tick(due - 2, 48510)
@@ -106,7 +106,7 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48520"), minutes=30)
+        self.wait(50, level("48520", direction="SHORT"), minutes=30)
         self.tick(70, 48521)
         due = 50 + 15 * MINUTE
         self.feed(mark(due, "48521"), book(due, "48520", "48522"))
@@ -121,7 +121,7 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48520"), minutes=15)
+        self.wait(50, level("48520", direction="SHORT"), minutes=15)
         self.tick(70, 48521)
         due = 50 + 15 * MINUTE
         self.tick(due, 48522)
@@ -133,7 +133,9 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48520"), level("48480", "price", "<="))
+        self.wait(50, level("48520", direction="SHORT"),
+                  level("48480", "price", "<=", direction="SHORT", check="depth"))
+        self.assertEqual(len(self.actor.watch.conditions), 2)
         self.tick(70, 48521)
         self.tick(90, 48479)
         due = 50 + 15 * MINUTE
@@ -143,6 +145,7 @@ class IdleWakeTests(_EntrySession):
         self.assertEqual(len(self.worker.requests), 3)
         hit, = self.actor.log["wake"]["observations"]
         self.assertEqual((hit["threshold"], hit["recv_ms"]), ("48480", T + 90))
+        self.assertEqual((hit["direction"], hit["check"]), ("SHORT", "depth"))
         self.finish(due + 2)
 
     def test_calendar_overrides_cooldown_but_does_not_restart_or_bypass_it(self):
@@ -150,12 +153,12 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48520"))
+        self.wait(50, level("48520", direction="SHORT"))
         self.tick(70, 48521)
         at = 5 * MINUTE
         self.tick(at, 48521)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["CALENDAR_APPROACHING"])
-        self.wait(at + 20, level("48530", "mid"))
+        self.wait(at + 20, level("48530", "mid", direction="SHORT"))
         self.tick(at + 40, 48531)
         self.assertEqual(len(self.worker.requests), 3)
         self.assertEqual(self.actor.scheduler.next_due_ms, T + 50 + 15 * MINUTE)
@@ -168,7 +171,7 @@ class IdleWakeTests(_EntrySession):
         saved = self.db.decision_checkpoint()["scheduler"]
         self.assertTrue(saved["price_review"])
         self.actor.scheduler = WakeScheduler.from_dict(saved)
-        self.wait(50, level("48520"))
+        self.wait(50, level("48520", direction="SHORT"))
         self.tick(70, 48521)
         saved = self.db.decision_checkpoint()["scheduler"]
         saved.pop("price_until")

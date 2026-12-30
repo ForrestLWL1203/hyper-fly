@@ -15,7 +15,9 @@ class DeferredWakeTests(_EntrySession):
     def defer(self, *, scheduled=False):
         self.feed(mark(0), book(0), trade(0, "seed", "0.01", "48000"))
         self.actor.pulse(T + 1)
-        watch = [] if scheduled else [dict(metric="price", operator="<=", value="47500")]
+        watch = [] if scheduled else [
+            dict(metric="price", operator="<=", value="47500", direction="SHORT", check="depth")
+        ]
         self.worker.answer("WAIT", next_min=15, watch=watch)
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 11)
@@ -68,7 +70,9 @@ class DeferredWakeTests(_EntrySession):
     def test_delayed_price_review_also_starts_cooldown_at_reply(self):
         at = self.defer()
         self.quote(at + 20)
-        self.worker.answer("WAIT", next_min=30, watch=[dict(metric="price", operator=">=", value="48100")])
+        self.worker.answer("WAIT", next_min=30, watch=[
+            dict(metric="price", operator=">=", value="48100", direction="LONG", check="flow")
+        ])
         self.actor.pulse(T + at + 30)
         self.actor.pulse(T + at + 31)
         self.feed(mark(at + 40, "48101"), book(at + 40, "48100", "48102"),

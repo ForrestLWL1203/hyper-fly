@@ -189,6 +189,9 @@ class Recorder:
         self._prior.pop("review_vote", None)
         self._prior.pop("review_window", None)
         self._prior.pop("ranges", None)
+        # Only the accepted watch list can produce a future trigger. Keep
+        # diagnostic counters in the log, outside the model's prior narrative.
+        self._prior.pop("watch_skipped", None)
         if action == "OPEN":
             entry = {k: notes[k] for k in ENTRY_NOTES if k in notes}
             self._opening = (

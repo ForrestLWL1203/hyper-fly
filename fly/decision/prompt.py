@@ -100,6 +100,28 @@ def _management_terms(f):
     return "。".join(parts)
 
 
+def _entry_terms(f):
+    """An executable offer and a question for later review have different authority."""
+    terms = ""
+    if f["protocol"].get("entry_trigger") == 1:
+        terms = (
+            "只等买卖价可直接挂OPEN。若只差突破或按序确认，优先预授权OPEN单笔IOC，另给顶层"
+            'trigger={"operator":"<=","value":"100","then":["102"],"ttl_ms":900000}。'
+            "按HL最新成交，首价须尚未满足。trigger.ttl_ms自登记起60000～3600000毫秒。"
+            "多单limit_px≥末价且止损低于整条路径，空单相反。触发前可撤，完整命中过风控执行一次，不再询问。"
+            "勿带legs、watch、replaces_order_id或补单。无trigger的IOC立即执行。条件单next_min优先15。"
+        )
+    return terms + (
+        "WAIT默认只定时。仅当到价后还差一项可改变决定的新证据，才加提前复核提醒，不下单。"
+        '例"watch":[{"direction":"LONG","metric":"price","operator":"<=","value":"100","then":["102"],"check":"flow"}]。'
+        "每项必给候选LONG/SHORT、HL的price成交/mark标记/mid中价及check=flow主动成交/depth盘口深度/oi持仓量，"
+        "review写明如何判定。回踩收回用<=再>=，冲高回落反之，then为1～2个依次反向的价格串，单触价省略。"
+        "最多64项独立候选，任一完整命中即复核，连续条件勿拆项。同方向同metric同check的相反单点会忽略。"
+        "已满足的起点须先离开。仍WAIT后15分钟内不再触价唤醒。"
+        f"普通开仓附watch去掉direction、check和then，仅复核，距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单"
+    )
+
+
 def _contract(f):
     p, actions = f["protocol"], f["ledger"]["actions"]
     protected = bool(p.get("strategy"))
@@ -112,7 +134,9 @@ def _contract(f):
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
     focus = f.get("market_focus")
-    if p.get("entry_trigger") == 1:
+    if focus and (f.get("idle_wait") or {}).get("price_path") == 2:
+        watch = _entry_terms(f)
+    elif p.get("entry_trigger") == 1:
         watch = (
             "只差价格确认且风险收益合适，优先预授权，不反复WAIT。用OPEN单笔IOC，加顶层"
             'trigger={"operator":"<=","value":"100","then":["102"],"ttl_ms":900000}。'
@@ -475,7 +499,12 @@ def _body(f, short_id, mode):
         lines.append("上次已处理 " + _note(f["prior"]))
     elif not ledger["changes"]:
         lines.append("无上轮")
-    if f.get("recheck_entry"):
+    if f.get("recheck_entry") and (f.get("idle_wait") or {}).get("price_path") == 2:
+        lines.append(
+            "先裁决原候选。价格条件已完成，对照上轮review核对指定证据，勿要求再次触价或临时加条件。"
+            "成立且仍有净空间就OPEN，规模可小。放弃则why点明未达标准或新反证；仍WAIT本轮不续订已复核方向的提醒。"
+        )
+    elif f.get("recheck_entry"):
         lines.append("先裁决命中方向与上轮review：已满足且净空间足够就OPEN；仍WAIT须在why写原方向及具体反证或缺口，勿只分析反向、无故挪价或追加确认。")
     if f["opening"]:
         lines.append("原开仓依据 " + _note(f["opening"]["notes"]))

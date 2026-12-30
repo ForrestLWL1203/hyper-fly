@@ -4,6 +4,7 @@ from collections import Counter
 from decimal import localcontext
 from heapq import heappop, heappush
 
+from fly.market.reviews import WATCH_CHECKS
 from fly.precision import CONTEXT
 
 
@@ -31,6 +32,8 @@ def _watch_sample(watch):
             hint += "→" + "→".join(item["then"])
         if item.get("direction") in ("LONG", "SHORT"):
             hint += " " + item["direction"]
+        if isinstance(item.get("check"), str) and item["check"] in WATCH_CHECKS:
+            hint += " " + item["check"]
         sample.append(hint)
     return sample
 

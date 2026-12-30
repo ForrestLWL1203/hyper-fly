@@ -10,7 +10,7 @@ from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import raw, reply
 from tests.test_entry_attention import _EntrySession
 
-SHORT = dict(metric="price", operator=">=", value="49100", then=["49000"], direction="SHORT")
+SHORT = dict(metric="price", operator=">=", value="49100", then=["49000"], direction="SHORT", check="flow")
 
 
 class PathTests(_EntrySession):
@@ -69,7 +69,7 @@ class PathTests(_EntrySession):
         event, = self.actor.log["wake"]["observations"]
         self.assertEqual(event["path"], ["49100", "49060", "49100"])
         self.assertEqual(event["direction"], "LONG")
-        self.assertEqual(_watch_sample([long]), ["hl.price>=49100→49060→49100 LONG"])
+        self.assertEqual(_watch_sample([long]), ["hl.price>=49100→49060→49100 LONG flow"])
         self.assertFalse(self.actor.state.orders)
         self.actor.close(T + 52)
         self.assertTrue(self.db.verify())
@@ -100,4 +100,131 @@ class PathTests(_EntrySession):
             read(SHORT, idle_wait=None)
         self.assertEqual(read(dict(metric="spread_bps", operator=">=", value="1")), [])
         self.assertEqual(read(dict(metric="price", operator=">=", value="49999", venue="binance")), [])
+        self.actor.close(T + 2)
+
+    def test_unqualified_2332_touch_cannot_ask_the_model_for_the_missing_second_leg(self):
+        self.quote(0, 48900)
+        body = self.worker.requests[0]["messages"][-1]["content"]
+        for term in ("OPEN单笔IOC", "trigger.ttl_ms", "勿拆项", '"then":["102"],"check":"flow"'):
+            self.assertIn(term, body)
+        self.worker.answer("WAIT", next_min=30, review="回踩收回再做多，冲高受阻再做空", watch=[
+            dict(direction="LONG", metric="price", operator="<=", value="48750"),
+            dict(direction="SHORT", metric="price", operator=">=", value="49180"),
+        ])
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        r = self.actor.log["result"]
+        self.assertEqual((r["outcome"], r["watch"], r["notes"]["watch_skipped"]),
+                         ("ACCEPTED", [], {"incomplete": 2}))
+        self.quote(142000, 48750)
+        self.quote(143000, 49180)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertFalse(self.actor.state.orders)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 30 * 60000)
+        self.actor.recorder.restore(self.actor.recorder.to_dict())
+        self.actor.close(T + 143002)
+        self.assertTrue(self.db.verify())
+
+    def test_opposing_prices_for_one_question_do_not_become_independent_wakes(self):
+        down = dict(direction="LONG", metric="price", operator="<=", value="48650", check="flow")
+        up = dict(down, operator=">=", value="48900")
+        self.arm(down, up, SHORT)
+        result = self.actor.log["result"]
+        self.assertEqual(result["notes"]["watch_skipped"], {"split": 2})
+        self.assertEqual(result["watch"], [dict(SHORT, id="w3")])
+        self.assertEqual(result["watch"], self.actor.watch.conditions)
+        self.quote(30, 48650)
+        self.quote(40, 48900)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertFalse(self.actor.state.orders)
+        self.actor.close(T + 42)
+        self.assertTrue(self.db.verify())
+
+    def test_review_can_authorize_same_side_entry_direct_rally_cannot_substitute_for_dip(self):
+        self.quote(0, 48900)
+        self.worker.answer("WAIT", next_min=30, review="回踩看成交", watch=[
+            dict(direction="LONG", metric="price", operator="<=", value="48750", check="flow")
+        ])
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        self.quote(20, 48750)
+        self.assertEqual(self.worker.requests[-1]["idle_wait"]["reviewed"], ["LONG"])
+        self.worker.answer(
+            "OPEN", direction="LONG", next_min=15, limit_px="48905", plan=dict(PLAN, stop_mark_px="48500"),
+            trigger=dict(operator="<=", value="48650", then=["48900"], ttl_ms=900000),
+        )
+        self.actor.pulse(T + 30)
+        self.actor.pulse(T + 31)
+        order, = self.actor.state.live()
+        self.assertTrue(order.awaiting_trigger)
+        self.quote(50, 48900)
+        self.quote(60, 49104)
+        self.assertEqual(self.actor.state.orders[order.order_id].trigger_step, 0)
+        self.quote(80, 48650)
+        self.quote(90, 48890)
+        self.quote(110, 48900)
+        self.quote(130, 48901)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertFalse(self.actor.state.fills)
+        self.actor.pulse(T + 211)
+        self.assertEqual(len(self.actor.state.fills), 1)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, Decimal("48500"))
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.actor.close(T + 212)
+        self.assertTrue(self.db.verify())
+
+    def test_review_one_completed_pullback_only_then_allow_open_or_retire_the_side(self):
+        self.quote(0, 48900)
+        down = dict(direction="LONG", metric="price", operator="<=", value="48750",
+                    then=["48900"], check="flow")
+        self.worker.answer("WAIT", next_min=30, review="收回48900且主动买入恢复才做多", watch=[down])
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        for at, px in ((30, 48750), (40, 48875), (50, 48720)):
+            self.quote(at, px)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.quote(60, 48900)
+        self.assertEqual(len(self.worker.requests), 2)
+        request = self.worker.requests[-1]
+        self.assertEqual(request["idle_wait"]["reviewed"], ["LONG"])
+        self.assertIn("OPEN", request["actions"])
+        body = request["messages"][-1]["content"]
+        for term in ("收回48900且主动买入恢复才做多", "48750→48900", "待核对主动成交", "新反证"):
+            self.assertIn(term, body)
+        self.worker.answer("WAIT", next_min=30, review="主动卖出持续，原候选放弃", watch=[
+            dict(down, value="48650", check="depth", metric="mark"), SHORT,
+        ])
+        self.actor.pulse(T + 70)
+        self.actor.pulse(T + 71)
+        result = self.actor.log["result"]
+        self.assertEqual(result["notes"]["watch_skipped"], {"reviewed": 1})
+        self.assertEqual(result["watch"], [dict(SHORT, id="w2")])
+        self.quote(15 * 60000 + 100, 48650)
+        self.quote(15 * 60000 + 200, 48900)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertFalse(self.actor.state.orders)
+        due = 70 + 30 * 60000
+        self.quote(due, 48900)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["SCHEDULED"])
+        self.assertNotIn("reviewed", self.worker.requests[-1]["idle_wait"])
+        self.actor.close(T + due + 2)
+        self.assertTrue(self.db.verify())
+
+    def test_frozen_v1_reminders_remain_compatible_and_check_is_never_a_command(self):
+        self.quote(0, 48900)
+        item, = self.worker.requests
+        legacy = dict(item, idle_wait=dict(item["idle_wait"], price_path=1))
+        level = dict(metric="price", operator=">=", value="49180", direction="SHORT")
+        def read(frame, w, **extra):
+            return decode(raw(reply(0, id=item["id"], watch=[w], **extra)["reply"]), frame)
+        self.assertEqual(read(legacy, level)["watch"], [dict(level, id="w1")])
+        with self.assertRaisesRegex(ValueError, "INVALID_WATCH"):
+            read(legacy, SHORT)
+        for value in (None, 1, {}, [], "unknown", "price"):
+            self.assertEqual(read(item, dict(level, check=value))["watch"], [])
+        with self.assertRaisesRegex(ValueError, "INVALID_FIELDS"):
+            read(item, SHORT, watch_skipped={"incomplete": 5})
         self.actor.close(T + 2)
