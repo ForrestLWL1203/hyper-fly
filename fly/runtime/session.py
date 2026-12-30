@@ -18,7 +18,7 @@ from fly.market.paper import _Decision, _observe
 from fly.market.reviews import priority
 from fly.model import MANUAL_ACTIONS, Config, Event, check, integer, validate_manual
 from fly.review.runtime import activate
-from . import continuation, recovery, totals
+from . import continuation, performance, recovery, totals
 from .accounting import billing_fields
 from .risk_settings import risk_change
 
@@ -137,6 +137,7 @@ class LiveSession(Session):
         self.review = cp["runtime"].get("review", {}) if cp else {}
         self.legacy_news = cp["runtime"].get("legacy_news") if cp else None
         self.totals = cp["runtime"].get("totals") if cp else None
+        self.performance = cp["runtime"].get("performance") if cp else None
         self.review_vote = None
         self.observations = cp["runtime"].get("observations", {}) if cp else {}
         if cp and texts.style != cp["style"]:
@@ -828,6 +829,14 @@ class LiveSession(Session):
             return
         self.index += 1
         self.log["request_id"] = ticket.command_id
+        # Journal metadata only. Never rewrite a dispatched frame or infer its
+        # owner later from the account's then-current model settings.
+        self.log["request_context"] = dict(
+            trader=self.trader,
+            model=self.binding.get("model_name"),
+            thinking=self.binding.get("thinking"),
+            plan_id=self.state.plan.plan_id if self.state.plan else None,
+        )
         blank = dict(action="REPLY", command_id=None, valid_until_ms=None)
         d = _Decision(now, now + self.recorder.timeout_ms, blank, 0, [], False, {}, fixture={})
         d.bind(self.state, self.feed.cursor, ticket)
@@ -900,6 +909,16 @@ class LiveSession(Session):
             cp["runtime"]["paused_since"] = self.paused_since
         self.totals = totals.update(self.totals, self.state)
         cp["runtime"]["totals"] = self.totals
+        try:
+            self.performance = performance.observe(
+                self.performance, self.state, self.totals["account"], self.log
+            )
+        except Exception as exc:
+            # An observation gap must never prevent a protection or manual exit.
+            self.performance = None
+            diagnostics.failure("PERFORMANCE_GAP", exc, throttle=True)
+        if self.performance:
+            cp["runtime"]["performance"] = self.performance
         cp["runtime"]["observations"] = self.observations
         if self.exit_tracker.active:
             cp["runtime"]["exit_pending"] = self.exit_tracker.checkpoint()

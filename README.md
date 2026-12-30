@@ -60,6 +60,20 @@ macOS 也可双击 [launcher.command](fly/launcher/launcher.command)。它会在
 - **撮合与风险**　支持 IOC、ALO、GTC 和组合调仓。GTC 立即吃单部分按 Taker 计费，挂入后被动成交部分按 Maker 计费。首笔成交即建立随仓位变化的程序止损。开仓首档部分成交达到 90% 时撤余，低于 90% 且满 30 秒时，撤单确认并重新核验风险后最多尝试一次补单。模拟成交受深度、延迟、滑点和费用影响，计划风险不能保证实际损失上限。
 - **复盘**　托管模型账户默认开启自动复盘，按平仓样本、间隔和静默期调度。复盘读取有限窗口内的证据，可以保留或更新交易准则，不能修改程序风险上限。冷启动模板在 [memory](memory/)，已运行账户从持久化状态恢复。历史明细滚动清理，汇总与恢复状态独立维护。
 
+### 查看模型和 Root Prompt 的表现
+
+引擎自动记录每次实际请求使用的模型、思考档位、交易风格、Root Prompt 和配置版本。无需额外 AI 调用。账户目录的 `status.json` 中，`performance` 为当前观察段。完整报告沿用离线审计，以下示例在项目根目录读取本机默认部署的账本。
+
+```sh
+account=run/launcher/hyper-fly/run/account
+python3.11 -B -m fly.runtime.audit --out "$account" --db "$account/costs.sqlite" \
+  | python3.11 -c 'import json,sys; p=json.load(sys.stdin)["performance"]; print(json.dumps({k:p[k] for k in ("models","versions","periods","excluded")},ensure_ascii=False,indent=2))'
+```
+
+- `models` 按风格、供应商、型号和思考档位汇总，`versions` 再区分 Root Prompt、固定模板和风控配置。已平净额含实际成交费用和资金费。迟到资金费回计原回合。AI 调用开销在审计的 `combined` 中另算。
+- `rounds` 按计划 ID 保留首笔实际成交的授权模型及参与管理的模型。多个版本共同管理、证据不足、行情不确定或资金费缺失的回合在 `excluded` 单列，不计入单一版本的胜率和盈亏比。未平仓不计胜负。
+- `periods` 从实际发出请求时开始，空仓等待也算。按相同时段比较账户权益变化和 Hyperliquid BTC 标记价涨跌，`difference_pp` 为两者相差的百分点。标记价基准不含交易成本、杠杆或资金费。端点缺价时不估算基准，期间断流会标记 `interrupted`。版本汇总的回撤取各连续观察段内的最大观测值。老账本只用已有记录归属，不补造历史基准。
+
 ## 从私有仓库发布到 VPS
 
 Launcher 运行在运维电脑上。VPS 使用 root、systemd 和 apt，建议选择系统自带 Python 3.11+ 的 Debian 或 Ubuntu。Dashboard 在 VPS 上按锁文件构建，需满足上述 Node.js 版本。仅更新引擎无需 Node.js。目标机需要能通过 SSH 访问 GitHub，并能获取所需 apt、pip、npm 依赖。

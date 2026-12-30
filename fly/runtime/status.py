@@ -8,7 +8,7 @@ import sqlite3
 
 from fly import diagnostics
 from fly.decision.session import _write
-from . import totals
+from . import performance, totals
 
 
 def snapshot(session, now, *, stopped=None):
@@ -39,6 +39,7 @@ def snapshot(session, now, *, stopped=None):
         settings=controls.snapshot() if controls else None,
         maintenance=dict(controls.maintenance_status) if controls else None,
         totals=totals.summary(getattr(session, "totals", None)),
+        performance=performance.summary(getattr(session, "performance", None)),
         review_end_ms=session.review.get("end_ms"),
         review_pending=bool(session.pending_review and now < session.pending_review["expires_ms"]),
         review_awaiting_vote=bool(review and review.waiting and session.recorder.review_gate),

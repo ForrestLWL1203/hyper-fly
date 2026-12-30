@@ -18,6 +18,7 @@ from fly.precision import positive
 from fly.report import summary
 from fly.review.history import _path as _review_path
 from fly.store import Store
+from . import attribution, performance
 from .accounting import session_costs, verify_receipts
 
 
@@ -39,9 +40,12 @@ def _reprice(receipt):
 def _evidence(store, cp):
     permissions, results, seen = {}, [], set()
     timeline, dispatched = [], {}
+    periods = []
     applied_reviews = set()
     blocked = 0
     for batch, entry in store.decision_log():
+        if "performance_closed" in entry:
+            periods.append(entry["performance_closed"])
         if sample := entry.get("cooldown_window"):
             timeline.append(dict(batch=batch, kind="cooldown_window", at_ms=sample["end_ms"], **sample))
         if transition := entry.get("cooldown_transition"):
@@ -89,7 +93,12 @@ def _evidence(store, cp):
             check(cid == _validate(frame) and cid not in permissions, "REQUEST_MISMATCH")
             permissions[cid] = (frame["held"], frame["actions"])
             dispatched[cid] = timeline[-1]
-            dispatched[cid].update(command_id=cid, orders=[])
+            dispatched[cid].update(command_id=cid, orders=[], trader=frame.get("strategy"))
+            if labels := entry.get("request_context"):
+                dispatched[cid].update(
+                    trader=labels["trader"], model=labels["model"],
+                    thinking=labels["thinking"], plan_id=labels["plan_id"],
+                )
         if "result" in entry:
             result = entry["result"]
             cid = result["command_id"]
@@ -115,7 +124,9 @@ def _evidence(store, cp):
         permissions.keys() - seen == ({pending["command_id"]} if pending else set()), "DECISION_MISSING"
     )
     quality = review(store.state, permissions, results, blocked, pending)
-    return results, quality, timeline, dispatched, applied_reviews
+    if active := cp["runtime"].get("performance"):
+        periods.append(performance.summary(active))
+    return results, quality, timeline, dispatched, applied_reviews, periods
 
 
 def _reconcile(results, costs, dispatched):
@@ -248,7 +259,7 @@ def audit(out, db=None, *, cny_per_usd=None):
             costs = stack.enter_context(Budget(db, expected_identity=identity, readonly=True))
         store.verify()
         verify_receipts(store, costs)
-        results, quality, timeline, dispatched, applied_reviews = _evidence(store, cp)
+        results, quality, timeline, dispatched, applied_reviews, periods = _evidence(store, cp)
         budget = session_costs(results, costs, model=cp["model"])
         budget["missing_receipts"] = _reconcile(results, costs, dispatched)
         review_budget = _review_budget(out, cp["recorder"]["session"], costs, applied_reviews)
@@ -257,10 +268,19 @@ def audit(out, db=None, *, cny_per_usd=None):
             if order["origin"] not in ("AI", "REPLACE"):
                 continue
             decision = dispatched.get(order["command_id"])
+            # One approved MANAGE may create several ADD/REDUCE legs, including
+            # replacements. Their command ID and owning plan must still agree.
             check(
                 decision
                 and decision.get("outcome") == "APPROVED"
-                and decision["action"] == order["action"],
+                and (
+                    decision["action"] == order["action"]
+                    or (
+                        decision["action"] == "MANAGE"
+                        and order["action"] in ("ADD", "REDUCE")
+                        and decision.get("plan_id", order["plan_id"]) == order["plan_id"]
+                    )
+                ),
                 "ORDER_DECISION_MISMATCH",
             )
             decision["orders"].append(
@@ -292,6 +312,7 @@ def audit(out, db=None, *, cny_per_usd=None):
             fills=paper["fills"],
             exit_reasons=paper["exit_reasons"],
             timeline=timeline,
+            performance=performance.report(store.state, periods, attribution.rounds(store.state, dispatched)),
             review=quality,
             budget=budget,
             review_budget=review_budget,
