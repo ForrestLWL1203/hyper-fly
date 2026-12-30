@@ -836,6 +836,8 @@ class Reducer:
         check(not any(x.parent == old_id for x in s.orders.values()), "ALREADY_REPLACED")
         if policy or (s.plan and s.plan.position_policy):
             check(not execution_plan.retired(s, prior), "ENTRY_REDUCED")
+        if o.action == "ADD" and s.plan and s.plan.single_entry:
+            check(prior.intent_id != s.plan.primary_intent, "INVALID_REPLACEMENT")
         check(o.qty <= prior.canceled, "REPLACEMENT_TOO_LARGE")
         o.intent_id, o.parent = prior.intent_id, old_id
         o.origin = "REPLACE"
@@ -1173,7 +1175,12 @@ class Reducer:
             other.plan_id == o.plan_id and other.reduce_only
             and (
                 other.filled or (other.active and other.execution == "IOC")
-                or (other.execution == "GTC" and other.status == "PENDING")
+                # A passive attached target in transit is not a decision to exit.
+                # Keep the original veto when replaying older entry policies.
+                or (other.execution == "GTC" and other.status == "PENDING" and (
+                    not s.plan.single_entry or execution_plan.pending_reduction(other)
+                    or execution_plan.exits_now(s, other)
+                ))
             )
             for other in s.orders.values()
         ), "ENTRY_REDUCED")

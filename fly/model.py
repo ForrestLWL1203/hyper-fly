@@ -162,7 +162,8 @@ def validate_command(p):
         p,
         base,
         "order_id direction plan plan_id batch_id legs qty limit_px execution "
-        "rest_ttl_ms on_expiry replaces_order_id intent_id release_reductions complete_entry position_policy " + MANAGEMENT_FIELDS,
+        "rest_ttl_ms on_expiry replaces_order_id intent_id release_reductions complete_entry "
+        "single_entry position_policy " + MANAGEMENT_FIELDS,
     )
     for name in ("command_id", "decision_id", "snapshot_id", "plan_id", "intent_id", "batch_id"):
         if name in p:
@@ -208,6 +209,11 @@ def validate_command(p):
         if "complete_entry" in p:
             check(p["complete_entry"] is True, "INVALID_ENTRY_POLICY")
             opt += " complete_entry"
+        if "single_entry" in p:
+            check(p["single_entry"] is True and p.get("complete_entry"), "INVALID_ENTRY_POLICY")
+            check("legs" not in p or (isinstance(p["legs"], list) and len(p["legs"]) == 1),
+                  "SINGLE_ENTRY_REQUIRED")
+            opt += " single_entry"
         check(p.get("direction") in ("LONG", "SHORT"), "INVALID_DIRECTION")
         plan = p.get("plan")
         keys(plan, "allow_adverse_add max_added_qty", "take_profit take_profits stop_mark_px risk_usd")

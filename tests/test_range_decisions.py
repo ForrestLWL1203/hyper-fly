@@ -12,7 +12,7 @@ from fly.models.gateway import _interpret
 from tests import test_decision_protection as protection
 from tests.test_decision_protocol import reply, raw
 from tests.test_execution_plan import manage, price, replace, race, targets
-from tests.market.test_paper import T, book, mark, gap
+from tests.market.test_paper import T, book, mark, gap, trade
 
 
 def ladder(**fields):
@@ -144,3 +144,114 @@ class RangeDecisions(TestCase):
         self.assertEqual([r["outcome"] for r in self.results], ["APPROVED"] * 4)
         self.assertFalse(s.account.qty)
         self.assertFalse(s.live())
+
+    def test_one_entry_on_new_requests_with_or_without_resting_permission(self):
+        for quotes in ((), (gap(1, "trade"),)):
+            for legs in ([price(47900), price(47800)], ladder(lo="47800", hi="47900")):
+                with self.subTest(quotes=quotes, legs=legs):
+                    row = reply(10, "OPEN", plan=protection.PLAN, legs=legs)
+                    case = protection.ProtectionContractTests()
+                    self.addCleanup(case.doCleanups)
+                    results = case.paper(row, strategy="aggressive", quotes=quotes)
+                    frame, item = case.cuts[0]
+                    self.assertFalse(case.state.orders)
+                    self.assertEqual(results[0]["reason"], "SINGLE_ENTRY_REQUIRED")
+                    obj = dict(row["reply"], id=item["id"])
+                    self.assertEqual(_interpret(item, raw(obj), {}, 1, ()), ("SINGLE_ENTRY_REQUIRED", None))
+                    self.assertNotIn("OPEN.legs", item["messages"][-1]["content"])
+                    if isinstance(legs, list) and not quotes:
+                        facts = frame.facts
+                        del facts["protocol"]["single_entry"], facts["protocol"]["range_plan"]
+                        legacy = render(Frozen(canonical(facts)))
+                        self.assertIn("多档OPEN", legacy["messages"][-1]["content"])
+                        self.assertEqual(decode(raw(dict(obj, id=legacy["id"])), legacy)["legs"], legs)
+
+    def test_new_add_after_cancel_cannot_claim_the_entry_remainder(self):
+        s = self.paper(
+            reply(500, "CANCEL", held=True, order_id="o1", review_after_cancel=True),
+            reply(650, "ADD", held=True, qty="0.001", replaces_order_id="o1"),
+            reply(800, "ADD", held=True, qty="0.001", limit_px="47801"),
+            opening=reply(10, "OPEN", plan=protection.PLAN, execution="GTC",
+                          limit_px="48000", rest_ttl_ms=45000),
+            quotes=(trade(300, "partial", "0.004", "48000"),
+                    mark(450, "47800"), book(450, "47799", "47801")))
+        self.assertEqual([d["reason"] for d in self.results[2:]], ["INVALID_REPLACEMENT", "OK"])
+        self.assertEqual(s.account.qty, D("0.005"))
+        self.assertEqual(s.plan.added, D("0.001"))
+        self.assertEqual(len(s.plan.adverse_intents), 1)
+
+    def test_attached_range_is_exclusively_gtc_and_allocates_from_nearest_target(self):
+        for short in (False, True):
+            tp = dict(lo="47000" if short else "49000", hi="47090" if short else "49090",
+                      count=4, qty="0.01", rest_ttl_ms=5000)
+            row = reply(10, "OPEN", direction="SHORT" if short else "LONG",
+                        limit_px="47990" if short else "48005",
+                        plan=dict(protection.PLAN, stop_mark_px="48500" if short else "47500",
+                                  take_profits=tp))
+            s = self.paper(opening=row)
+            self.assertTrue(s.plan.single_entry)
+            self.assertEqual([o.limit_px for o in s.live()], [47090, 47060, 47030, 47000] if short
+                             else [49000, 49030, 49060, 49090])
+            self.assertTrue(all(o.origin == "TP_LADDER" and o.execution == "GTC"
+                                and o.qty == D("0.0025") and o.reduce_only for o in s.live()))
+            self.assertEqual(self.results[0]["notes"]["ranges"], [
+                dict(tp, execution="GTC", kind="TP", mode="NEW", v=1, targets=[])])
+            for extra in (dict(execution="GTC"), dict(mode="APPEND"), dict(qty="0.01001"),
+                          dict(lo="47500", hi="48400")):
+                row["reply"]["plan"]["take_profits"] = tp | extra
+                self.assertFalse(self.paper(opening=row).orders)
+
+    def test_add_legs_match_exact_orders_in_both_directions(self):
+        for short in (False, True):
+            prices = [48100, 48200, 48300] if short else [47900, 47850, 47800]
+            opening = (reply(10, "OPEN", direction="SHORT", limit_px="47990",
+                             plan=dict(protection.PLAN, stop_mark_px="48500")) if short else None)
+            levels = [price(px, q) for px, q in zip(prices, ("0.00134", "0.00133", "0.00133"))]
+            quotes = (book(250, "48049", "48400") if short else book(250, "47700", "47951"),
+                      (550, "trade", dict(tid="sweep", px="48301" if short else "47799",
+                                           side="BUY" if short else "SELL", qty="0.004")))
+            seen = []
+            for legs in (ladder(lo=str(min(prices)), hi=str(max(prices)), count=3), levels):
+                s = self.paper(reply(300, "ADD", held=True, legs=legs), opening=opening, quotes=quotes)
+                self.assertEqual(self.results[-1]["reason"], "OK")
+                self.assertEqual(abs(s.account.qty), D("0.014"))
+                self.assertEqual(len(s.plan.adverse_intents), 3)
+                self.assertEqual(s.plan.added, D("0.004"))
+                seen.append((s.account, s.plan.stop, [(r["qty"], r["px"], r["fee"]) for r in s.fills]))
+            self.assertEqual(*seen)
+
+    def test_cycle_and_rolling_limits_are_shared_across_all_adds(self):
+        plan = dict(protection.PLAN, max_added_qty="0.025")
+        spec = ladder(lo="47700", hi="47900")
+        for update, reason in [(dict(count=6), "ADVERSE_LIMIT"), (dict(qty="0.006"), "ADVERSE_PACE")]:
+            s = self.paper(manage(add=spec | update, reduce=ladder(), stop_mark_px="47600"), plan=plan)
+            self.assertEqual(self.results[1]["reason"], reason)
+            self.assertFalse(s.live())
+            self.assertEqual(s.plan.stop, 47500)
+        first = compact("ADD", lo="47700", hi="47900", count=2)
+        s = self.paper(first, compact("ADD", at=600, lo="47600", hi="47650", qty="0.002",
+                                      count=2, mode="APPEND"), plan=plan)
+        self.assertEqual(self.results[-1]["reason"], "ADVERSE_PACE")
+        self.assertEqual([o.limit_px for o in s.live()], [47900, 47700])
+
+    def test_two_sided_management_binds_targets_by_purpose_and_revokes_adds_on_exit(self):
+        spec = ladder(lo="47700", hi="47900", count=2)
+        for fields, reason in [
+            ({}, "RANGE_MODE_REQUIRED"),
+            (dict(mode="REPLACE", targets=["o4"]), "INVALID_RANGE_TARGET"),
+            (dict(mode="REPLACE", targets=["o2", "o3"]), "OK"),
+        ]:
+            s = self.paper(manage(add=spec, reduce=ladder()),
+                           manage(600, add=dict(spec, lo="47600", **fields)))
+            self.assertEqual(self.results[2]["reason"], reason)
+            self.assertEqual([o.limit_px for o in s.live() if not o.reduce_only],
+                             [47900, 47600 if reason == "OK" else 47700])
+            self.assertEqual([o.limit_px for o in s.live() if o.reduce_only], [49000, 49030, 49060, 49090])
+        s = self.paper(manage(add=spec, reduce=ladder()),
+                       manage(600, cancel=["o2"], add=dict(spec, mode="APPEND")),
+                       reply(900, "REDUCE", held=True, qty="0.002", limit_px="48100"))
+        self.assertEqual(self.results[2]["reason"], "RANGE_APPEND_CONFLICT")
+        self.assertEqual(s.account.qty, D("0.008"))
+        self.assertEqual([o.reason for o in s.orders.values() if o.action == "ADD"], ["IMMEDIATE_REDUCE"] * 2)
+        self.assertEqual([o.origin for o in s.live()], ["AI"] * 4)
+        self.assertTrue(all(o.reduce_only for o in s.live()))

@@ -23,7 +23,7 @@ _ACTIONS = frozenset(("WAIT", "OPEN", "ADD", "REDUCE", "CLOSE", "CANCEL", "PROTE
 _SECRET = re.compile(
     r"(?<![a-z0-9])sk-[\w-]{12,}|AIza[\w-]{20,}|\bbearer\s+\S+|-----BEGIN [^-]*PRIVATE KEY", re.I
 )
-_ERRORS = {"EMPTY", "TRUNCATED", "WRONG_ID", "NOT_ALLOWED", "NOT_COMPLETE"}
+_ERRORS = {"EMPTY", "TRUNCATED", "WRONG_ID", "NOT_ALLOWED", "NOT_COMPLETE", "SINGLE_ENTRY_REQUIRED"}
 
 
 def utc_ms():

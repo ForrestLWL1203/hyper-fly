@@ -112,6 +112,6 @@ class EntryAttentionTests(TestCase):
         self.actor.pulse(T + 1)
         body = self.worker.requests[0]["messages"][-1]["content"]
         for expected in ("已收ATR14美元 1m/5m/15m/1h=160/160/160/缺", "40.5美元/BTC",
-                         "同一波动区", "各档需独立依据", "已平累计", "首成档达90%"):
+                         "同一波动区", "各档需独立依据", "已平累计", "首仓达90%"):
             self.assertIn(expected, body)
         self.actor.close(T + 2)

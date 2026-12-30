@@ -15,6 +15,11 @@ def capability(p, actions, *, held, resting):
             and p.get("position_policy") == 2 and p.get("order_plan") and resting):
         return None
     kinds = []
+    if "OPEN" in actions:
+        kinds.append("TP")
+    if held and (("ADD" in actions and not p["add_replacement_only"])
+                 or ("MANAGE" in actions and p.get("can_increase"))):
+        kinds.append("ADD")
     if held and ("REDUCE" in actions or "MANAGE" in actions):
         kinds.append("REDUCE")
     return {"v": VERSION, "kinds": kinds} if kinds else None
@@ -50,7 +55,8 @@ def _targets(spec, kind, f, state, data):
     p = f["protocol"]
     active = {
         o.order_id for o in state.live() if o.plan_id == f["plan_id"] and o.can_rest
-        and o.origin != "GUARD" and o.reduce_only == (kind == "REDUCE")
+        and o.origin != "GUARD"
+        and (o.reduce_only if kind == "REDUCE" else state.plan.counts_as_add(o))
     }
     mode = spec.pop("mode", None)
     check(mode or not active, "RANGE_MODE_REQUIRED")
@@ -81,16 +87,25 @@ def bind_ranges(data, f, state):
     action = data["action"]
     groups = []
     if action == "MANAGE":
-        groups.append((data, "reduce", "REDUCE"))
-    elif action == "REDUCE":
+        groups.extend(((data, "add", "ADD"), (data, "reduce", "REDUCE")))
+    elif action == "OPEN":
+        groups.append((data["plan"], "take_profits", "TP"))
+    elif action in ("ADD", "REDUCE"):
         groups.append((data, "legs", action))
     notes = []
     for owner, field, kind in groups:
         spec = owner.get(field)
         if not isinstance(spec, dict):
             continue
-        mode, targets = _targets(spec, kind, f, state, data)
-        buy = decimal(f["protocol"]["position"]) < 0
-        owner[field] = expand(spec, is_buy=buy, sz_decimals=f["protocol"]["sz_decimals"])
-        notes.append(dict(spec, v=1, kind=kind, mode=mode, targets=targets))
+        if action == "OPEN":
+            long = data["direction"] == "LONG"
+            mode, targets = "NEW", []
+        else:
+            long = decimal(f["protocol"]["position"]) > 0
+            mode, targets = _targets(spec, kind, f, state, data)
+        buy = long if kind == "ADD" else not long
+        owner[field] = expand(spec, is_buy=buy, sz_decimals=f["protocol"]["sz_decimals"],
+                              attached=kind == "TP")
+        notes.append(dict(spec, v=1, kind=kind, mode=mode, targets=targets,
+                          execution=spec.get("execution", "GTC")))
     return notes

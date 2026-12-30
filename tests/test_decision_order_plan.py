@@ -57,7 +57,8 @@ class OrderPlanTests(TestCase):
             mark(570, "47780"), book(570, "47779", "47781"),
         )
         self.assertIn("首笔成交即保护", self.cuts[10][1])
-        self.assertIn("整组计入首仓上限", self.cuts[10][1])
+        self.assertIn("OPEN仅一笔首仓", self.cuts[10][1])
+        self.assertNotIn("多档OPEN", self.cuts[10][1])
         self.assertIn("同一动作各档一次授权", self.cuts[300][1])
         self.assertIn("watch仅唤醒", self.cuts[300][1])
         self.assertEqual(len(self.cuts[550][0].facts["wake"]), 2)

@@ -69,6 +69,10 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
         if plan and plan.plan_id == o.plan_id and pos:
             if o.reduce_only:
                 routes = [a for a in ("REDUCE", "CLOSE") if a in actions]
+            elif plan.single_entry and o.intent_id == plan.primary_intent:
+                # Once the entry is canceled, only its already authorized,
+                # program-managed completion belongs to that same intent.
+                continue
             else:
                 # A partial entry or a previously counted adverse intent can
                 # still be completed. Never grant a new independent add here.
@@ -128,7 +132,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
         entry_reference=True,
         **(
             {"strategy": cfg.strategy, "market_reduce": True, "order_plan": 1,
-             "entry_completion": 1, "execution_plan": 1, "position_policy": 2,
+             "entry_completion": 1, "execution_plan": 1, "position_policy": 2, "single_entry": 1,
              **({"defensive_trim": 1} if "MANAGE" in actions and pos and not plan.trim_pending else {})}
             if cfg.strategy else {}
         ),
@@ -171,6 +175,8 @@ def _trade(cmd, source, f, now):
     check("complete_entry" not in source, "INVALID_FIELDS")
     if action == "OPEN" and p.get("entry_completion"):
         cmd["complete_entry"] = True
+        if p.get("single_entry") == 1:
+            cmd["single_entry"] = True
     if p.get("position_policy") in (1, 2):
         cmd["position_policy"] = p["position_policy"]
     cmd["plan_id"] = cmd["command_id"] if action == "OPEN" else f["plan_id"]
@@ -245,13 +251,21 @@ def _bind(ticket, choice, state, market):
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
+        single_entry=p.get("single_entry"),
         defensive_trim=p.get("defensive_trim"),
         range_plan=offered(p),
     )
     data = decode(choice, item)
+    action = data["action"]
+    expiry = (
+        p["deadline_ms"]
+        if action == "WAIT"
+        else integer(f["now"] + integer(data.pop("ttl_ms"), minimum=1))
+    )
+    check(now < expiry, "EXPIRED")
     ranges = bind_ranges(data, f, state)
     data.pop("id")
-    action = data.pop("action")
+    data.pop("action")
     minutes = data.pop("next_min")
     integer(now + minutes * 60_000)
     notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
@@ -263,12 +277,6 @@ def _bind(ticket, choice, state, market):
             notes["review_vote"] = data.pop("review_vote")
     watch = data.pop("watch", [])
     review = data.pop("review_after_cancel", False)
-    expiry = (
-        p["deadline_ms"]
-        if action == "WAIT"
-        else integer(f["now"] + integer(data.pop("ttl_ms"), minimum=1))
-    )
-    check(now < expiry, "EXPIRED")
     cmd = dict(
         command_id=ticket.command_id,
         decision_id=ticket.command_id,

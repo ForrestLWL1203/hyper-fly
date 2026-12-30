@@ -61,10 +61,14 @@ def _trade_fields(obj, allowed, item):
         if protected and execution_plan:
             fields.add("take_profits")
             if "take_profits" in plan:
-                check("take_profit" not in plan and isinstance(plan["take_profits"], list)
-                      and plan["take_profits"], "INVALID_TAKE_PROFIT")
-                for t in plan["take_profits"]:
-                    _fields(t, {"qty", "limit_px", "rest_ttl_ms"})
+                targets = plan["take_profits"]
+                check("take_profit" not in plan and targets, "INVALID_TAKE_PROFIT")
+                if isinstance(targets, dict):
+                    validate_range(item, "TP", targets)
+                else:
+                    check(isinstance(targets, list), "INVALID_TAKE_PROFIT")
+                    for t in targets:
+                        _fields(t, {"qty", "limit_px", "rest_ttl_ms"})
         if protected:
             fields.update(("stop_mark_px", "risk_usd"))
             positive(plan.get("stop_mark_px"), "INVALID_STOP")

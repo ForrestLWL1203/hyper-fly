@@ -302,6 +302,7 @@ def freeze(
                 "STALE_SNAPSHOT_MARK": "标记过期",
                 "STALE_SNAPSHOT_BOOK": "盘口过期",
                 "STALE_DECISION": "账户已变更",
+                "SINGLE_ENTRY_REQUIRED": "OPEN仅一笔首仓，实成后另用ADD加仓",
                 "RANGE_MODE_REQUIRED": "已有同类委托，区间须选APPEND或REPLACE",
                 "RANGE_TARGET_REQUIRED": "替换须指定目标编号",
                 "RANGE_APPEND_CONFLICT": "追加不能同时撤同类委托，重建请用REPLACE",

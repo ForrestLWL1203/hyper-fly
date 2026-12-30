@@ -74,7 +74,7 @@ def _encode(value):
         if cls is Plan and value.increase_cut_ms is None:
             del data["increase_cut_ms"]
         if cls is Plan:
-            for field in ("adjustment", "ladder", "restored", "trim", "position_policy"):
+            for field in ("adjustment", "ladder", "restored", "trim", "position_policy", "single_entry"):
                 if not getattr(value, field):
                     del data[field]
         if (
@@ -119,7 +119,7 @@ def _decode(value):
             data = dict(data, trigger_mark=None)
         if cls is Plan:
             data = {"ladder": None, "adjustment": None, "restored": ["decimal", "0"],
-                    "trim": None, "position_policy": 0, "increase_cut_ms": None, **data}
+                    "trim": None, "position_policy": 0, "increase_cut_ms": None, "single_entry": False, **data}
         names = {f.name for f in fields(cls)}
         extensions = _EXTENSIONS.get(Config if cls is JournalConfig else cls, set())
         if set(data) == names or set(data) == names - extensions:

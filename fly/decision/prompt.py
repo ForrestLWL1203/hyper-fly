@@ -47,6 +47,14 @@ def _cancel_refs(frame):
 def _range_contract(f, kinds):
     actions = f["ledger"]["actions"]
     slots = []
+    if "TP" in kinds:
+        return ("plan.take_profits可改用区间对象{lo,hi,qty总量,count整数≥2,rest_ttl_ms}。"
+                "含两端等距均量，近到远依实成量激活，零头按步长优先前档")
+    if "ADD" in kinds:
+        if "ADD" in actions and not f["protocol"]["add_replacement_only"]:
+            slots.append("ADD.legs")
+        if "MANAGE" in actions and f["protocol"].get("can_increase"):
+            slots.append("MANAGE.add")
     if "REDUCE" in kinds:
         if "REDUCE" in actions:
             slots.append("REDUCE.legs")
@@ -55,12 +63,41 @@ def _range_contract(f, kinds):
     spec = ("/".join(slots) + "可用单个区间对象代替数组"
             "{lo,hi,qty总量,count整数≥2,execution=GTC或ALO,rest_ttl_ms}。"
             "含两端等距均量，买高到低卖低到高，零头按步长优先前档，一次全挂，到期撤余")
-    if f["order_ids"]:
-        spec += ("。有同类单时区间内必给mode=APPEND追加或REPLACE整组重建"
-                 "(仅MANAGE，附targets编号数组，撤中成交则中止重建)")
-        if f["ledger"].get("order_groups"):
-            spec += "，targets可用g组或o单"
+    if f["held"] and f["order_ids"]:
+        spec += "。有同类单时区间内必给mode=APPEND追加"
+        if "MANAGE" in actions or not f["protocol"].get("single_entry"):
+            spec += "或REPLACE整组重建(仅MANAGE，附targets编号数组，撤中成交则中止重建)"
+            if f["ledger"].get("order_groups"):
+                spec += "，targets可用g组或o单"
     return spec
+
+
+def _management_terms(f):
+    p, actions = f["protocol"], f["ledger"]["actions"]
+    parts = ["MANAGE按需组合，未涉及单保留，撤换等回执再验"]
+    if p["cancel"]:
+        parts.append("cancel用o编号数组")
+    if not f["held"]:
+        return "。".join(parts)
+    if f["alo"] and p["cancel"]:
+        parts.append("replace数组{order_id,execution(ALO/GTC),limit_px,rest_ttl_ms}仅改实撤余量，首仓自动补差中只可撤，ID勿重复")
+    parts.append("reduce数组按REDUCE，含挂单或改价时连同保留单≤实仓")
+    if p.get("can_increase"):
+        parts.append("add数组按加仓授权")
+        if p.get("restore_room"):
+            parts.append(f"减后有新证据可随add给restore_qty≤{p['restore_room']}BTC且≤新增量，"
+                         "说明依据变化，单次反弹不足，不重置次数和损费")
+    else:
+        parts.append("禁增仓及改增仓单")
+    parts.append("每档仅qty,limit_px,execution及挂单rest_ttl_ms")
+    if "PROTECT" in actions:
+        parts.append("可同步收紧stop_mark_px")
+    if p.get("defensive_trim") == 1:
+        if "PROTECT" in actions:
+            parts.append("trim{mark_px,qty}设一档防御减仓，严格介于标记与新止损之间，量<余仓。"
+                         "触及时市价减一次，其他减仓抵扣，不随加仓放大，止损优先")
+        parts.append("trim省略保留，null取消")
+    return "。".join(parts)
 
 
 def _contract(f):
@@ -70,6 +107,7 @@ def _contract(f):
     plan = p.get("order_plan") == 1
     gtc = protected and p.get("execution_plan") == 1
     flexible = p.get("position_policy") == 2
+    single = plan and gtc and flexible and p.get("single_entry") == 1
     ranges = offered(p)
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
@@ -129,7 +167,9 @@ def _contract(f):
                 if plan else "，撤活动ALO可加review_after_cancel=true等确认再决策"
             )
         )
-    if "MANAGE" in actions:
+    if single and "MANAGE" in actions:
+        parts.append(_management_terms(f))
+    elif "MANAGE" in actions:
         spec = "MANAGE一次组合，按需给字段，未涉及单保留"
         if p["cancel"]:
             spec += "。cancel为活动挂单ID数组"
@@ -184,12 +224,14 @@ def _contract(f):
             if gtc:
                 opening += ("。或plan.take_profits数组，每档{qty,limit_px,rest_ttl_ms}，"
                             "合计≤开仓量，首成起按实成量依序挂GTC，"
-                            + ("止盈可不预挂，至多选一种" if flexible else "二选一"))
+                            + ("止盈可不预挂，单笔或分档自选" if single else
+                               "止盈可不预挂，至多选一种" if flexible else "二选一"))
             elif plan:
                 opening += "。分档止盈可不附此项，成交后另行提交"
             if completion:
                 opening += (
-                    "。首成档达90%撤余不补，否则首成30秒撤妥尝试一次IOC补差，原到期更早则按原约定。结束即复核"
+                    ("。首仓达90%" if single else "。首成档达90%")
+                    + "撤余不补，否则首成30秒撤妥尝试一次IOC补差，原到期更早则按原约定。结束即复核"
                 )
         if p.get("entry_reference"):
             opening += (
@@ -198,10 +240,19 @@ def _contract(f):
                 + ")、horizon_min(自首笔成交起预计持有分钟，正整数)。有据则填，未知省略，不影响唤醒"
             )
         if p.get("position_policy") in (1, 2):
-            opening += (f"。首成档外的逆势增量含待成，滚动{WINDOW_MS // 60000}分钟≤"
+            opening += ("。OPEN仅一笔首仓，实成后加仓用ADD。逆势增量" if single else "。首成档外的逆势增量")
+            opening += (f"含待成，滚动{WINDOW_MS // 60000}分钟≤"
                         f"扣除同期逆势增量后的实仓×{FRACTION:.0%}，成交前复核")
         parts.append(opening)
-    if p.get("position_policy") in (1, 2) and ("OPEN" in actions or p.get("can_increase")):
+    if single and ("OPEN" in actions or p.get("can_increase")):
+        parts.append(
+            "各档需独立依据。按依据周期对照短线ATR、盘口及往返费，止损留正常波动空间。"
+            "勿在同一波动区密集补仓或止损后照旧重开。盈利也是本金"
+        )
+        if f["held"]:
+            parts.append("逆势用why说明新增证据，比较均价改善、费用及止损增损。小波动或重复信号不足，可用watch只唤醒。"
+                         "逆向放量或深度骤降先评估撤单或退出")
+    elif p.get("position_policy") in (1, 2) and ("OPEN" in actions or p.get("can_increase")):
         watch = "可用watch只唤醒" if flexible else "通常只预挂最近1~2档，远端用watch只唤醒"
         parts.append(
             "逆势须有独立新证据，why简述。对比均价改善、费用和止损净损失增量，改善微弱勿堆仓。"
@@ -214,12 +265,16 @@ def _contract(f):
             "历史波动仅供参考。逆向放量加速、深度下降或价差扩大时先评估撤单、减仓或退出，勿机械补满。"
             "新增前看止损距离、待增全成压力损益和剩余预算，须有承接或反向成交等新证据"
         )
-    if completion and ("OPEN" in actions or "ADD" in actions):
+    if completion and not single and ("OPEN" in actions or "ADD" in actions):
         parts.append(
             "按依据周期对照短线ATR、盘口和往返成本。止损留正常波动空间，勿机械套倍数。"
             "各档需独立依据，勿在同一波动区密集补仓或止损后照旧重开。历史盈利也是本金，勿因盈亏放大风险"
         )
-    if "ADD" in actions:
+    if single and "ADD" in actions and not p["add_replacement_only"]:
+        parts.append("ADD同向，可附stop_mark_px收紧。逆势逐档预占，分次成交或原余量改价不重复计次。"
+                     "顺势须回合与余仓立即平仓均净赚，增后压力退出回合净利>0且不低于原保护和已锁底线，"
+                     "未成止盈不计，可用min_profit_usd提高底线")
+    elif "ADD" in actions:
         parts.append(
             "ADD仅补原单余量，须给replaces_order_id"
             if p["add_replacement_only"]
@@ -240,7 +295,10 @@ def _contract(f):
     if "REDUCE" in actions:
         if p.get("position_policy") in (1, 2):
             parts.append("立即减仓先撤全部增仓及补单，不得同时增仓。被动止盈每次成交也撤增仓，再加须重新决策")
-        if flexible:
+        if single:
+            parts.append("REDUCE总量<绝对仓位，浮亏也可。即使挂满，非替换纯IOC单笔或整批可立即减，"
+                         "在途止盈抵扣，实成后撤超量止盈，止损保余仓。其余≤可挂减仓量")
+        elif flexible:
             parts.append(
                 "REDUCE总量小于净仓绝对值，浮亏也可。即使挂满，非替换的纯IOC单笔或整批都可立即减，"
                 "在途止盈抵扣，按实成撤超量止盈，原止损保余仓。其余减仓合计≤可挂减仓量"
@@ -267,7 +325,12 @@ def _contract(f):
             + ("或ALO(只挂)" if f["alo"] else "")
             + ("或GTC(限价内先吃、余量挂)" if gtc and f["alo"] else "")
         )
-        if f["alo"]:
+        if single and f["alo"]:
+            parts.append(("单笔或分档自选。" if f["held"] else "")
+                         + "吃单taker，挂成maker，未成交不收费。ALO/GTC须rest_ttl_ms(挂起算)，到期撤余。"
+                         "精确单可附on_expiry{action:IOC_REMAINDER,limit_px,until_ms(绝对Unix毫秒)}"
+                         "授权撤妥吃余，须覆盖撤单及补单延迟")
+        elif f["alo"]:
             mode = "ALO"
             if gtc:
                 mode = ("单笔或分档自选，按时效、深度和成本选执行方式。" if flexible else "兼顾时效和价格优先考虑GTC，")
@@ -276,7 +339,9 @@ def _contract(f):
             parts.append(
                 mode + "须rest_ttl_ms(挂入起算)，到期撤余。可附on_expiry{action:IOC_REMAINDER,limit_px,until_ms(绝对Unix毫秒)}授权撤妥后吃余，期限须覆盖撤单及补单延迟"
             )
-        if f.get("multiple", True):  # Older frozen prompts must render byte-for-byte.
+        if single and f["held"]:
+            parts.append("多档用legs数组代顶层委托字段，勿给编号。同一动作各档一次授权，等新证据用watch仅唤醒")
+        elif not single and f.get("multiple", True):
             ladder = "多档用legs数组替代顶层价量执行及到期字段，不给编号"
             if plan and f["alo"]:
                 ladder += "，同一动作各档一次授权，过审后逐档执行，无需再确认。须等新证据时用watch仅唤醒"
@@ -406,6 +471,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
             {"strategy": f["protocol"]["strategy"]} if f.get("protocol", {}).get("strategy") else {}
         ),
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
+        **({"single_entry": 1} if f.get("protocol", {}).get("single_entry") == 1 else {}),
         **({"range_plan": ranges} if (ranges := offered(f.get("protocol", {}))) else {}),
         **({"defensive_trim": 1} if f.get("protocol", {}).get("defensive_trim") == 1 else {}),
         as_of=f["utc"],

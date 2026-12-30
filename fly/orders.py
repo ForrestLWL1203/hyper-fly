@@ -57,6 +57,8 @@ class Plan:
     position_policy: int = 0
     # Pre-exit intents must not regain their original privileges via repricing.
     increase_cut_ms: int | None = None
+    # Frozen at entry. Historical batches keep their original completion rules.
+    single_entry: bool = False
 
     @property
     def trim_pending(self):
@@ -85,6 +87,7 @@ class Plan:
                 protection_version=1,
                 initial_stop=stop,
                 ladder=[dict(t) for t in p.get("take_profits", [])] or None,
+                single_entry=command.get("single_entry", False),
             )
         check("stop_mark_px" not in p and "risk_usd" not in p, "LEGACY_PROTECTION")
         # Until the first fill this is a risk projection, never a trigger
