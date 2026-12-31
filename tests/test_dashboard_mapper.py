@@ -28,6 +28,37 @@ class DashboardContracts(TestCase):
         )
         self.index._put(self.row)
 
+    def test_decision_list_limits_all_filters_to_the_same_latest_100(self):
+        t = self.row.at
+        old_link = self.index.link(self.row.id)
+        for i in range(1, 131):
+            # Two decisions share a millisecond at the cutoff.
+            action = "OPEN" if i <= 31 else "REVIEW" if i == 32 else "WAIT"
+            self.index._put(replace(
+                self.row, id=f"d-{i:064x}", at=t + i // 2, action=action,
+                success=i != 30, tokens_in=1,
+            ))
+
+        first = mapper.decisions(self.index.page(), self.index)
+        self.assertEqual(first["counts"], dict(all=100, trades=1, REVIEW=1, WAIT=98, issues=0))
+        self.assertEqual(len(first["rows"]), 20)
+        self.assertEqual(self.index.page("trades")["rows"][0]["id"], f"d-{31:064x}")
+        self.assertEqual(self.index.page(since=t + 16)["total"], 99)
+        self.assertEqual(self.index.page(until=t + 15)["rows"], [])
+        last = self.index.page(page=999)
+        self.assertEqual((last["page"], len(last["rows"])), (5, 20))
+        self.assertEqual(last["rows"][-1]["id"], f"d-{31:064x}")
+
+        # A frozen page excludes new arrivals without resurrecting older records.
+        self.index._put(replace(self.row, id="d-" + "b" * 64, at=t + 66, success=True))
+        frozen = self.index.page(page=5, until=first["until"])
+        self.assertEqual((frozen["total"], len(frozen["rows"])), (99, 19))
+        self.assertEqual(frozen["rows"][-1]["id"], f"d-{32:064x}")
+        self.assertEqual(self.index.page("trades")["total"], 0)
+        self.assertEqual(self.index.detail(old_link)["id"], self.row.id)
+        usage = self.index.usage(t + 66)
+        self.assertEqual((usage["count"], usage["reviews"], usage["monthTokens"]), (131, 1, 130))
+
     def test_timeout_without_usage_preserves_known_monthly_tokens(self):
         day = 86_400_000
         t = self.row.at

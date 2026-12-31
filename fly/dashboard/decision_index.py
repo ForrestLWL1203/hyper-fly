@@ -32,6 +32,7 @@ from .decisions import (
 
 
 _PAGE = 20
+_RECENT_LIMIT = 100
 _APPLIED = {"TRY": "已更新交易准则", "KEEP": "已保留现有交易准则", "REVERT": "已恢复上一版交易准则"}
 _RESULTS = {
     "HOLD": "保持已有仓位，未提交新指令。",
@@ -216,9 +217,15 @@ class DecisionIndex:
     def page(self, kind="all", page=1, since=0, until=None):
         with self._lock:
             check(kind in self._keys and type(page) is int and page >= 1, "INVALID_PAGE")
+            # Apply one global cutoff before category, time and frozen-page filters.
+            # Keep the ID tie-breaker when several rows share a timestamp.
+            all_keys = self._keys["all"]
+            lower = (since,)
+            if len(all_keys) > _RECENT_LIMIT:
+                lower = max(lower, all_keys[-_RECENT_LIMIT])
             bounds = {}
             for name, keys in self._keys.items():
-                start = bisect_left(keys, (since,))
+                start = bisect_left(keys, lower)
                 stop = len(keys) if until is None else bisect_left(keys, (until,))
                 bounds[name] = start, max(start, stop)
             counts = {name: b - a for name, (a, b) in bounds.items()}
@@ -230,7 +237,7 @@ class DecisionIndex:
             rows = [self._rows[cid].render() for _, cid in reversed(items)]
             result = dict(rows=rows, counts=counts, page=page, total=total)
             if page == 1 and total > _PAGE and until is None:
-                result["until"] = self._keys["all"][-1][0] + 1
+                result["until"] = all_keys[-1][0] + 1
             return result
 
     def link(self, cid):

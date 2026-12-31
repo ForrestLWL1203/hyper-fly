@@ -52,6 +52,21 @@ test("preview decisions support stable history, filters and bidirectional links"
   assert.equal(d.inputTokens + d.outputTokens, d.tokens);
 });
 
+test("preview filters and page jumps stay within the latest 100 decisions", () => {
+  const data = createDemo("aggressive", now);
+  const sample = data.decisions[0];
+  data.decisions = Array.from({length:131}, (_, i) => ({
+    ...sample, id:String(i), time:now-i, action:i<100?"WAIT":"OPEN",
+  }));
+  const read = demoApi(data);
+  const last = read("/demo-api/decisions?page=7");
+  assert.equal(last.counts.all, 100);
+  assert.equal(last.page, 5);
+  assert.equal(last.rows.at(-1).id, "99");
+  assert.equal(read("/demo-api/decisions?kind=trades").rows.length, 0);
+  assert.equal(read("/demo-api/decisions?until=" + (now-99)).counts.all, 0);
+});
+
 test("Vite preview middleware has no SSE, write, or live fallback", () => {
   let middleware;
   previewPlugin().configureServer({middlewares:{use(handler) { middleware = handler; }}});

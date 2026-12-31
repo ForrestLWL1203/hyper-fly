@@ -103,7 +103,7 @@ export function demoApi(data = createDemo()) {
         return p && positionDetail(p);
       }
       case "/demo-api/decisions": {
-        const rows = data.decisions.filter(d => recent(d.time) && (!q.has("until") || d.time < Number(q.get("until"))));
+        const rows = data.decisions.slice(0, 100).filter(d => recent(d.time) && (!q.has("until") || d.time < Number(q.get("until"))));
         return page(rows, q, {
           all:() => true, trades:d => !["WAIT","ERROR","REVIEW"].includes(d.action),
           WAIT:d => d.action === "WAIT", REVIEW:d => d.action === "REVIEW", issues:isIssue,

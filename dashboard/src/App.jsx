@@ -14,6 +14,7 @@ import {AccountSettings} from "./AccountSettings.jsx";
 
 
 const periods=[[0,"全部时间"],[1,"今天"],[7,"近 7 天"],[30,"近 30 天"]];
+const decisionPeriods=[[0,"最近 100 条"],...periods.slice(1)];
 const sides=[["","全部方向"],["LONG","做多"],["SHORT","做空"]];
 const nav=[["positions","持仓记录"],["decisions","决策记录"],["settings","参数设置"],["account","账户设置"]];
 const pageKey=()=>nav.find(([key])=>location.hash==="#"+key)?.[0]||"positions";
@@ -173,7 +174,7 @@ export function App({auth}){
           <Select title="记录分类" kind="mobile-tabs" align="left" value={filters.kind}
             options={tabs.map(([k,text])=>[k,text+" "+count(k)])} onChange={kind=>filter({kind})}/>
           {current&&<Select title="筛选方向" icon={<FiFilter/>} options={sides} value={filters.side} onChange={side=>filter({side})}/>}
-          <Select title="筛选时间" icon={<FiCalendar/>} options={periods} value={filters.days} onChange={days=>filter({days})}/>
+          <Select title={current?"筛选时间":"筛选时间（仅最近 100 条）"} icon={<FiCalendar/>} options={current?periods:decisionPeriods} value={filters.days} onChange={days=>filter({days})}/>
           <button className="iconbtn refresh" aria-label="刷新记录" title="刷新记录" onClick={refresh}>
             <FiRefreshCw className={!page&&!records.error?"spin":""}/></button>
         </div>
