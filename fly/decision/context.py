@@ -18,10 +18,11 @@ from fly.strategies import STRATEGIES
 from fly.wake import WakePolicy
 from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
+from .entry_memory import comparison_line
 from .add_preview import preview
 from .field_issue import describe
 from .ledger import _ACTION, _REASONS, can_cancel, first_size_hint, order_refs, project
-from .market import flow_evidence, market_lines
+from .market import market_lines
 from .news import _TOPIC, news_lines
 from .prompt import MAX_ROOT_BYTES
 from .ranges import capability
@@ -260,6 +261,7 @@ def freeze(
     request=None,
     excursions=(),
     prior=None,
+    entry_reference=None,
     opening=None,
     policy=None,
     session="paper",
@@ -370,6 +372,8 @@ def freeze(
                 view["lines"].append(first_size_hint(state))
         if not owner or not opening or opening["plan_id"] != owner:
             opening = None
+        idle = focus == "entry" and idle_account(state)
+        hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"] if idle else []
         data = {
             "schema": SCHEMA,
             "session": session,
@@ -397,7 +401,7 @@ def freeze(
             "alo": "Trade" not in state.gaps and not (
                 state.plan and state.plan.exit_book_after_ms is not None
             ),
-            "market": market_lines(market, focus=focus),
+            "market": market_lines(market, focus=focus, flow_check=any(e.get("check") == "flow" for e in hits)),
             "news": news_lines(events),
             # Keep the historical decision.1 fingerprint reproducible. Decision
             # messages always use the selected market projection above.
@@ -410,17 +414,17 @@ def freeze(
         }
         if focus:
             data["market_focus"] = focus
-            if idle_account(state):
+            data["entry_timing"] = 1
+            if idle:
+                if entry_reference and (prior or {}).get("action") == "WAIT":
+                    view["lines"].append(comparison_line(entry_reference, now, hits))
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
                     price_path=2, field_rules=1,
                 )
-                hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"]
                 if hits:
                     data["recheck_entry"] = True
-                    if any(e.get("check") == "flow" for e in hits):
-                        data["market"].append(flow_evidence(market))
                     # Bind the reviewed side to the actual trigger, never to
                     # prose, an old unconfirmed observation or the new reply.
                     data["idle_wait"]["reviewed"] = sorted({

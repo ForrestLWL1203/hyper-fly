@@ -7,6 +7,7 @@ from fly.market.model import canonical
 from fly.market.reviews import WATCH_SKIP_REASONS
 from fly.model import check, identifier, integer, keys
 from fly.review.gate import offer
+from . import entry_memory
 from .context import Cut, Frozen, Texts, freeze
 from .field_issue import describe
 from .prompt import render
@@ -40,6 +41,7 @@ class Recorder:
         self._pending = {}
         self._intercepted = []
         self._prior = self._opening = None
+        self._entry_reference = None
         self.review_gate = None
 
     def to_dict(self):
@@ -51,12 +53,13 @@ class Recorder:
             last_cut=list(self.last_cut) if self.last_cut is not None else None,
             prior=deepcopy(self._prior),
             opening=deepcopy(self._opening),
+            **({"entry_reference": deepcopy(self._entry_reference)} if self._entry_reference else {}),
             intercepted=[[batch, action, code] for batch, (action, code) in self._intercepted],
         )
 
     def restore(self, data):
         """Resume only this session. A captured but unanswered cut is not a read cursor."""
-        keys(data, "version session previous last_cut prior opening intercepted")
+        keys(data, "version session previous last_cut prior opening intercepted", "entry_reference")
         check(integer(data["version"]) == 1, "INVALID_RECORDER_VERSION")
         check(data["session"] == self.session, "SESSION_MISMATCH")
         keys(data["previous"], "batch market news")
@@ -69,6 +72,10 @@ class Recorder:
                 integer(last[1], minimum=previous.market),
             )
         prior, opening = data["prior"], data["opening"]
+        reference = data.get("entry_reference")
+        if "entry_reference" in data:
+            entry_memory.validate(reference)
+            check(isinstance(prior, dict) and prior.get("action") == "WAIT", "INVALID_ENTRY_REFERENCE")
         if prior is not None:
             keys(prior, "action", "why invalid_if review plan_state")
             check(
@@ -98,6 +105,7 @@ class Recorder:
 
         self.previous, self.last_cut = previous, last
         self._prior, self._opening = deepcopy(prior), deepcopy(opening)
+        self._entry_reference = deepcopy(reference)
         self._intercepted = intercepted
         self._pending.clear()
         self.gate = Gate()
@@ -138,6 +146,7 @@ class Recorder:
             request=request,
             excursions=excursions,
             prior=self._prior,
+            entry_reference=self._entry_reference,
             opening=self._opening,
             policy=policy,
             session=self.session,
@@ -161,12 +170,14 @@ class Recorder:
             self._pending.clear()
             pending = [ticket.command_id, *(key for key in pending if key is not None)]
         if not result["blocked"]:
+            baseline = (entry_memory.snapshot(market)
+                        if values.get("idle_wait") and "OPEN" in values["ledger"]["actions"] else None)
             for command_id in pending:
-                self._pending[command_id] = (values["now"], current)
+                self._pending[command_id] = (values["now"], current, baseline)
         self.sink(frame, result)
         return ticket
 
-    def resolve(self, at, command, notes, accepted, *, batch, precheck=None):
+    def resolve(self, at, command, notes, accepted, *, batch, precheck=None, watch=()):
         # A scripted acknowledgement covers the original snapshot only. Never
         # consume fills since then, rejected responses or an older response.
         pending = self._pending.pop(command["command_id"], None)
@@ -191,6 +202,10 @@ class Recorder:
         self.previous = cut
         self._intercepted = [(b, v) for b, v in self._intercepted if b > cut.batch]
         action = command["action"]
+        self._entry_reference = (
+            entry_memory.remember(at, pending[2], watch)
+            if action == "WAIT" and pending[2] is not None else None
+        )
         self._prior = {"action": action, **notes}
         # Keep the self-report in the decision log only. The next decision can
         # have a different style and must evaluate its relevance independently.

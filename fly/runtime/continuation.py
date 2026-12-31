@@ -11,16 +11,18 @@ from fly.wake import WakePolicy
 from .recovery import commit_gap, handoff
 
 
-# Pin both sides of this upgrade. A later template edit must not replace
-# durable account memory merely because the process restarted.
+# Pin known unreviewed predecessors followed by the target seed. A template
+# edit alone must never replace durable account memory on restart.
 _INTRADAY_SEEDS = {
     "aggressive": (
         "032f2020824da44dbca08485bbc4630c35be66162ba36cfc1fd858f3989cfebc",
         "b7eb225a401ef42de34cfa2665231003b0898e257d5305c698ab06ba21647836",
+        "0a80642a9991f7dedc333f99ac2731f703c9ff4bbe69e7cedb7f64a1c95fe587",
     ),
     "conservative": (
         "bfa42ff4e0a02d574c650ce5cd2b5c65438e2baaafaabe9c771bc7479504cded",
         "f092aa1d6069f8e8b34dc927526ea9968ca625baa88826f77b3c39144e4f1999",
+        "2a002b0d36b778a8fa45030f12b3e370a892d1dfb359e11d1af1762ba862a413",
     ),
 }
 
@@ -29,8 +31,8 @@ def upgrade_seed(texts, trader, review):
     if (trader not in _INTRADAY_SEEDS or review.get("rollback")
             or review.get("end_ms") is not None):
         return texts
-    previous, current = _INTRADAY_SEEDS[trader]
-    if digest(texts.style) != previous:
+    *previous, current = _INTRADAY_SEEDS[trader]
+    if digest(texts.style) not in previous:
         return texts
     from fly.decision.context import Texts
 

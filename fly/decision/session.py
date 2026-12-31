@@ -198,7 +198,12 @@ class Session:
         metrics = STRATEGY_WATCH_METRICS if self.state.config.strategy else None
         self.scheduler = WakeScheduler.from_dict(cp["scheduler"], allowed_metrics=metrics)
         self.watch = Watch.from_dict(cp["watch"], allowed_metrics=metrics)
-        self.recorder.restore(cp["recorder"])
+        saved = cp["recorder"]
+        if "entry_reference" in cp:
+            saved = dict(saved, entry_reference=cp["entry_reference"])
+        self.recorder.restore(saved)
+        if "entry_reference" in saved:
+            check(saved["entry_reference"]["at_ms"] <= cp["now"], "INVALID_ENTRY_REFERENCE")
         self.recorder.texts = Texts(self.recorder.texts.system, cp["style"])
         self.limits = Limits.from_dict(cp["limits"])
         self.model, self.index, self.attempt = cp["model"], cp["index"], cp["attempt"]
@@ -272,6 +277,10 @@ class Session:
             in_flight=self._pending_report(),
         )
 
+        # Older engines validate the recorder keys strictly. On rollback
+        # they can ignore this optional comparison at the session boundary.
+        if "entry_reference" in cp["recorder"]:
+            cp["entry_reference"] = cp["recorder"].pop("entry_reference")
         if self.sources != "live" and (self.exit_tracker.orders or self.exit_tracker.active):
             cp["scripted_observations"] = self.exit_tracker.script_checkpoint()
         if self.sources != "live" and (partial := self.cooldown.script_checkpoint()):
@@ -415,8 +424,10 @@ class Session:
         )
         accepted = d.outcome == "SUBMITTED" and (not review or review["kind"] == "APPROVED")
         d.outcome = "ACCEPTED" if accepted else "REJECTED"
+        if accepted:
+            conditions[:] = d.arm(self.state, self.scheduler, self.watch, self.market, self.feed.cursor)
         self.recorder.resolve(
-            d.at, d.command, d.notes, accepted, batch=self.store.last_batch, precheck=d.reason
+            d.at, d.command, d.notes, accepted, batch=self.store.last_batch, precheck=d.reason, watch=d.watch
         )
         result = d.report({cid: review} if review else {})
         result.update(
@@ -429,7 +440,6 @@ class Session:
             if self._sent_recovery:
                 self._recovered = False
             self.unconfirmed.clear()
-            conditions[:] = d.arm(self.state, self.scheduler, self.watch, self.market, self.feed.cursor)
         else:
             # Never resubmit an old command. Every permitted retry takes a new
             # cut. No fast retry after an execution veto or stale reply.

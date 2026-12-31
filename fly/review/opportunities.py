@@ -9,8 +9,10 @@ from fly.precision import CONTEXT
 
 
 _HORIZONS = {"after_15m_bps": 900_000, "after_1h_bps": 3_600_000}
+INTRADAY_LINES = ("短线结构 ", "短线成交 ", "触价核对 ", "已收ATR14美元 5m/15m/1h=")
 _CONTEXT_LINES = (
-    "收盘", "已收背景 ", "小时路径", "持有波幅USD ", "滚动1h成交", "OI ", "执行与风控", "前5档", "已收量价 ", "触价核对 ", "60s", "成交缺",
+    "收盘", "已收背景 ", "小时路径", "持有波幅USD ", "滚动1h成交", "OI ", "执行与风控",
+    "前5档", "已收量价 ", "60s", "成交缺", *INTRADAY_LINES,
 )
 
 
@@ -68,7 +70,18 @@ def _examples(rows):
         keep(rows[0])
     if not recheck:
         keep(rows[-1])
-    return list(selected.values())
+    examples = list(selected.values())
+    if field == "after_1h_bps":
+        # The largest distinct 15m move may have reversed by 1h. Put it
+        # in the first pair the review tries to fit, behind any real recheck.
+        short = max(
+            (r for r in rows if r["after_15m_bps"] and r["command_id"] not in selected),
+            key=lambda r: r["after_15m_bps"].copy_abs(),
+            default=None,
+        )
+        if short:
+            examples.insert(1, short)
+    return examples
 
 
 class OpportunityProbe:
@@ -210,6 +223,7 @@ class OpportunityProbe:
             hl_mark=market,
         )
         minutes, candidates, outcomes = Counter(), [], Counter()
+        checks = Counter()
         for row in rows:
             accepted = row["outcome"] in ("ACCEPTED", "APPROVED")
             if "entry_watch" in row:
@@ -229,6 +243,12 @@ class OpportunityProbe:
             watch, delay = row.get("watch"), row.get("next_min")
             summary["wait_entry_allowed"] += 1
             summary["wait_entry_with_watch"] += bool(watch)
+            # Count approved reminders (including unsampled paths), not
+            # decisions, price legs, hits, or skipped model proposals.
+            for item in watch or ():
+                key = item.get("check") if isinstance(item, dict) else None
+                if isinstance(key, str) and key in WATCH_CHECKS:
+                    checks[key] += 1
             if delay is not None:
                 minutes[str(delay)] += 1
             # A response can belong to this window even if its snapshot does not.
@@ -260,6 +280,8 @@ class OpportunityProbe:
                 )
             )
         summary["next_min_counts"] = dict(minutes)
+        if checks:
+            summary["watch_checks"] = dict(checks)
         if outcomes:
             summary["entry_watch_results"] = dict(outcomes)
         if orders and rested:

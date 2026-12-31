@@ -95,6 +95,61 @@ class EntryAttentionTests(_EntrySession):
         self.assertNotIn("10s变化", held)
         self.next_prompt(110, "首仓执行结束")
 
+    def test_hourly_thesis_can_enter_immediately_and_exit_before_short_horizon(self):
+        self.submit(basis_tf="1h", horizon_min=15, invalid_if="跌破支撑",
+                    why="趋势偏多｜短线约15分钟｜突破延续")
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        held = self.worker.requests[-1]["messages"][-1]["content"]
+        for item in ('"basis_tf":"1h"', '"horizon_min":15', "跌破支撑", "突破延续"):
+            self.assertIn(item, held)
+        self.worker.answer("WAIT", held=True, next_min=5)
+        self.actor.pulse(T + 120)
+        for at in range(3000, 300001, 3000):
+            self.feed(mark(at), book(at))
+            self.actor.pulse(T + at + 1)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.feed(mark(300120, "48300"), book(300120, "48299", "48301"))
+        self.actor.pulse(T + 300121)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.worker.answer("CLOSE", held=True, why="已到目标", next_min=15)
+        self.actor.pulse(T + 300130)
+        self.actor.pulse(T + 300231)
+        self.assertFalse(self.actor.state.account.qty)
+        self.assertEqual(len(self.actor.state.fills), 2)
+        self.actor.close(T + 300240)
+        self.assertTrue(self.db.verify())
+
+    def test_fifteen_minute_pullback_keeps_original_thesis_and_stop(self):
+        self.submit(basis_tf="1h", horizon_min=120, invalid_if="失守47500", why="小时趋势延续")
+        self.worker.answer("WAIT", held=True, next_min=15)
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 121)
+        for at in range(3000, 900001, 3000):
+            price = 48000 - at // 3000
+            self.feed(mark(at, str(price)), book(at, str(price - 1), str(price + 1)),
+                      trade(at, str(at), "0.01", str(price)))
+            self.actor.pulse(T + at + 1)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.actor.pulse(T + 900121)
+        self.assertEqual(len(self.worker.requests), 3)
+        body = self.worker.requests[-1]["messages"][-1]["content"]
+        for term in ('"horizon_min":120', "小时趋势延续", "失守47500", "标记止损47500"):
+            self.assertIn(term, body)
+        self.assertNotIn("短线结构 ", body)
+        self.worker.answer("WAIT", held=True, why="支撑未破，保留原止损", next_min=5)
+        self.actor.pulse(T + 900130)
+        self.actor.pulse(T + 900131)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.feed(mark(900200, "47499"), book(900200, "47498", "47500"))
+        self.actor.pulse(T + 900201)
+        self.actor.pulse(T + 900301)
+        self.assertFalse(self.actor.state.account.qty)
+        self.assertEqual(self.actor.state.rounds[-1]["reason"], "STOP")
+        self.actor.close(T + 900302)
+        self.assertTrue(self.db.verify())
+
     def test_old_deferred_shocks_do_not_contaminate_the_next_prompt(self):
         self.submit()
         self.actor._remember(dict(observations=[

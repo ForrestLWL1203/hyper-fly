@@ -109,8 +109,45 @@ def _management_terms(f):
     return "。".join(parts)
 
 
-def _entry_terms(f):
+def _entry_terms(f, *, gtc):
     """An executable offer and a question for later review have different authority."""
+    if f.get("entry_timing") != 1:
+        return _legacy_entry_terms(f)
+    can_open = "OPEN" in f["ledger"]["actions"]
+    terms = []
+    if can_open:
+        terms.append("现在入场用OPEN单笔IOC，不带trigger")
+        if f["alo"]:
+            terms.append("只差成交价用OPEN挂" + ("GTC或ALO" if gtc else "ALO"))
+        if f["protocol"].get("entry_trigger") == 1:
+            terms.append(
+                "只差HL成交价路径则预授权OPEN单笔IOC，顶层trigger只含operator、value、ttl_ms，可选then。"
+                "首价须尚未满足。trigger.ttl_ms自登记起60000～3600000整数毫秒，覆盖预期触价及执行延迟。"
+                "多单limit_px≥末价且止损低于整条路径，空单相反。触发前可撤，命中过风控执行一次，不再询问。"
+                "勿带watch、legs、replaces_order_id、rest_ttl_ms或on_expiry。条件单next_min优先15"
+            )
+        else:
+            terms.append("本轮不可用trigger")
+    terms.append(
+        "WAIT默认只定时。到价还需新证据才给顶层watch数组，仅复核。每项仅含metric(HL的price成交/mark标记/mid中价)、"
+        "operator、value、可选then，以及必填的direction(LONG/SHORT)和check(flow主动成交/depth盘口深度/oi持仓量)。"
+        "勿填id。顶层review写各候选核对的指标、窗口和通过标准"
+    )
+    terms.append(
+        "价格路径首步operator只用<=或>=，value为价格字符串。多步用then数组续接1～2个反向交替的价格字符串，"
+        "勿拆项，单点省略then。watch最多64项，已满足的起点须先离开，任一路径完成即复核。"
+        "同方向同metric同check的相反单点会忽略。触价仍WAIT后15分钟内不再触价唤醒"
+    )
+    if can_open:
+        terms.append(
+            "普通开仓附watch去掉direction、check和then，仅复核，"
+            f"距本轮答复至少{f['policy']['min_minutes']}分钟，不能代替止损或撤单"
+        )
+    return "。".join(terms)
+
+
+def _legacy_entry_terms(f):
+    """Preserve the exact contract for previously frozen decision frames."""
     terms = ""
     if f["protocol"].get("entry_trigger") == 1:
         terms = (
@@ -145,7 +182,7 @@ def _contract(f):
     completion = plan and p.get("entry_completion") == 1
     focus = f.get("market_focus")
     if focus and (f.get("idle_wait") or {}).get("price_path") == 2:
-        watch = _entry_terms(f)
+        watch = _entry_terms(f, gtc=gtc)
     elif p.get("entry_trigger") == 1:
         watch = (
             "只差价格确认且风险收益合适，优先预授权，不反复WAIT。用OPEN单笔IOC，加顶层"
@@ -242,12 +279,17 @@ def _contract(f):
                 "勿仅因缩量或到时离场，勿借长周期扛单。可提前减仓或全平，why说明新证据或保护利润的依据"
             )
     if "CANCEL" in actions:
+        pending_entry = "，未触发的条件开仓可撤，不能改价或追加。WAIT保留原单，无新反证勿反复撤改，next_min优先15"
+        if f.get("entry_timing") == 1 and p.get("awaiting_trigger"):
+            pending_entry = (
+                "，原条件单仍有效就WAIT保留，勿重复批准。仅有新证据表明计划失效才撤并在why说明。"
+                "不能改价或追加，next_min优先15"
+            )
         parts.append(
             "CANCEL给order_id="
             + _cancel_refs(f)
             + (
-                "，未触发的条件开仓可撤，不能改价或追加。WAIT保留原单，无新反证勿反复撤改，next_min优先15"
-                if p.get("awaiting_trigger") else
+                pending_entry if p.get("awaiting_trigger") else
                 "，分步改价先撤活动ALO/GTC，可附review_after_cancel=true等撤妥后另判" if gtc else
                 "，改价先撤活动ALO并给review_after_cancel=true，撤妥后按实撤余量重新决策"
                 if plan else "，撤活动ALO可加review_after_cancel=true等确认再决策"
@@ -550,7 +592,19 @@ def _body(f, short_id, mode):
         lines.append("上次已处理 " + _note(f["prior"]))
     elif not ledger["changes"]:
         lines.append("无上轮")
-    if f.get("recheck_entry") and (f.get("idle_wait") or {}).get("price_path") == 2:
+    if f.get("entry_timing") == 1 and idle:
+        if f.get("recheck_entry"):
+            lines.append(
+                "先裁决原候选。价格路径已完成，按上轮review核对指定指标实值与原标准，不增加条件或挪价。"
+                + ("达标且净优势仍在就直接OPEN，无需再等确认。" if "OPEN" in ledger["actions"] else "")
+                + "仍WAIT须在why指出未达项、缺失项或具体新反证，缺数据写未知。本轮不续订已复核方向的提醒。"
+            )
+        elif (f.get("prior") or {}).get("action") == "WAIT" and "OPEN" in ledger["actions"]:
+            lines.append(
+                "对照上轮review判断变化。定时到期不代表已触价。若现价已有净优势可直接入场，"
+                "只差价格优先委托。改判说明新依据，原判断未变勿反复缩短间隔。"
+            )
+    elif f.get("recheck_entry") and (f.get("idle_wait") or {}).get("price_path") == 2:
         lines.append(
             "先裁决原候选。价格路径已完成，why对照上轮review写明指定指标实值与标准，未提供写未知。"
             "达标且仍有净优势就OPEN。放弃须指出未达项、缺失项或新反证，勿追加确认或再次等同一价格。"

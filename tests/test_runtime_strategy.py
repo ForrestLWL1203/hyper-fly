@@ -170,13 +170,17 @@ class StrategyTests(unittest.TestCase):
 
     def test_notice_survives_unanswered_prompt_and_replay_ignores_later_preset_edits(self):
         self.stop()
+        with Store(self.path, compact=True) as db:
+            self.assertIn("entry_reference", db.decision_checkpoint())
         switch_strategy(self.root, "conservative", now=T + 250, paused=False)
         with Store(self.path, compact=True) as db:
+            self.assertNotIn("entry_reference", db.decision_checkpoint())
             actor = self.actor(db, 300)
             actor.control("start", T + 300)
             self.feed(actor, 310)
             first = actor.worker.requests[0]["messages"][-1]["content"]
             self.assertIn("已切换至保守型，当前空仓", first)
+            self.assertNotIn("上轮空仓快照", first)
             actor.close(T + 320)
         with patch.dict("fly.strategies._LIMITS", {"conservative": ("0.15", "0.4", "0.003", 1)}):
             with Store(self.path, compact=True) as db:

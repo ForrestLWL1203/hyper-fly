@@ -6,6 +6,7 @@ from decimal import localcontext
 from fly.decision.wire import ENTRY_REFERENCES, valid_entry_reference
 from fly.precision import CONTEXT, ZERO
 from fly.state import State
+from .opportunities import INTRADAY_LINES
 
 
 def _entry(orders, trades, openings):
@@ -36,8 +37,9 @@ def _entry(orders, trades, openings):
             )
     for line in result.get("market", ()):
         if line.startswith("持有波幅USD "):
-            context["volatility"] = line
-            break
+            context.setdefault("volatility", line)
+        elif line.startswith(INTRADAY_LINES) and line != "已收ATR14美元 5m/15m/1h=缺/缺/缺":
+            context.setdefault("intraday", []).append(line)
     return dict(
         entry_command_id=cid,
         entry_why=notes.get("why"),

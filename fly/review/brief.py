@@ -49,6 +49,11 @@ def _watch_evidence(header):
     hits = [item for item in wake.split("、") if "条件命中" in item]
     if hits:
         data["triggered_by"] = hits[:2]
+        # Only compare what the recheck actually saw. Never backfill the
+        # baseline from a different WAIT, a later quote or a new reminder.
+        baseline = next((line for line in header if line.startswith("上轮空仓快照（")), None)
+        if baseline:
+            data["prior_market"] = baseline
     for line in header:
         if line.startswith("上次已处理 "):
             try:

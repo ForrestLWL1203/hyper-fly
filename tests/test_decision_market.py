@@ -130,7 +130,11 @@ class DecisionMarketTests(unittest.TestCase):
         windows = hl["flow"]["seconds"]
         windows["900"] = dict(prints=5, quote_volume="100000", full_history=True, buy_pct="68")
         windows["300"] = dict(windows["900"], buy_pct="36", full_history=False)
-        self.assertNotIn("主买/卖", " ".join(market_lines(snap, focus="entry")))
+        entry = "\n".join(market_lines(snap, focus="entry"))
+        self.assertIn("短线成交 15m成交100k USD 主买/卖68/32% 5m主动成交未知", entry)
+        self.assertNotIn("触价核对", entry)
+        checked = "\n".join(market_lines(snap, focus="entry", flow_check=True))
+        self.assertEqual(checked, entry.replace("短线成交 ", "触价核对 "))
         self.assertIn("15m成交100k USD 主买/卖68/32% 5m主动成交未知", flow_evidence(snap))
         windows["300"]["full_history"] = True
         self.assertIn("5m成交100k USD 主买/卖36/64%", flow_evidence(snap))
@@ -139,6 +143,7 @@ class DecisionMarketTests(unittest.TestCase):
             self.assertIn("15m主动成交未知", flow_evidence(snap))
         for status in ("stale", "gap"):
             hl["health"]["trade"]["status"] = status
+            self.assertNotIn("主买/卖", " ".join(market_lines(snap, focus="entry")))
             self.assertNotIn("主买/卖", flow_evidence(snap))
             self.assertIn("主动成交未知", flow_evidence(snap))
 
@@ -186,6 +191,22 @@ class DecisionMarketTests(unittest.TestCase):
             windows[name]["closed"]["open_ms"] -= HOUR
         self.assertNotIn("小时路径", view("entry"))
         self.assertNotIn("OPEN", view("entry"))
+
+    def test_short_path_only_for_entry_timing_uses_last_closed_intervals(self):
+        end = T - T % HOUR
+        # The last minute is in the new 5m and 15m bars. Both are still open.
+        rows = [[end + i * MINUTE, "100", "200", "99", str(100 + i), "1"] for i in range(61)]
+        now = end + HOUR + MINUTE - T
+        self.step(row("seed", now, dict(interval="1m", rows=rows)), book(now))
+        snap = self.market.snapshot()
+        entry = "\n".join(market_lines(snap, focus="entry"))
+        self.assertIn("短线结构 已收由旧到新 15m=114→129→144→159 5m=144→149→154→159", entry)
+        self.assertLess(entry.index("执行与风控"), entry.index("短线结构"))
+        self.assertNotIn("短线结构", "\n".join(market_lines(snap, focus="manage")))
+        windows = snap["venues"]["hl"]["candles"]["windows"]
+        windows["5m"]["recent_closes"][-1] = "160"
+        windows["15m"]["closed"]["open_ms"] -= 15 * MINUTE
+        self.assertNotIn("短线结构", "\n".join(market_lines(snap, focus="entry")))
 
     def test_strategy_shows_range_location_and_distinct_watch_prices(self):
         # The market traded between 43k and 46k but the latest hour was narrower.

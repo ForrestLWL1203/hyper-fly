@@ -673,6 +673,8 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
             accepted = decision.outcome == "SUBMITTED" and not rejected
             if accepted and decision.fixture is not None:
                 decision.outcome = "ACCEPTED"
+            if accepted:
+                conditions[:] = decision.arm(state, scheduler, watch, market, cursor)
             if recorder is not None:
                 recorder.resolve(
                     decision.at,
@@ -681,9 +683,8 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
                     accepted,
                     batch=store.last_batch,
                     precheck=decision.reason,
+                    watch=decision.watch,
                 )
-            if accepted:
-                conditions[:] = decision.arm(state, scheduler, watch, market, cursor)
         request = scheduler.observe(
             state, records, hits, conditions=conditions, external=external, market=market
         )

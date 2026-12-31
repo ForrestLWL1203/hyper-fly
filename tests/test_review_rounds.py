@@ -137,6 +137,17 @@ class RoundTests(unittest.TestCase):
         gap, _ = send(state, "Gap", dict(stream="Mark", active=True))
         self.assertIsNone(review(gap, obs=obs)[0]["net_usd"])
 
+    def test_intraday_context_comes_only_from_the_original_entry(self):
+        state, _ = observed(events())
+        volatility = "持有波幅USD 1h/2h/3h/4h高低差中位数=210/320/490/540"
+        short = ["短线结构 15m=84500→85000", "短线成交 5m买60%", "已收ATR14美元 5m/15m/1h=70/110/250"]
+        original = entry(state.fills[0]["time_ms"])
+        original["market"] = [short[0], volatility, "已收ATR14美元 1m/5m/15m/1h=缺", *short[1:]]
+        later = dict(entry(state.now + 1), market=["短线结构 15m=85000→85500"])
+        (row,) = review(state, [original, later], start=state.now)
+        self.assertEqual(row["entry_context"]["volatility"], volatility)
+        self.assertEqual(row["entry_context"]["intraday"], short)
+
     def test_late_settlement_adjusts_only_the_known_closed_round(self):
         state, obs = observed(events())
         after, _ = send(

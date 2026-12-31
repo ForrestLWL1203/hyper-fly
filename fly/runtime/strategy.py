@@ -48,6 +48,7 @@ def _checkpoint(cp, event, batch):
     scheduler = WakeScheduler(WakePolicy.parse(cp["scheduler"]["policy"]))
     watch = Watch()
     watch.replace({"conditions": []}, cp["cursor"])
+    cp.pop("entry_reference", None)
     cp.update(
         now=at,
         style=texts.style,

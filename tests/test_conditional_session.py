@@ -309,17 +309,49 @@ class ConditionalLiveTests(_EntrySession):
         self.assert_flat()
         self.finish(202)
 
-    def test_review_due_at_last_touch_waits_for_the_entry_receipt(self):
-        self.arm(trigger=dict(operator=">=", value="48060", ttl_ms=300000), next_min=3)
-        for at in range(3000, 180001, 3000):
+    def touch_at_scheduled_review(self):
+        # The identical print arrives exactly 15 minutes after either reply.
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 900010)
+        for at in range(3000, 900001, 3000):
             self.advance(at + 1, *tick(at, 48000))
-        self.advance(180210, *tick(180010, 48060))
         self.assertEqual(len(self.worker.requests), 1)
-        self.advance(180251, book(180250, "48059", "48061"))
+        self.advance(900210, *tick(900010, 48060))
+        self.assertFalse(self.actor.state.fills)
+
+    def test_review_due_at_last_touch_waits_for_the_entry_receipt(self):
+        self.arm(trigger=dict(operator=">=", value="48060", ttl_ms=1200000), next_min=15)
+        self.touch_at_scheduled_review()
+        self.assertEqual(len(self.worker.requests), 1)
+        self.advance(900251, book(900250, "48059", "48061"))
+        fill, = self.actor.state.fills
+        self.assertEqual(fill["time_ms"], T + 900250)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
         self.assertEqual(len(self.worker.requests), 2)
         self.assertTrue(self.worker.requests[-1]["held"])
-        self.assertIn("ENTRY_RESULT", self.actor.log["wake"]["reasons"])
-        self.finish(180252)
+        self.assertIn("标记止损47500", self.worker.requests[-1]["messages"][-1]["content"])
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.finish(900252)
+
+    def test_watch_at_same_touch_only_reviews_previous_decision_once(self):
+        self.advance(1, *tick(0, 48000))
+        why, review = "突破仍缺成交证据", "触及48060复核主动买入"
+        watch = dict(direction="LONG", metric="price", operator=">=", value="48060", check="flow")
+        self.worker.answer("WAIT", next_min=15, why=why, review=review, watch=[watch])
+        self.advance(10)
+        self.advance(11)
+        self.touch_at_scheduled_review()
+        self.assertCountEqual(self.actor.log["wake"]["reasons"], ["watch", "SCHEDULED"])
+        self.advance(900251, book(900250, "48059", "48061"))
+        self.assertEqual(len(self.worker.requests), 2)
+        request = self.worker.requests[-1]
+        self.assertFalse(request["held"])
+        lines = request["messages"][-1]["content"].splitlines()
+        prior = json.loads(next(s.removeprefix("上次已处理 ") for s in lines if s.startswith("上次已处理 ")))
+        self.assertEqual((prior["action"], prior["why"], prior["review"]), ("WAIT", why, review))
+        self.assert_flat()
+        self.assertFalse(self.actor.state.orders)
+        self.finish(900252)
 
     def test_model_can_cancel_armed_order_from_the_next_snapshot(self):
         oid = self.arm(

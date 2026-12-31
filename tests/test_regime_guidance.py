@@ -25,6 +25,7 @@ class RegimeGuidanceTests(TestCase):
         for name in STRATEGIES:
             root = Texts.read(trader=name).style
             self.assertEqual(root, style_for(root, strategy=name))
+            self.assertNotIn("几十分钟到数小时", root)
             for detail in ("震荡", "短线", "趋势", "等待", "滑点", "止损", "止盈", "小时级"):
                 self.assertIn(detail, root)
             roots.add(root)
@@ -80,8 +81,11 @@ class RegimeGuidanceTests(TestCase):
                         "上沿", "下沿", "持有周期", "触发仅复核", "能否到达", "止损后",
                         "整体偏多、偏空或中性", "短线或小时级及预计时长", "触发点与决策依据",
                         "1～4小时", "止盈止损距离", "无最低持有时间",
+                        "10～20分钟短线", "独立于看盘周期和复核间隔", "无trigger的IOC",
+                        "单根15m反向K线", "不足以减平或收紧止损", "勿只平移门槛",
                     ):
                         self.assertIn(detail, system)
+                    self.assertNotIn("优先评估1～4小时", system)
                     self.assertNotIn("跨日", system)
                     why = "震荡中性｜短线约45分钟｜区间内部净空间有限，观察两侧边界"
                     actor.worker.answer(
@@ -100,6 +104,9 @@ class RegimeGuidanceTests(TestCase):
                     self.assertIn("区间回归和趋势延续", instructions)
                     self.assertIn("远端突破", instructions)
                     self.assertIn("止盈止损距离", instructions)
+                    self.assertIn("平等评估10～20分钟短线和小时级", instructions)
+                    self.assertIn("单根反向K线", instructions)
+                    self.assertNotIn("优先1～4小时", instructions)
                     evidence = json.loads(data)
                     self.assertEqual(evidence["current_style"], saved)
                     self.assertIn(why, [case["why"] for case in evidence["entry_cases"]])

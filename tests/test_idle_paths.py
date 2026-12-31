@@ -91,6 +91,8 @@ class PathTests(_EntrySession):
         frame = self.worker.requests[-1]
         message = frame["messages"][-1]["content"]
         self.assertIn("指定指标实值", message)
+        baseline = next(s for s in message.splitlines() if s.startswith("上轮空仓快照"))
+        self.assertIn("HL买卖49012/49014", baseline)
         flow = next(s for s in message.splitlines() if s.startswith("触价核对 "))
         other = dict(direction="LONG", metric="price", operator="<=", value="48600", check="depth")
         self.worker.answer("WAIT", why="无法核验主动卖出", review="另看支撑买盘", watch=[other], next_min=30)
@@ -102,8 +104,11 @@ class PathTests(_EntrySession):
         data = review_body(render(window(self.db, preview=True, start_ms=T + 20)))
         self.assertEqual(data["opportunities"]["entry_watch_wakes"], 1)
         self.assertEqual(data["opportunities"]["entry_watch_results"], {"WAIT": 1})
+        self.assertEqual(data["opportunities"]["watch_checks"], {"depth": 1})
         case, = data["entry_cases"]
         self.assertEqual(case["prior_review"], "上冲后跌破49000评估短空")
+        self.assertEqual(case["prior_market"], baseline)
+        self.assertNotIn(baseline, case["market"])
         self.assertIn("49100→49000 原候选做空 待核对主动成交", case["triggered_by"][0])
         self.assertIn(flow, case["market"])
         self.assertEqual(case["why"], "无法核验主动卖出")
@@ -251,8 +256,9 @@ class PathTests(_EntrySession):
     def test_unqualified_2332_touch_cannot_ask_the_model_for_the_missing_second_leg(self):
         self.quote(0, 48900)
         body = self.worker.requests[0]["messages"][-1]["content"]
-        for term in ("OPEN单笔IOC", "trigger.ttl_ms", "勿拆项", '"then":["102"],"check":"flow"'):
+        for term in ("OPEN单笔IOC", "trigger.ttl_ms", "勿拆项", "必填的direction", "和check("):
             self.assertIn(term, body)
+        self.assertNotIn('"check":"flow"', body)
         self.worker.answer("WAIT", next_min=30, review="回踩收回再做多，冲高受阻再做空", watch=[
             dict(direction="LONG", metric="price", operator="<=", value="48750"),
             dict(direction="SHORT", metric="price", operator=">=", value="49180"),

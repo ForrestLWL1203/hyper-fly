@@ -159,20 +159,23 @@ def _pressure(window, label):
     return result
 
 
-def flow_evidence(snapshot):
-    """Short execution evidence only for a current, explicit flow watch."""
+def flow_evidence(snapshot, *, recheck=True):
+    """Do not present a partial trade window as a completed buy/sell split."""
+    prefix = "触价核对 " if recheck else "短线成交 "
     hl = snapshot.get("venues", {}).get("hl", {})
     if _status(hl, "trade") or _age(hl, "trade") is None:
-        return "触价核对 主动成交未知（逐笔不可用）"
+        return prefix + "主动成交未知（逐笔不可用）" if recheck else None
     windows = (hl.get("flow") or {}).get("seconds", {})
     parts = []
+    observed = False
     for key, label in (("900", "15m"), ("300", "5m")):
         window = windows.get(key) or {}
         if window.get("full_history") is True and _prints(window) and _buy_pct(window) is not None:
             parts.append(_pressure(window, label))
+            observed = True
         else:
             parts.append(label + "主动成交未知")
-    return "触价核对 " + " ".join(parts)
+    return prefix + " ".join(parts) if observed or recheck else None
 
 
 def _flow(hl, compact):
@@ -452,11 +455,11 @@ def _reference(hl, bn, comparison):
     return " ".join(["Binance", *parts, comparison_line]) if parts else comparison_line
 
 
-def _hourly_path(hl, now):
+def _close_path(hl, now, periods, label):
     """A single green bar cannot distinguish a rebound from a sustained move."""
     windows = hl.get("candles", {}).get("windows", {})
     paths = []
-    for name in ("1h", "4h", "8h", "12h"):
+    for name in periods:
         bar = _latest_bar(windows, name, now)
         if not bar:
             continue
@@ -465,10 +468,10 @@ def _hourly_path(hl, now):
             prices = [_number(px) for px in closes[-4:]]
             if all(px is not None and px > 0 for px in prices) and prices[-1] == _number(bar.get("close")):
                 paths.append(name + "=" + "→".join(_fmt(px) for px in prices))
-    return ["小时路径 已收由旧到新 " + " ".join(paths)] if paths else []
+    return [label + " 已收由旧到新 " + " ".join(paths)] if paths else []
 
 
-def _focused_market(snapshot, hl, bn, focus):
+def _focused_market(snapshot, hl, bn, focus, flow_check):
     now = snapshot["as_of_ms"]
     quotes = _quotes(hl, snapshot.get("execution", {}), False, current_only=True)
     structure = _structure(hl, now, focus=focus)
@@ -479,21 +482,25 @@ def _focused_market(snapshot, hl, bn, focus):
         quotes[0],
         _trends(hl, False, hourly_at=now),
         *structure[1:],
-        *_hourly_path(hl, now),
+        *_close_path(hl, now, ("1h", "4h", "8h", "12h"), "小时路径"),
         *_holding_ranges(hl, now),
         _costs(hl, now, False, hourly=True),
     ]
     if fresh and hour.get("full_history") is True and _prints(hour):
         lines.append("滚动" + _pressure(hour, "1h"))
-    # On a flat account, keep liquidity and volatility for sizing, limit
-    # prices and the protective stop, without short directional votes.
+    # Hourly structure first. Short execution evidence is never a wake signal.
     lines += [
         "执行与风控",
         *quotes[1:],
         *_noise(hl, now, strategy=True),
         *structure[:1],
     ]
-    if focus == "manage":
+    if focus == "entry":
+        lines.extend(_close_path(hl, now, ("15m", "5m"), "短线结构"))
+        evidence = flow_evidence(snapshot, recheck=flow_check)
+        if evidence:
+            lines.append(evidence)
+    elif focus == "manage":
         lines.append(" ".join(
             _pressure(flows.get(k, {}), label) for k, label in (("900", "15m"), ("300", "5m"))
         ) if fresh else "成交缺")
@@ -502,7 +509,7 @@ def _focused_market(snapshot, hl, bn, focus):
     return lines
 
 
-def market_lines(snapshot: dict, *, compact=False, focus=None) -> list[str]:
+def market_lines(snapshot: dict, *, compact=False, focus=None, flow_check=False) -> list[str]:
     """The source supplies freshness and alignment under its own replay policy."""
     if snapshot.get("source") == "cached_observation":
         return ["行情仅有旧缓存 HL不可执行 Binance未知"]
@@ -510,7 +517,7 @@ def market_lines(snapshot: dict, *, compact=False, focus=None) -> list[str]:
     hl, bn = venues.get("hl", {}), venues.get("binance", {})
     with localcontext(CONTEXT):
         if focus is not None:
-            return _focused_market(snapshot, hl, bn, focus)
+            return _focused_market(snapshot, hl, bn, focus, flow_check)
         return [
             *_quotes(hl, snapshot.get("execution", {}), compact),
             _flow(hl, compact),

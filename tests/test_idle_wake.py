@@ -257,6 +257,7 @@ class IdleWakeTests(_EntrySession):
         self.assertIn("SCHEDULED", self.actor.log["wake"]["reasons"])
         message = self.worker.requests[-1]["messages"][-1]["content"]
         self.assertIn("对照上轮review判断变化", message)
+        self.assertIn("当时登记1条提醒 LONG price≥$48500 flow", message)
         self.assertNotIn("价格路径已完成", message)
         self.finish(due + 2)
 
@@ -280,6 +281,17 @@ class IdleWakeTests(_EntrySession):
 class SeedUpgradeTests(_EntrySession):
     strategy = "conservative"
 
+    def test_only_unreviewed_known_predecessors_receive_the_new_horizon_guidance(self):
+        for strategy, versions in continuation._INTRADAY_SEEDS.items():
+            candidate = Texts.read(trader=strategy)
+            self.assertEqual(digest(candidate.style), versions[-1])
+            old = Texts.read(trader=strategy, saved_style="之前的模板")
+            for version in versions[:-1]:
+                with patch.object(continuation, "digest", side_effect=[version, versions[-1]]):
+                    self.assertEqual(continuation.upgrade_seed(old, strategy, {}), candidate)
+            self.assertIs(continuation.upgrade_seed(old, strategy, {}), old)
+            self.assertIs(continuation.upgrade_seed(candidate, strategy, {}), candidate)
+
     def test_resume_records_only_the_known_unreviewed_seed_upgrade(self):
         self.submit()
         self.worker.answer("WAIT", held=True, next_min=5)
@@ -290,7 +302,7 @@ class SeedUpgradeTests(_EntrySession):
         self.assertTrue(qty and stop)
         old = self.actor.recorder.texts
         new = Texts.read(trader=self.strategy, saved_style="已更新的模拟模板。")
-        self.assertEqual(digest(old.style), continuation._INTRADAY_SEEDS[self.strategy][1])
+        self.assertEqual(digest(old.style), continuation._INTRADAY_SEEDS[self.strategy][-1])
         replacement = {self.strategy: (digest(old.style), digest(new.style))}
         original = Texts.read
 

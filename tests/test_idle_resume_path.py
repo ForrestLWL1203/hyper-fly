@@ -29,7 +29,11 @@ class IdleResumePathTests(_EntrySession):
         self.actor.pulse(T + at + 1)
         self.assertEqual(len(self.worker.requests), before + 1)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["RECOVERY"])
-        self.assertNotIn("已依次触达48750→48900", self.worker.requests[-1]["messages"][-1]["content"])
+        body = self.worker.requests[-1]["messages"][-1]["content"]
+        self.assertNotIn("已依次触达48750→48900", body)
+        self.assertIn("上轮空仓快照", body)
+        self.assertIn("当时登记1条提醒 LONG price≤$48750→≥$48900 flow", body)
+        self.assertNotIn("价格路径已完成", body)
         self.assertFalse(self.actor.state.orders)
         self.actor.close(T + at + 2)
         self.assertTrue(self.db.verify())
