@@ -41,6 +41,11 @@ def initial():
     return dict(lastUpdateId=5, bids=[["100", "1"], ["99", "8"]], asks=[["101", "4"], ["102", "2"]])
 
 
+def deep_book(anchor, bid, count=500):
+    return dict(lastUpdateId=anchor, bids=[[str(bid - i), "1"] for i in range(count)],
+                asks=[[str(1001 + i), "1"] for i in range(count)])
+
+
 def diff(**updates):
     data = dict(e="depthUpdate", s="BTCUSDT", T=T, U=4, u=7, pu=3, b=[["100", "2"]], a=[])
     return {**data, **updates}
@@ -111,6 +116,18 @@ class HyperliquidTests(TestCase):
 
 
 class BinanceTests(TestCase):
+    def test_replacement_snapshot_must_have_overlap_and_identical_visible_book(self):
+        old = bn.Depth(deep_book(5, 1000))
+        self.assertFalse(old.low_reserve())
+        first, second = diff(b=[]), diff(U=8, u=10, pu=7, b=[])
+        old.decode(first)
+        events = old.decode(second)
+        self.assertTrue(bn.Depth(deep_book(6, 1000)).bridges(first, second, events))
+        self.assertFalse(bn.Depth(deep_book(3, 1000)).bridges(first, second, events))
+        self.assertFalse(bn.Depth(deep_book(8, 1000, 99)).bridges(first, second, events))
+        with self.assertRaisesRegex(ValueError, "DEPTH_REFRESH_CONFLICT"):
+            bn.Depth(deep_book(8, 999)).bridges(first, second, events)
+
     def test_bridge_and_update_absolute_quantities(self):
         book = bn.Depth(initial())
         self.assertEqual(book.decode(diff(u=4)), [])
@@ -243,6 +260,65 @@ class PublicTransport(TestCase):
 
 
 class AsyncTransport(IsolatedAsyncioTestCase):
+    @skipUnless(find_spec("websockets"), "optional live dependency")
+    async def test_depth_refresh_is_bounded_and_honors_rate_limits(self):
+        for wait, refresh in ((0, {}), (0, live._Offline("HTTP_ERROR")), (120, live._Offline("HTTP_ERROR", 120))):
+            client = MagicMock()
+            ws = client.return_value.__aenter__.return_value
+            ws.recv = AsyncMock(side_effect=[json.dumps(diff(b=[])),
+                                            json.dumps(diff(U=8, u=10, pu=7, b=[]))])
+            with (
+                self.subTest(wait=wait),
+                patch("websockets.asyncio.client.connect", client),
+                patch.object(live.asyncio, "to_thread", new_callable=AsyncMock,
+                             side_effect=[deep_book(5, 1000, 150), refresh]) as get,
+            ):
+                async with aclosing(live._watch(bn.DEPTH)) as reader:
+                    self.assertEqual((await anext(reader))[2]["book_id"], "binance:7")
+                    await asyncio.sleep(0)
+                    if wait:
+                        with self.assertRaises(live._Offline) as problem:
+                            await anext(reader)
+                        self.assertEqual(problem.exception.minimum_wait, wait)
+                    else:
+                        self.assertEqual((await anext(reader))[2]["book_id"], "binance:10")
+                    await asyncio.sleep(0)
+                    self.assertEqual(get.await_count, 2)
+
+    @skipUnless(find_spec("websockets"), "optional live dependency")
+    async def test_depth_refresh_rolls_over_without_gap_or_duplicate(self):
+        client = MagicMock()
+        ws = client.return_value.__aenter__.return_value
+        rows = [
+            diff(b=[["1000", "0"], ["999", "0"]]),
+            diff(U=8, u=10, pu=7, b=[["998", "0"]]),
+            diff(U=11, u=13, pu=10, b=[[str(p), "0"] for p in range(997, 897, -1)]),
+        ]
+        ws.recv = AsyncMock(side_effect=list(map(json.dumps, rows)))
+        # Without re-anchoring, the third update consumes the original safety margin.
+        original = deep_book(5, 1000, 201)
+        old = bn.Depth(original)
+        old.decode(rows[0])
+        self.assertTrue(old.low_reserve())
+        old.decode(rows[1])
+        with self.assertRaisesRegex(ValueError, "DEPTH_EXHAUSTED"):
+            old.decode(rows[2])
+        with (
+            patch("websockets.asyncio.client.connect", client),
+            patch.object(live.asyncio, "to_thread", new_callable=AsyncMock,
+                         side_effect=[original, deep_book(8, 998)]) as get,
+        ):
+            seen = []
+            async with aclosing(live._watch(bn.DEPTH)) as reader:
+                for _ in rows:
+                    _, _, book = await anext(reader)
+                    self.assertEqual(len(book["bids"]), bn.VISIBLE)
+                    seen.append(book["book_id"])
+                    await asyncio.sleep(0)
+            self.assertEqual(seen, ["binance:7", "binance:10", "binance:13"])
+            self.assertEqual(book["bids"][-1], ["798", "1"])
+            self.assertEqual(get.await_count, 2)
+
     async def test_invalid_stream_reconnect_gap_then_resume_but_journal_errors_propagate(self):
         received = []
 

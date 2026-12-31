@@ -507,6 +507,8 @@ class PaperFeed:
             self.cursor = cursor = row["seq"]
             reason = None
             if self.market is not None:
+                if row["venue"] == "hl" and row["kind"] == "trade":
+                    watch.before_trade(self.market, row["recv_ms"])
                 reason, observations = self.project(row, samples)
                 hits.extend(observations)
                 if reason is None and watch.conditions:
@@ -606,6 +608,7 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
                 or due_now
                 or now == scheduler.next_due_ms
                 or conditions
+                or scheduler.idle_watch_changed(market, now, feed.stale_ms)
                 or external
                 or priority(hits, state=state) != "context"
             ):

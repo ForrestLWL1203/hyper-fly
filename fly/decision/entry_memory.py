@@ -7,7 +7,7 @@ from fly.market.reviews import WATCH_CHECKS, validate_watch
 from fly.model import check, integer, keys
 from fly.precision import CONTEXT, decimal
 from .ledger import trigger_path
-from .market import _age, _buy_pct, _fmt, _number, _prints, _status, _usd
+from .market import _age, _buy_pct, _flow_available, _fmt, _latest_bar, _number, _prints, _status, _usd
 
 _FIELDS = {
     "flow": ("buy15", "usd15", "buy5", "usd5"),
@@ -16,6 +16,47 @@ _FIELDS = {
 }
 _PRICES = {"price": "成交", "mark": "标记", "mid": "中价"}
 _SAMPLE = 2
+
+
+def cadence(market, request, reference, extended):
+    """Freeze scheduling evidence at dispatch. Never use the reply-time quote or prose."""
+    hl = market["venues"]["hl"]
+    windows = (hl.get("candles") or {}).get("windows", {})
+    now = market["as_of_ms"]
+    atr = (_number(windows["15m"].get("atr14"))
+           if _latest_bar(windows, "15m", now) else None)
+    facts = {"cadence": 1}
+    current = snapshot(market)
+    if atr and atr > 0:
+        facts.update(atr15=format(atr, "f"), levels={k: current[k] for k in _PRICES if k in current})
+    if not reference or not request or request.get("reasons") != ["SCHEDULED"]:
+        return facts
+    # Displacement is a timer hint only. A registered entry, a confirmed watch
+    # or an account event can always act before the next ordinary reservation.
+    old = reference["values"]
+    if all(k in v for v in (old, current) for k in ("bid", "ask")):
+        with localcontext(CONTEXT):
+            move = abs(sum(decimal(current[k]) - decimal(old[k]) for k in ("bid", "ask"))) / 2
+            if not move or (atr and move < atr):
+                facts["repeat_floor"] = 60 if extended else 45
+    return facts
+
+
+def reservation(policy, watch, minutes):
+    """Only a complete, accepted price candidate can justify a short idle timer."""
+    if not policy or policy.get("cadence") != 1:
+        return minutes
+    if floor := policy.get("repeat_floor"):
+        return max(minutes, floor)
+    levels = policy.get("levels", {})
+    with localcontext(CONTEXT):
+        for w in watch:
+            if "atr15" not in policy:
+                return minutes
+            price = levels.get(w["metric"])
+            if price is not None and abs(decimal(w["value"]) - decimal(price)) <= decimal(policy["atr15"]):
+                return minutes
+    return max(minutes, policy["default_minutes"])
 
 
 def snapshot(market):
@@ -41,9 +82,10 @@ def snapshot(market):
         put("mark", hl.get("context", {}).get("mark"))
     if fresh("oi"):
         put("oi", hl.get("context", {}).get("oi"))
+    flow = hl.get("flow") or {}
     if fresh("trade"):
-        flow = hl.get("flow") or {}
         put("price", flow.get("last_px"))
+    if _flow_available(hl):
         windows = flow.get("seconds", {})
         for seconds, minutes in (("900", "15"), ("300", "5")):
             window = windows.get(seconds) or {}

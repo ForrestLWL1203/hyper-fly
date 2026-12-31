@@ -49,6 +49,8 @@ def _checkpoint(cp, event, batch):
     watch = Watch()
     watch.replace({"conditions": []}, cp["cursor"])
     cp.pop("entry_reference", None)
+    cp.pop("idle_extended", None)
+    cp.pop("idle_pending", None)
     cp.update(
         now=at,
         style=texts.style,

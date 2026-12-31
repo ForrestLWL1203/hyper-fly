@@ -17,7 +17,7 @@ from tests.test_entry_attention import _EntrySession
 from tests.test_runtime_session import Controlled
 
 
-def level(value="48500", metric="price", operator=">=", *, direction="LONG", check="flow"):
+def level(value="48500", metric="price", operator=">=", *, direction="LONG", check="depth"):
     return dict(metric=metric, operator=operator, value=value, direction=direction, check=check)
 
 
@@ -124,6 +124,8 @@ class IdleWakeTests(_EntrySession):
         self.wait(50, level("48520", direction="SHORT"), minutes=15)
         self.tick(70, 48521)
         due = 50 + 15 * MINUTE
+        for at in range(10000, due, 10000):
+            self.feed(mark(at, "48521"))
         self.tick(due, 48522)
         self.assertEqual(len(self.worker.requests), 3)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["watch", "SCHEDULED"])
@@ -133,12 +135,14 @@ class IdleWakeTests(_EntrySession):
         self.start()
         self.wait(10, level())
         self.tick(30)
-        self.wait(50, level("48520", direction="SHORT"),
+        self.wait(50, level("48520", metric="mark", direction="SHORT"),
                   level("48480", "price", "<=", direction="SHORT", check="depth"))
         self.assertEqual(len(self.actor.watch.conditions), 2)
         self.tick(70, 48521)
         self.tick(90, 48479)
         due = 50 + 15 * MINUTE
+        for at in range(10000, due - 2, 10000):
+            self.feed(mark(at, "48479"))
         self.tick(due - 2, 48475)
         self.assertEqual(len(self.worker.requests), 2)
         self.actor.pulse(T + due + 1)
@@ -204,19 +208,21 @@ class IdleWakeTests(_EntrySession):
         self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
         self.finish(52)
 
-    def test_touch_that_consumes_the_quote_is_reported_on_the_next_book(self):
+    def test_touch_that_consumes_the_quote_is_dropped_if_trade_reverses(self):
         self.start()
         self.wait(10, level("47999", "price", "<="))
         self.feed(trade(30, "at-bid", "0.01", "47999"))
         self.actor.pulse(T + 31)
         self.assertEqual(len(self.worker.requests), 1)
-        self.assertFalse(self.actor.watch.conditions)
+        self.assertTrue(self.actor.watch.conditions)
         self.tick(50, 48005)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertFalse(self.actor.scheduler.to_dict()["conditions"])
+        self.tick(70, 47998)
         self.assertEqual(len(self.worker.requests), 2)
         body = self.worker.requests[-1]["messages"][-1]["content"]
-        self.assertIn("当时47999", body)
-        self.assertIn("48005", body)
-        self.finish(52)
+        self.assertIn("当时47998", body)
+        self.finish(72)
 
     def test_condition_true_at_snapshot_must_reset_then_cross(self):
         self.start()
@@ -248,7 +254,7 @@ class IdleWakeTests(_EntrySession):
 
     def test_no_trigger_uses_long_timer(self):
         self.start()
-        self.wait(10, level())
+        self.wait(10, level(check="flow"))
         due = 10 + 60 * MINUTE
         self.tick(due - 2, 48300)
         self.assertEqual(len(self.worker.requests), 1)

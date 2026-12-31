@@ -18,7 +18,7 @@ from fly.strategies import STRATEGIES
 from fly.wake import WakePolicy
 from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
-from .entry_memory import comparison_line
+from .entry_memory import cadence, comparison_line, snapshot as entry_snapshot
 from .entry_quotes import entry_quote_hint
 from .add_preview import preview
 from .field_issue import describe
@@ -149,7 +149,7 @@ def _shock(event):
     return " ".join(parts)
 
 
-def _trigger(request, refs, now):
+def _trigger(request, refs, now, *, entry_prices=None):
     if not request:
         return ["主动复核"]
     check(request["at_ms"] == now, "WAKE_TIME_MISMATCH")
@@ -235,6 +235,11 @@ def _trigger(request, refs, now):
                     line += " 原候选" + ("做多" if event["direction"] == "LONG" else "做空")
                 if evidence := WATCH_CHECKS.get(str(event.get("check"))):
                     line += " 待核对" + evidence
+                    if entry_prices is not None and event["venue"] == "hl":
+                        # The trigger may precede dispatch. Preserve the observed
+                        # touch; compare with the same feed at the current cut.
+                        metric = event["metric"]
+                        line += f" 现{metric}={entry_prices.get(metric, '未知')}"
             else:
                 line += f" {event['observed']}bp"
             if event["recv_ms"] < now:
@@ -267,6 +272,7 @@ def freeze(
     excursions=(),
     prior=None,
     entry_reference=None,
+    idle_extended=False,
     opening=None,
     policy=None,
     session="paper",
@@ -413,7 +419,7 @@ def freeze(
                 for oid, short in refs.items()
                 if state.orders[oid].active or can_cancel(state.orders[oid])
             },
-            "wake": _trigger(request, refs, now),
+            "wake": _trigger(request, refs, now, entry_prices=entry_snapshot(market) if hits else None),
             "ledger": view,
             "prior": prior,
             "opening": opening if owner and opening and opening["plan_id"] == owner else None,
@@ -446,8 +452,10 @@ def freeze(
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
-                    price_path=2, field_rules=1,
+                    price_path=2, field_rules=1, path_rules=1,
                 )
+                if "OPEN" in view["actions"] and not closed:
+                    data["idle_wait"].update(cadence(market, request, entry_reference, idle_extended))
                 if hits:
                     data["recheck_entry"] = True
                     # Bind the reviewed side to the actual trigger, never to

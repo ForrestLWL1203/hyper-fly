@@ -13,13 +13,13 @@ import time
 
 from fly import diagnostics
 from fly.model import check
-from ..model import validate
+from ..model import FRAME_TIMEOUT, validate
 from . import binance as bn
 from . import hyperliquid as hl
 from .wire import MAX_BYTES, fetch, packet
 
-FRAME_TIMEOUT = 15
 OI_INTERVAL = 30
+DEPTH_REFRESH_INTERVAL = 15
 
 
 class _Offline(Exception):
@@ -42,6 +42,8 @@ async def _watch(url):
     check(url in (hl.URL, bn.DEPTH, bn.MARKET), "UNEXPECTED_ENDPOINT")
     opened_ms = time.time_ns() // 1_000_000
     preconnect_gap = False
+    refresh = candidate = None
+    refresh_after = 0
     try:
         async with connect(
             url,
@@ -73,7 +75,31 @@ async def _watch(url):
                     # The websocket is already buffering diffs. Bridge them to
                     # the REST update ID before publishing the first book.
                     decoder = bn.Depth(await asyncio.to_thread(_get, bn.SNAPSHOT))
-                for event in decoder.decode(row):
+                previous = decoder.last if url == bn.DEPTH else None
+                events = decoder.decode(row)
+                if events and url == bn.DEPTH:
+                    # Keep consuming the current verified book during REST. Its
+                    # sequence and depth checks always run first, even on rollover.
+                    if refresh is not None and refresh.done():
+                        task, refresh = refresh, None
+                        try:
+                            candidate = bn.Depth(task.result())
+                        except (_Offline, ValueError, KeyError, TypeError,
+                                ArithmeticError, IndexError, RecursionError) as exc:
+                            if isinstance(exc, _Offline) and exc.minimum_wait:
+                                raise  # Respect the endpoint's full rate-limit delay.
+                            # A malformed optional snapshot does not invalidate
+                            # the verified socket. Conflicts below still fail closed.
+                            diagnostics.emit("DEPTH_REFRESH_FAILED", "WARNING", source="binance")
+                    if candidate is not None and candidate.anchor <= row["u"]:
+                        if candidate.bridges(previous, row, events):
+                            decoder = candidate
+                        candidate = None
+                    if (refresh is None and candidate is None and decoder.low_reserve()
+                            and time.monotonic() >= refresh_after):
+                        refresh_after = time.monotonic() + DEPTH_REFRESH_INTERVAL
+                        refresh = asyncio.create_task(asyncio.to_thread(_get, bn.SNAPSHOT))
+                for event in events:
                     # HL may greet a new subscription with historical prints.
                     # Never consume an order queue with a pre-connection trade.
                     if url == hl.URL and event[0] == "trade" and event[1] < opened_ms:
@@ -96,6 +122,10 @@ async def _watch(url):
     except (WebSocketException, OSError, EOFError) as exc:
         # Diagnostics accept uppercase reason codes only. Do not log raw socket errors.
         raise _Offline(type(exc).__name__.upper()) from exc
+    finally:
+        if refresh is not None:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
 
 
 async def _interest():

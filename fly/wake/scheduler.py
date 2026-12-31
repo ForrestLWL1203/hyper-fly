@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 
 from fly.conditional import in_transit_until
 from fly.market.model import canonical, digest
-from fly.market.reviews import MARKET_SHOCKS, PRICE_METRICS, idle_price, priority
+from fly.market.reviews import MARKET_SHOCKS, PRICE_METRICS, WATCH_CHECKS, idle_price, priority
 from fly.model import check, identifier, integer, keys
 from fly.precision import decimal, positive
 from fly.replay import load_json
@@ -108,14 +108,42 @@ class WakePolicy:
 IDLE_WAIT = WakePolicy(min_minutes=15, default_minutes=30, max_minutes=60)
 
 
-def _still_met(hit, market, now):
-    # A cooldown is a local observation window. No cached or stale price can
-    # turn a transient crossing into a new request at its end.
-    value = market.venues["hl"].metric(hit["metric"], now) if market is not None else None
+_PRICE_STREAM = {"price": "trade", "mid": "book", "mark": "context"}
+
+
+def _idle_status(hit, market, now, stale_ms, until):
+    """Keep a crossed path only while its final price remains valid.
+
+    No trading signal is inferred here. The only question is whether a
+    fresh, executable snapshot can actually answer the registered check.
+    """
+    if market is None:
+        return "expired"
+    hl = market.venues["hl"]
+    stream = _PRICE_STREAM[hit["metric"]]
+    if stream in hl.gaps or hl.floor.get(stream, -1) > hit["recv_ms"]:
+        return "expired"
+    if stream == "trade" and (not hl.flow_connected(now) or hl.flow.started > hit["recv_ms"]):
+        return "expired"
+    value = hl.metric(hit["metric"], now)
     if value is None:
-        return False
+        return "pending"
     level = decimal(hit["threshold"])
-    return value >= level if hit["operator"] == ">=" else value <= level
+    if not (value >= level if hit["operator"] == ">=" else value <= level):
+        return "expired"
+    if now < until:
+        return "pending"
+    if not (hl.can_quote(now) and hl.fresh("mark", now)
+            and all(0 <= now - hl.stamps[name].at <= stale_ms for name in ("book", "mark"))):
+        return "pending"
+    question = hit.get("check")
+    if question == "flow" and not hl.flow_ready(now):
+        return "pending"
+    if question == "oi" and not hl.fresh("oi", now):
+        return "pending"
+    # A fresh unused book supplies depth. Historical paper scripts may also
+    # contain simple price-only alerts with no additional question.
+    return "ready"
 
 
 class WakeScheduler:
@@ -262,7 +290,13 @@ class WakeScheduler:
                 key: hit for key, hit in result._conditions.items()
                 if key[0] == "decision" and hit.get("metric") and idle_price(hit)
             }
-            check(not result._conditions or result._price_until > result._now, "INVALID_WAKE_STATE")
+            for hit in result._conditions.values():
+                check(hit.get("operator") in ("<=", ">=")
+                      and integer(hit.get("recv_ms")) <= result._now
+                      and ("check" not in hit or (isinstance(hit["check"], str)
+                                                 and hit["check"] in WATCH_CHECKS)),
+                      "INVALID_WAKE_CONDITION")
+                positive(hit.get("threshold"))
         return result
 
     def _advance(self, now):
@@ -287,9 +321,18 @@ class WakeScheduler:
             times.append(self._entry["at_ms"] + _TARGET_ACK_MS)
         if self._ioc and self._ioc.pending:
             times.append(self._ioc.due)
-        if self._conditions:
+        # After cooldown, only new market observations can qualify a missing
+        # piece of evidence. Never queue the elapsed deadline as another timer.
+        if self._conditions and (not self.idle_wait or self._price_until > self._now):
             times.append(self._price_until if self.idle_wait else self._earliest)
         return min((t for t in times if t is not None), default=None)
+
+    def idle_watch_changed(self, market, now, stale_ms):
+        """Flat live actors can skip journaling an unchanged waiting condition."""
+        return self.idle_wait and any(
+            _idle_status(hit, market, now, stale_ms, self._price_until) != "pending"
+            for hit in self._conditions.values()
+        )
 
     def arm(self, now, *, next_min=_DEFAULT, after_cancel=None, idle_wait=False):
         """Called only after a valid response. Supersedes earlier review conditions."""
@@ -458,14 +501,20 @@ class WakeScheduler:
                 self._scheduled = arrival
                 due = False
         idle = self.idle_wait and idle_account(state)
-        if self.idle_wait and self._conditions:
-            self._conditions = {
-                key: hit for key, hit in self._conditions.items()
-                if idle and key[0] == "decision" and idle_price(hit)
-                and (now < self._price_until or hit["recv_ms"] >= self._price_until
-                     or _still_met(hit, market, now))
-            }
-        condition_due = self._conditions and now >= (self._price_until if idle else self._earliest)
+        ready = []
+        if self.idle_wait:
+            for key, hit in list(self._conditions.items()):
+                if not idle or key[0] != "decision" or not idle_price(hit):
+                    del self._conditions[key]
+                    continue
+                status = _idle_status(hit, market, now, state.config.stale_ms, self._price_until)
+                if status == "expired":
+                    del self._conditions[key]
+                elif status == "ready":
+                    ready.append(hit)
+        elif now >= self._earliest:
+            ready.extend(self._conditions.values())
+        condition_due = bool(ready)
         waking = bool(events or due or condition_due)
         if missed or self._ioc:
             cut = self.orders.reduction_due_ms
@@ -479,8 +528,9 @@ class WakeScheduler:
         urgent = bool(events)
         if not (urgent or due or condition_due):
             return None
-        if not idle or condition_due:
-            events.extend(self._conditions.values())
+        # Scheduled, calendar and order reviews are never postponed for a
+        # missing condition. Do not label a skipped check as reviewed.
+        events.extend(ready if idle else self._conditions.values())
         if idle and condition_due:
             self._price_review = True
         self._conditions.clear()

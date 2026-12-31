@@ -56,12 +56,15 @@ class MissedContextTests(_EntrySession):
         self.actor.pulse(T + 121)
         self.feed(*tick(900110, 48000))
         self.actor.pulse(T + 900121)
+        self.assertEqual(len(self.worker.requests), 2)  # no new candidate, timer floor is 30 minutes
+        self.feed(*tick(1800110, 48000))
+        self.actor.pulse(T + 1800121)
         self.assertEqual(len(self.worker.requests), 3)
         self.assertNotIn("未成交原案", self.body())
         self.assertNotIn("退回整理区", self.body())
         self.assertFalse(self.db.state.fills or self.db.state.live())
         self.assertEqual(len(self.db.state.orders), 1)
-        self.finish(900122)
+        self.finish(1800122)
 
     def test_short_trigger_and_ladder_keep_actual_path_and_bounded_target_summary(self):
         targets = [dict(qty="0.002", limit_px=str(47800 - i * 100)) for i in range(4)]

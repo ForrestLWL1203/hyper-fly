@@ -311,6 +311,14 @@ class Watch:
     def enabled(self, t):
         return bool(self.conditions and (self.until is None or t < self.until))
 
+    def before_trade(self, market, t):
+        # The first new print can itself reveal the transport outage. Check
+        # before it replaces the timeout watermark and starts a new window.
+        if self.steps and not market.venues["hl"].flow_connected(t):
+            for c in self.conditions:
+                if c["metric"] == "price":
+                    self.steps.pop(c["id"], None)
+
     def evaluate(self, market, *, as_of=None):
         now = market.now if as_of is None else integer(as_of, minimum=market.now)
         if not self.enabled(now):
@@ -319,11 +327,17 @@ class Watch:
         for c in self.conditions:
             v = c.get("venue", "hl")
             name = c["metric"]
+            if name == "price" and not market.venues[v].flow_connected(now):
+                self.steps.pop(c["id"], None)
+                continue
             value = (
                 market.spread(now) if name == "venue_spread_bps" else market.venues[v].metric(name, now)
             )
             if value is None:
-                self.steps.pop(c["id"], None)
+                # A stale last price cannot advance a path. A healthy but
+                # quiet tape does not invalidate an observed prior leg.
+                if name != "price":
+                    self.steps.pop(c["id"], None)
                 continue
             key = c["id"]
             step = self.steps.get(key, 0)

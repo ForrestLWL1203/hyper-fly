@@ -143,7 +143,13 @@ def restore_boundary(actor, cp, start_ms, *, stalled=False, recovery_close=None)
     actor.cooldown.interrupt()
     # commit_gap bypasses Watch.evaluate. As on a feed gap, a new quote
     # cannot confirm a path that began before observations stopped.
-    actor.watch.steps.clear()
+    if actor.scheduler.idle_wait:
+        # Recovery will ask once on a fresh snapshot. Neither a queued touch
+        # nor the first post-reconnect quote can answer a pre-outage watch.
+        actor.watch.replace({"conditions": []}, actor.feed.cursor)
+        actor.scheduler.disarm()
+    else:
+        actor.watch.steps.clear()
     # A strategy switch has a separate journal notice which includes the new
     # identity and whether the previous position was flattened.
     if rt.get("strategy_state", {}).get("since_ms") == cp["now"]:

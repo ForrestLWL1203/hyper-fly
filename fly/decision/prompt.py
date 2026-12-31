@@ -114,6 +114,7 @@ def _entry_terms(f, *, gtc):
     if f.get("entry_timing") != 1:
         return _legacy_entry_terms(f)
     can_open = "OPEN" in f["ledger"]["actions"]
+    precise = f["idle_wait"].get("path_rules") == 1
     terms = []
     if can_open:
         terms.append("现在入场用OPEN单笔IOC，不带trigger")
@@ -129,20 +130,31 @@ def _entry_terms(f, *, gtc):
                 "只差HL成交价路径则预授权OPEN单笔IOC，顶层trigger只含operator、value、ttl_ms，可选then。"
                 "首价须尚未满足。trigger.ttl_ms自登记起60000～3600000整数毫秒，覆盖预期触价及执行延迟。"
                 "多单limit_px≥末价且止损低于整条路径，空单相反。触发前可撤，命中过风控执行一次，不再询问。"
-                "勿带watch、legs、replaces_order_id、rest_ttl_ms或on_expiry。条件单next_min优先15"
+                "勿带watch、legs、replaces_order_id、rest_ttl_ms或on_expiry"
+                + ("" if precise else "。条件单next_min优先15")
             )
         else:
             terms.append("本轮不可用trigger")
     terms.append(
         "WAIT默认只定时。到价还需新证据才给顶层watch数组，仅复核。每项仅含metric(HL的price成交/mark标记/mid中价)、"
         "operator、value、可选then，以及必填的direction(LONG/SHORT)和check(flow主动成交/depth盘口深度/oi持仓量)。"
-        "勿填id。顶层review写各候选核对的指标、窗口和通过标准"
+        + ("各项勿填id。" if precise else "勿填id。")
+        + "顶层review写各候选核对的指标、窗口和通过标准"
     )
-    terms.append(
-        "价格路径首步operator只用<=或>=，value为价格字符串。多步用then数组续接1～2个反向交替的价格字符串，"
-        "勿拆项，单点省略then。watch最多64项，已满足的起点须先离开，任一路径完成即复核。"
-        "同方向同metric同check的相反单点会忽略。触价仍WAIT后15分钟内不再触价唤醒"
-    )
+    if precise:
+        terms.append(
+            "watch全程同一metric。首步operator用<=或>=，value为价格串。回踩收回必须<=再用then接更高价，"
+            "突破回测反之。then数组填1～2个反向交替的价格串，勿拆项、另挂首步或只写进review。单点省略then。"
+            "watch≤64项，旧提醒不自动续订。同向同源同check的相反单点会忽略。起点已满足须先离开。"
+            "路径完成且证据可用才提前复核。flow核对5m主动成交，15m可用时参考。"
+            "触价仍WAIT后15分钟内不再触价唤醒"
+        )
+    else:
+        terms.append(
+            "价格路径首步operator只用<=或>=，value为价格字符串。多步用then数组续接1～2个反向交替的价格字符串，"
+            "勿拆项，单点省略then。watch最多64项，已满足的起点须先离开，任一路径完成即复核。"
+            "同方向同metric同check的相反单点会忽略。触价仍WAIT后15分钟内不再触价唤醒"
+        )
     if can_open:
         terms.append(
             "普通开仓附watch去掉direction、check和then，仅复核，"
@@ -635,6 +647,8 @@ def _body(f, short_id, mode):
     if idle := f.get("idle_wait"):
         delay = (f"WAIT的next_min={idle['min_minutes']}..{idle['max_minutes']}，"
                  f"其他动作{delay}（分钟）")
+        if floor := idle.get("repeat_floor"):
+            delay += f" 本轮若仍等待，定时至少{floor}分钟，已登记路径仍可提前触发。"
     lines = [
         f"id={short_id} {f['utc']} {delay} "
         + "唤醒="
@@ -657,6 +671,8 @@ def _body(f, short_id, mode):
         if f.get("recheck_entry"):
             lines.append(
                 "先裁决原候选。价格路径已完成，按上轮review核对指定指标实值与原标准，不增加条件或挪价。"
+                + ("触价以登记的metric为准，勿换价源否认命中。区分触发时和当前同源价，成交可行性看最新买卖盘。"
+                   if idle.get("path_rules") == 1 else "")
                 + ("达标且净优势仍在就直接OPEN，无需再等确认。" if "OPEN" in ledger["actions"] else "")
                 + "仍WAIT须在why指出未达项、缺失项或具体新反证，缺数据写未知。本轮不续订已复核方向的提醒。"
             )

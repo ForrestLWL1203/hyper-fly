@@ -70,6 +70,22 @@ class Depth:
         check(max(self.bids.levels) < min(self.asks.levels), "CROSSED_SNAPSHOT")
         self.last = None
 
+    def low_reserve(self):
+        # Get a new anchor before the known price range on either side runs out.
+        return (self.bids.required == self.asks.required == VISIBLE
+                and min(len(self.bids.levels), len(self.asks.levels)) <= 2 * VISIBLE)
+
+    def bridges(self, previous, row, events):
+        """Require exact agreement at the same websocket update before taking over."""
+        if min(self.bids.required, self.asks.required) < VISIBLE:
+            return False
+        if self.anchor < row["U"]:
+            if not previous or not previous["U"] <= self.anchor <= previous["u"]:
+                return False  # REST arrived late. Never guess missing changes.
+            self.decode(previous)
+        check(self.decode(row) == events, "DEPTH_REFRESH_CONFLICT")
+        return True
+
     def decode(self, row):
         _symbol(row)
         check(row["e"] == "depthUpdate", "NOT_DEPTH")

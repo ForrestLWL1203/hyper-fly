@@ -9,7 +9,7 @@ from fly.model import check, integer
 from fly.precision import CONTEXT, ZERO, decimal
 from .candles import Candles
 from .micro import Depth, Flow
-from .model import Policy, SCHEMA, STREAMS, SYMBOLS, VENUES, change, digest, rounded, validate
+from .model import FRAME_TIMEOUT, Policy, SCHEMA, STREAMS, SYMBOLS, VENUES, change, digest, rounded, validate
 from .reviews import Detector, Edge, Watch, sign
 
 
@@ -39,6 +39,8 @@ class Venue:
         self.depth = Depth()
         self.book_used = False
         self.flow = Flow()
+        self.last_flow_frame = None
+        self.flow_reset_reason = "cold_start"
         # Only a paper session knows the configured execution lot.
         self.trade_lot = None
         self.candles = Candles()
@@ -74,6 +76,27 @@ class Venue:
     def can_quote(self, t):
         return self.fresh("book", t) and not self.book_used
 
+    def flow_connected(self, t):
+        if self.policy.legacy_flow:
+            return self.fresh("trade", t)
+        return (self.last_flow_frame is not None and t - self.last_flow_frame <= FRAME_TIMEOUT * 1000
+                and self.flow.started is not None and "trade" not in self.gaps)
+
+    def flow_ready(self, t, seconds=300):
+        """Same coverage and nonempty bucket test as the decision snapshot, in O(1)."""
+        samples = self.flow.samples[seconds]
+        return (self.flow_connected(t) and "trade" in self.stamps
+                and t - self.flow.started >= seconds * 1000
+                and bool(samples) and samples[-1][0] > t // 1000 - seconds)
+
+    def _interrupt_flow(self, reason):
+        # Keep observed partial totals. No complete window or relative-volume
+        # baseline may span a missing print or unobserved transport interval.
+        self.flow.started = None
+        self.flow_reset_reason = reason
+        for key in ("volume_1m_multiple", "flow_1m_imbalance_pct"):
+            self.detector.edge.active.pop(key, None)
+
     def status(self, field, t):
         stream = self.stream(field)
         if stream in self.gaps:
@@ -92,6 +115,8 @@ class Venue:
             self.detector.reset_book()
         elif stream == "trade":
             self.flow = Flow()
+            self.last_flow_frame = None
+            self.flow_reset_reason = "explicit_gap"
             self.candles.gap(t)
             self.detector.trends = {}
             self.detector.minute = None
@@ -166,6 +191,15 @@ class Venue:
         p, t, x, kind = row["payload"], row["recv_ms"], row.get("exchange_ms"), row["kind"]
         stamp = Stamp(t, x)
         hits = []
+        # HL book, mark and trades share a socket. Binance depth and polled
+        # open interest are independent and cannot prove trade-feed continuity.
+        if not self.policy.legacy_flow and (
+            kind == "trade" or (kind == "book" and self.name == "hl")
+            or (kind == "context" and "mark" in p)
+        ):
+            if self.last_flow_frame is not None and t - self.last_flow_frame > FRAME_TIMEOUT * 1000:
+                self._interrupt_flow("socket_timeout")
+            self.last_flow_frame = t
         if kind == "gap":
             self.gap(p, t)
         elif kind == "seed":
@@ -188,13 +222,10 @@ class Venue:
             self.depth.add(book, t)
             hits = self.detector.on_book(self.depth, t)
         elif kind == "trade":
-            if "trade" in self.stamps and not self.fresh("trade", t):
-                # Keep observed bucket totals, but neither a condition nor
-                # a volume alert may treat the silent interval as coverage.
-                self.flow.started = t
+            if self.policy.legacy_flow and "trade" in self.stamps and not self.fresh("trade", t):
+                self._interrupt_flow("legacy_silence")
+            if self.flow.started is None:
                 self.flow.cvd = ZERO
-                for key in ("volume_1m_multiple", "flow_1m_imbalance_pct"):
-                    self.detector.edge.active.pop(key, None)
             self.stamps["trade"] = stamp
             px, qty = decimal(p["px"]), decimal(p["qty"])
             if self.name == "hl" and self.fresh("book", t) and x >= self.stamps["book"].at:
@@ -246,7 +277,7 @@ class Venue:
             return None
         if name == "price":
             return self.flow.last
-        if t - self.flow.started < 60000:
+        if self.flow.started is None or t - self.flow.started < 60000:
             return None
         # A watch may run on a later clock/book, before the next trade.
         # Keep the actual trade cutoff intact for independent Binance alerts.
@@ -271,10 +302,24 @@ class Venue:
             oi_change_5m_pct=rounded(self.oi_change(t, 300000)),
             oi_change_1h_pct=rounded(self.oi_change(t, 3600000)),
         )
+        # The first hour after a reconnect has no one-hour OI baseline. Show
+        # only the actual span observed on this connection, without seeding
+        # any indicator or watch from before the interruption.
+        if (self.name == "hl" and not self.policy.legacy_flow and ctx.get("oi") is not None
+                and ctx["oi_change_1h_pct"] is None and self.interest):
+            at, prior = self.interest[0]
+            span = self.stamps["oi"].recv - at
+            if prior and 300_000 <= span < 3_600_000:
+                ctx.update(oi_span_ms=span, oi_observed_pct=rounded(change(ctx["oi"], prior)))
         flow = self.flow.snapshot(t) if "trade" in self.stamps else None
         if flow and not self.fresh("trade", t):
-            # Keep observed counts, but silence does not prove zero volume.
-            flow["last_px"] = flow["volume_1m_vs_prev_14m"] = None
+            # A quiet market can have trusted rolling observations without
+            # a current last price. Never make the old price executable.
+            flow["last_px"] = None
+            if self.flow_connected(t):
+                flow["stream_active"] = True
+        if flow and not self.flow_connected(t):
+            flow["volume_1m_vs_prev_14m"] = None
             for window in flow["seconds"].values():
                 window["full_history"] = False
         return dict(
@@ -332,6 +377,9 @@ class Market:
                 venue = self.venues[v]
                 reason = venue.reject(row)
                 if reason:
+                    if (kind == "trade" and not self.policy.legacy_flow
+                            and reason not in ("duplicate", "before_gap", "during_gap")):
+                        venue._interrupt_flow("rejected_trade")
                     self.counts["ignored." + reason] += 1
                     return reason, []
                 hits = venue.process(row, book)

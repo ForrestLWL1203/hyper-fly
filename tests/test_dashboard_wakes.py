@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
 from fly.dashboard import mapper
 from fly.dashboard.decision_index import DecisionIndex
@@ -24,14 +25,24 @@ class HistoricalWakeTests(_EntrySession):
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 11)
         self.feed(mark(30, "47499"), book(30, "47499", "47501"), trade(30, "bid", "0.01", "47499"))
-        self.actor.pulse(T + 31)
+        # Emulate the earlier engine which dispatched before book readiness.
+        with patch("fly.wake.scheduler._idle_status", return_value="ready"):
+            self.actor.pulse(T + 31)
         self.assertEqual(self.actor.log["deferred_reason"], "MARKET_NOT_ALIGNED")
         index.refresh(self.db.db, self.db.decision_checkpoint(), out)
 
         # Reproduce the old engine's generic recovery on the next aligned book.
         self.actor._quote_wake = None
         self.feed(mark(50, "48005"), book(50, "48004", "48006"))
-        self.actor.pulse(T + 51)
+        capture = self.actor._capture
+
+        def historical_capture(request):
+            ticket = capture(request)
+            self.actor.log.pop("trade_flow", None)
+            return ticket
+
+        with patch.object(self.actor, "_capture", historical_capture):
+            self.actor.pulse(T + 51)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["RECOVERY"])
         index.refresh(self.db.db, self.db.decision_checkpoint(), out)
         self.worker.answer(next_min=60, watch=[

@@ -162,7 +162,7 @@ def _review_problem(w):
         return "format"
 
 
-def _entry_reviews(obj, reviewed):
+def _entry_reviews(obj, policy):
     """Only for idle WAIT. Isolate malformed reminders, never salvage a partial path."""
     conditions = obj["watch"]
     if not isinstance(conditions, list) or len(conditions) > 64:
@@ -180,7 +180,7 @@ def _entry_reviews(obj, reviewed):
         w = dict(candidate, id=f"w{i}")
         if reason := _review_problem(w):
             skipped[reason] += 1
-        elif w["direction"] in reviewed:
+        elif w["direction"] in policy.get("reviewed", ()):
             skipped["reviewed"] += 1
         else:
             valid.append(w)
@@ -188,13 +188,26 @@ def _entry_reviews(obj, reviewed):
     def key(w):
         return w["direction"], w["metric"], w["check"]
 
+    def path(w):
+        return tuple(decimal(px) for px in (w["value"], *w.get("then", ())))
+
+    # A second watch on the first leg of the same question would wake the
+    # model before the requested reversal. Compare exact prices, never prose.
+    prefixes = set()
+    if policy.get("path_rules") == 1:
+        for w in valid:
+            if "then" in w:
+                prices = path(w)
+                prefixes.update((key(w), w["operator"], prices[:n]) for n in range(1, len(prices)))
+
     # Two opposing single levels for the same question could mean an OR
     # or a sequence. Only the model can authorize the intended ordering.
     singles = {(key(w), w["operator"]) for w in valid if "then" not in w}
     accepted = []
     for w in valid:
         opposite = "<=" if w["operator"] == ">=" else ">="
-        if "then" not in w and (key(w), opposite) in singles:
+        if (("then" not in w and (key(w), opposite) in singles)
+                or (prefixes and (key(w), w["operator"], path(w)) in prefixes)):
             skipped["split"] += 1
         else:
             accepted.append(w)
@@ -296,7 +309,7 @@ def decode(choice, item) -> dict:
     if "watch" in obj:
         policy = (item.get("idle_wait") or {}) if action == "WAIT" and not item.get("held") else {}
         if policy.get("price_path") == 2:
-            _entry_reviews(obj, policy.get("reviewed", ()))
+            _entry_reviews(obj, policy)
             return obj
         idle = policy.get("price_path") == 1
         _watch(obj["watch"], idle=idle)

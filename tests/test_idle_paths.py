@@ -21,6 +21,11 @@ SHORT = dict(metric="price", operator=">=", value="49100", then=["49000"], direc
 class PathTests(_EntrySession):
     strategy = "aggressive"
 
+    def setUp(self):
+        super().setUp()
+        # These path tests start with an already observed flow window.
+        self.actor.market.venues["hl"].flow.add(T - 300000, Decimal("49000"), Decimal("1"), "BUY")
+
     def quote(self, at, price):
         self.feed(mark(at, str(price)), book(at, str(price - 1), str(price + 1)),
                   trade(at, str(at), "0.01", str(price)))
@@ -345,7 +350,8 @@ class PathTests(_EntrySession):
         self.assertIn("OPEN", request["actions"])
         body = request["messages"][-1]["content"]
         start, end = request["market_span"]
-        self.assertIn("触价核对 15m主动成交未知 5m主动成交未知", body.splitlines()[start:end])
+        self.assertTrue(any(line.startswith("触价核对 15m主动成交未知 5m成交")
+                            for line in body.splitlines()[start:end]))
         self.assertIn("挂单深度不能证明主动成交", request["messages"][0]["content"])
         for term in ("收回48900且主动买入恢复才做多", "48750→48900", "待核对主动成交", "新反证"):
             self.assertIn(term, body)

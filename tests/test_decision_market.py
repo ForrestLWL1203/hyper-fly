@@ -1,8 +1,9 @@
 import json
 import unittest
-from decimal import localcontext
+from decimal import Decimal, localcontext
 
 from fly.decision.market import flow_evidence, market_lines
+from fly.decision.entry_memory import snapshot as entry_snapshot
 from fly.market.candles import DAY, HOUR, MINUTE
 from fly.market.core import Market
 from fly.market.model import canonical
@@ -42,7 +43,7 @@ class DecisionMarketTests(unittest.TestCase):
             self.assertIn("标记按接收计", text)
             self.assertIn("前5档买卖额125k/125k USD", text)
             self.assertIn("中价10/60s=+0.1/+0.1%", text)
-            self.assertIn("60s未满成交100k USD 主买0%", text)
+            self.assertIn("60s成交100k USD 主买0%", text)
             self.assertNotIn("窗口或未满", text)
         self.assertIn("10s变化-50/-50%", full)
         self.assertIn("净主动买-2 BTC 5m流量未满", full)
@@ -61,6 +62,42 @@ class DecisionMarketTests(unittest.TestCase):
             self.assertNotIn("49999", text)
             self.assertNotIn("50011", text)
             self.assertNotIn("主买", text)
+
+    def test_live_flow_survives_price_expiry_without_stale_trade_in_entry_memory(self):
+        for t in range(0, 300000, 10000):
+            self.step(trade(t, "SELL"))
+        self.step(book(300000))
+        snap = self.market.snapshot()
+        memory = entry_snapshot(snap)
+        self.assertNotIn("price", memory)
+        self.assertEqual(Decimal(memory["buy5"]), 0)
+        self.assertNotIn("buy15", memory)
+        self.assertIn("5m成交1.45M USD 主买/卖0/100%", flow_evidence(snap))
+        for focus in ("entry", "manage"):
+            text = " ".join(market_lines(snap, focus=focus))
+            self.assertIn("5m成交1.45M USD 主买/卖0/100%", text)
+            self.assertNotIn("最新成交", text)
+        stale = self.market.snapshot(T + 320000)
+        self.assertNotIn("主买", flow_evidence(stale))
+        self.assertNotIn("buy5", entry_snapshot(stale))
+
+    def test_oi_warmup_shows_only_the_observed_span_and_resets_on_stream_loss(self):
+        def text():
+            return " ".join(market_lines(self.market.snapshot(), focus="entry"))
+
+        for t in range(0, 300000, 60000):
+            self.step(row("context", t, dict(oi="100")))
+        self.assertNotIn("已观测", text())
+        self.step(row("context", 302000, dict(oi="98")))
+        self.assertIn("1h变化缺 已观测5分2秒变化-2%", text())
+        for t in range(360000, 3600001, 60000):
+            self.step(row("context", t, dict(oi="99")))
+        self.assertIn("1h变化-1%", text())
+        self.assertNotIn("已观测", text())
+        self.step(gap(3600001, "context"), gap(3600002, "context", False),
+                  row("context", 3600003, dict(oi="101")))
+        self.assertIn("1h变化缺", text())
+        self.assertNotIn("已观测", text())
 
     def test_fresh_market_does_not_override_execution_restrictions(self):
         self.step(book(), row("context", 1, {"mark": "50000"}))

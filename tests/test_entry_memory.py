@@ -91,7 +91,7 @@ class EntryEvidenceTests(TestCase):
                   book=dict(mid="48001", bids=dict(top5_quote="200000")),
                   flow=dict(last_px="48000", seconds={"900": window, "300": dict(window, full_history=False)}))
         rules = [
-            dict(level(metric="mid"), id="w1"),
+            dict(level(metric="mid", check="flow"), id="w1"),
             dict(level(metric="mark", check="depth"), id="w2"),
             dict(level(check="oi"), id="w3"),
         ]

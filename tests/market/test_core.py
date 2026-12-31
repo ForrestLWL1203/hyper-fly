@@ -142,6 +142,66 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(self.view()["flow"]["cvd_btc"], -2)
         self.assertFalse(self.view()["flow"]["seconds"]["60"]["full_history"])
 
+    def test_sparse_prints_cover_full_windows_without_reviving_last_price(self):
+        # Both actual inter-trade pauses and the exchange-to-receipt delay can
+        # exceed the price TTL between observations on a healthy connection.
+        self.step(trade(0), trade(1, "SELL"))
+        for i in range(150):
+            self.step(trade(i * 6000 + 1000, "BUY" if i % 2 else "SELL", delay=500))
+        self.step(book(900000))
+        hl = self.market.venues["hl"]
+        data = self.view()
+        self.assertEqual(data["health"]["trade"]["status"], "stale")
+        self.assertIsNone(hl.metric("price", self.market.now))
+        self.assertIsNone(data["flow"]["last_px"])
+        self.assertEqual(data["flow"]["since_ms"], T)
+        self.assertEqual(hl.flow_reset_reason, "cold_start")
+        self.assertEqual(data["flow"]["cvd_btc"], 0)
+        for width, prints in ((300, 50), (900, 150)):
+            window = data["flow"]["seconds"][str(width)]
+            self.assertTrue(hl.flow_ready(self.market.now, width))
+            self.assertTrue(window["full_history"])
+            self.assertEqual(window["prints"], prints)
+            self.assertEqual(D(window["buy_pct"]), 50)
+        self.step(gap(900001, "trade"), gap(900002, "trade", False), trade(900003))
+        self.assertEqual(hl.flow_reset_reason, "explicit_gap")
+        self.assertFalse(hl.flow_ready(self.market.now))
+        self.assertFalse(self.view()["flow"]["seconds"]["300"]["full_history"])
+
+    def test_only_shared_socket_frames_bridge_no_trade_periods(self):
+        self.step(trade(0), trade(0, venue="binance"))
+        for t in range(10000, 300001, 10000):
+            self.step(book(t), book(t, venue="binance"), row("context", t, {"oi": "3"}, "binance"))
+        hl, bn = (self.market.venues[v] for v in ("hl", "binance"))
+        # No prints left in the window. A complete empty window is not a signal.
+        self.assertFalse(hl.flow_ready(self.market.now))
+        self.assertTrue(self.view()["flow"]["seconds"]["300"]["full_history"])
+        self.step(trade(300001), trade(300001, venue="binance"))
+        self.assertTrue(hl.flow_ready(self.market.now))
+        self.assertFalse(bn.flow_ready(self.market.now))
+        for t in range(310000, 600001, 10000):
+            self.step(row("context", t, {"mark": "50000"}, "binance"))
+        self.step(trade(600002, venue="binance"))
+        self.assertTrue(bn.flow_ready(self.market.now))
+        self.assertFalse(hl.flow_ready(self.market.now))
+        self.step(book(600003), trade(600004))
+        self.assertEqual(hl.flow_reset_reason, "socket_timeout")
+        self.assertFalse(hl.flow_ready(self.market.now))
+
+    def test_missing_trade_invalidates_coverage_but_duplicate_does_not(self):
+        for t in range(0, 300001, 10000):
+            self.step(trade(t))
+        hl = self.market.venues["hl"]
+        self.assertEqual(self.market.step(trade(300000))[0], "duplicate")
+        self.assertTrue(hl.flow_ready(self.market.now))
+        self.assertEqual(self.market.step(trade(300001, delay=6000))[0], "late")
+        self.assertEqual(hl.flow_reset_reason, "rejected_trade")
+        self.assertFalse(hl.flow_ready(self.market.now))
+        self.assertIsNone(hl.metric("volume_1m", self.market.now))
+        self.step(trade(300002))
+        self.assertEqual(self.view()["flow"]["since_ms"], T + 300002)
+        self.assertFalse(self.view()["flow"]["seconds"]["300"]["full_history"])
+
     def test_volume_watch_requires_continuous_history_after_silence(self):
         self.step(watch(metric="volume_1m", value="1000000"), trade(0))
         self.assertEqual(self.view(60000)["health"]["trade"]["status"], "stale")

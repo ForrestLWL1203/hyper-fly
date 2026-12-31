@@ -15,8 +15,8 @@ from unittest.mock import patch
 from fly.market.__main__ import main
 from fly.market.candles import DAY, HOUR
 from fly.market.collector import collect
-from fly.market.journal import Archive, replay
-from fly.market.model import canonical
+from fly.market.journal import Archive, _LegacyFlowPolicy, replay
+from fly.market.model import Policy, canonical
 from fly.market.reviews import priority
 from fly.store import Store
 from .test_core import T, book, trade, watch
@@ -64,6 +64,18 @@ class JournalTests(unittest.TestCase):
                 a.snapshot(through=14, after_cursor=15)
             with self.assertRaisesRegex(ValueError, "PAST_END"):
                 a.snapshot(through=25)
+
+    def test_old_archives_rebuild_their_original_volume_alerts(self):
+        for policy, expected in ((_LegacyFlowPolicy(), 0), (Policy(), 1)):
+            path = self.root / f"coverage-{expected}.sqlite"
+            with Archive(path, create=True, policy=policy) as archive:
+                archive.add(watch(metric="volume_1m", value="1000000"))
+                for t in range(0, 60001, 6000):
+                    archive.add(trade(t))
+                frozen = archive.snapshot()
+            with Archive(path) as reader:
+                self.assertEqual(reader.verify()["reviews"], expected)
+                self.assertEqual(reader.snapshot(), frozen)
 
     def test_cli_archive_to_first_stage_with_costs_and_jump(self):
         self.cli("replay", SESSION)

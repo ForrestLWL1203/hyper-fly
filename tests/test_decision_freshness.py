@@ -67,7 +67,7 @@ class DecisionFreshnessTests(TestCase):
         self.silent_mark()
         self.worker.answer(
             "WAIT", next_min=60, watch=[
-                dict(metric="mark", operator=">=", value="48500", direction="LONG", check="flow")
+                dict(metric="mark", operator=">=", value="48500", direction="LONG", check="depth")
             ]
         )
         self.actor.pulse(T + 3700)

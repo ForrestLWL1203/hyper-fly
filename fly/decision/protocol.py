@@ -11,6 +11,7 @@ from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, 
 from fly.precision import CONTEXT, ZERO, decimal
 from fly.protection import exit_price
 from fly.wake.scheduler import idle_account
+from .entry_memory import reservation
 from .field_issue import ExitCorrection
 from .ledger import can_cancel
 from .legs import validate_stop, validate_trade
@@ -354,8 +355,13 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
     data.pop("id")
     data.pop("action")
     minutes = data.pop("next_min")
+    requested = minutes
+    if action == "WAIT":
+        minutes = reservation(item["idle_wait"], data.get("watch", []), minutes)
     integer(now + minutes * 60_000)
     notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
+    if requested != minutes:
+        notes["requested_minutes"] = requested
     if "exit_defaults" in data:
         notes["exit_defaults"] = data.pop("exit_defaults")
     if "watch_skipped" in data:

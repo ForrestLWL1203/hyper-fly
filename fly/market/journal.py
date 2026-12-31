@@ -37,6 +37,12 @@ def unpack(data):
     return load_json(raw)
 
 
+class _LegacyFlowPolicy(Policy):
+    """Reproduce recorded volume alerts from before socket-based coverage."""
+
+    legacy_flow = True
+
+
 class Archive:
     """One writer per file. Queries open an immutable read transaction on committed blocks."""
 
@@ -55,7 +61,10 @@ class Archive:
         try:
             if create:
                 configure_connection(self.db)
-                opts = {"schema": SCHEMA, "policy": asdict(policy or Policy())}
+                policy = policy or Policy()
+                opts = {"schema": SCHEMA, "policy": asdict(policy)}
+                if not policy.legacy_flow:
+                    opts["flow_version"] = 2
                 self.db.executescript(f"BEGIN IMMEDIATE; PRAGMA application_id={APP_ID};" + DDL)
                 self.db.execute("INSERT INTO settings VALUES (1,?)", (canonical(opts),))
                 self.db.execute("INSERT INTO tail VALUES (1,0,?)", (digest(opts),))
@@ -69,6 +78,10 @@ class Archive:
             opts = load_json(self.db.execute("SELECT body FROM settings").fetchone()[0])
             check(opts["schema"] == SCHEMA, "UNSUPPORTED_ARCHIVE")
             self.policy = Policy.parse(opts["policy"])
+            version = integer(opts.get("flow_version", 1))
+            check(version in (1, 2), "UNSUPPORTED_FLOW_VERSION")
+            if version == 1:
+                self.policy = _LegacyFlowPolicy(**asdict(self.policy))
             self.initial = digest(opts)
             self.end, self.fingerprint = self.db.execute("SELECT seq,fingerprint FROM tail").fetchone()
             self.market = Market(self.policy)

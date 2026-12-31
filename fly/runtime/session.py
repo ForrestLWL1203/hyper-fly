@@ -701,6 +701,7 @@ class LiveSession(Session):
             or facts
             or external
             or group.conditions
+            or self.scheduler.idle_watch_changed(self.market, now, self.feed.stale_ms)
             or priority(group.hits, state=self.state) != "context"
             or now == self.scheduler.next_due_ms
             or due

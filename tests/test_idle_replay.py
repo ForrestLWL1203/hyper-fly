@@ -86,14 +86,14 @@ class IdleReplayTests(TestCase):
                     self.assertEqual((result["outcome"], result["reason"]), ("REJECTED", "MARKET_GAP"))
 
     def test_explicit_disconnect_retires_wait_but_silent_timer_preserves_watch_across_resume(self):
-        watch = [dict(metric="mark", operator=">=", value="48500", direction="LONG", check="flow")]
+        watch = [dict(metric="mark", operator=">=", value="48500", direction="LONG", check="depth")]
         for session in (False, True):
             with self.subTest(session=session):
                 data = self.drive(reply(0, delay=40, watch=watch), gap(10, "context"),
                                   gap(20, "context", False), mark(30), clock(200), session=session)
                 self.assertEqual(data["decisions"][0]["reason"], "MARKET_GAP")
                 data = self.drive(reply(0, delay=3700, next_min=60, watch=watch),
-                                  book(3000), clock(3800), mark(3900, "48500"), mark(3900),
+                                  book(3000), clock(3800), mark(3900, "48500"),
                                   book(3900), clock(4100), session=session, resume=4)
                 self.assertEqual(data["decisions"][0]["outcome"], "ACCEPTED")
                 touches = [w for w in data["wakeups"] if "watch" in w["reasons"]]
@@ -102,10 +102,19 @@ class IdleReplayTests(TestCase):
     def test_direct_wait_replays_admitted_path_with_its_original_question(self):
         path = dict(id="w3", metric="mark", direction="LONG", operator="<=",
                     value="47950", then=["48000"], check="oi")
-        result = self.drive(wait(0, watch=[path]), mark(20, "47950"), mark(40, "48000"), clock(50))
+        result = self.drive(wait(0, watch=[path]), mark(20, "47950"), mark(40, "48000", oi="1200"), clock(50))
         hit, = [w for w in result["wakeups"] if "watch" in w["reasons"]]
         event, = hit["observations"]
         self.assertEqual((hit["at_ms"], event["watch_id"], event["check"]), (T + 40, "w3", "oi"))
+
+    def test_delayed_oi_only_frame_releases_same_crossing_in_both_replayers(self):
+        watch = [dict(metric="mark", operator=">=", value="48500", direction="LONG", check="oi")]
+        for session in (False, True):
+            with self.subTest(session=session):
+                data = self.drive(reply(0, watch=watch), mark(20, "48500"), (40, "context", dict(oi="1500")),
+                                  clock(50), session=session, resume=3)
+                hit, = [w for w in data["wakeups"] if "watch" in w["reasons"]]
+                self.assertEqual((hit["at_ms"], hit["observations"][0]["recv_ms"]), (T + 40, T + 20))
 
     def test_direct_wait_uses_the_same_default_and_limit_as_a_reply(self):
         default = reply(0)

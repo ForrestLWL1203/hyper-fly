@@ -42,6 +42,7 @@ class Recorder:
         self._intercepted = []
         self._prior = self._opening = None
         self._entry_reference = None
+        self._idle_extended = False
         self.review_gate = None
 
     def to_dict(self):
@@ -54,12 +55,13 @@ class Recorder:
             prior=deepcopy(self._prior),
             opening=deepcopy(self._opening),
             **({"entry_reference": deepcopy(self._entry_reference)} if self._entry_reference else {}),
+            **({"idle_extended": True} if self._idle_extended else {}),
             intercepted=[[batch, action, code] for batch, (action, code) in self._intercepted],
         )
 
     def restore(self, data):
         """Resume only this session. A captured but unanswered cut is not a read cursor."""
-        keys(data, "version session previous last_cut prior opening intercepted", "entry_reference")
+        keys(data, "version session previous last_cut prior opening intercepted", "entry_reference idle_extended")
         check(integer(data["version"]) == 1, "INVALID_RECORDER_VERSION")
         check(data["session"] == self.session, "SESSION_MISMATCH")
         keys(data["previous"], "batch market news")
@@ -73,6 +75,8 @@ class Recorder:
             )
         prior, opening = data["prior"], data["opening"]
         reference = data.get("entry_reference")
+        if "idle_extended" in data:
+            check(data["idle_extended"] is True and reference is not None, "INVALID_ENTRY_REFERENCE")
         if "entry_reference" in data:
             entry_memory.validate(reference)
             check(isinstance(prior, dict) and prior.get("action") == "WAIT", "INVALID_ENTRY_REFERENCE")
@@ -106,6 +110,7 @@ class Recorder:
         self.previous, self.last_cut = previous, last
         self._prior, self._opening = deepcopy(prior), deepcopy(opening)
         self._entry_reference = deepcopy(reference)
+        self._idle_extended = data.get("idle_extended", False)
         self._intercepted = intercepted
         self._pending.clear()
         self.gate = Gate()
@@ -147,6 +152,7 @@ class Recorder:
             excursions=excursions,
             prior=self._prior,
             entry_reference=self._entry_reference,
+            idle_extended=self._idle_extended,
             opening=self._opening,
             policy=policy,
             session=self.session,
@@ -173,7 +179,8 @@ class Recorder:
             baseline = (entry_memory.snapshot(market)
                         if values.get("idle_wait") and "OPEN" in values["ledger"]["actions"] else None)
             for command_id in pending:
-                self._pending[command_id] = (values["now"], current, baseline)
+                repeated = "repeat_floor" in values.get("idle_wait", {})
+                self._pending[command_id] = (values["now"], current, baseline, repeated)
         self.sink(frame, result)
         return ticket
 
@@ -206,7 +213,9 @@ class Recorder:
             entry_memory.remember(at, pending[2], watch)
             if action == "WAIT" and pending[2] is not None else None
         )
+        self._idle_extended = self._entry_reference is not None and pending[3]
         self._prior = {"action": action, **notes}
+        self._prior.pop("requested_minutes", None)
         # Keep the self-report in the decision log only. The next decision can
         # have a different style and must evaluate its relevance independently.
         self._prior.pop("style_use", None)

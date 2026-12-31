@@ -15,6 +15,7 @@ SYMBOLS = {"hl": "BTC", "binance": "BTCUSDT"}
 STREAMS = ("book", "trade", "context", "oi", "history", "settlement")
 WINDOWS = (10, 60, 300, 900, 3600)
 SCHEMA = "market.1"
+FRAME_TIMEOUT = 15  # Seconds without a frame on the shared public socket.
 
 
 def fmt(x):
@@ -56,6 +57,8 @@ def digest(value):
 class Policy:
     """Initial observation parameters for replay calibration. No trading permissions."""
 
+    # Archive-only compatibility marker, not an execution or runtime setting.
+    legacy_flow = False
     book_ms: int = 5000
     trade_ms: int = 5000
     context_ms: int = 15000

@@ -209,7 +209,7 @@ class EntryAttentionTests(_EntrySession):
         self.actor.pulse(T + 183001)
         self.assertEqual(len(self.worker.requests), 1)
         self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 900000)
-        self.feed(mark(184000, "49000"), book(184000, "48999", "49001"))
+        self.feed(mark(184000, "49000", oi="1200"), book(184000, "48999", "49001"))
         self.actor.pulse(T + 184001)
         self.assertEqual(len(self.worker.requests), 2)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])

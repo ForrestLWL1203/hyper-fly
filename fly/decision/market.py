@@ -147,6 +147,14 @@ def _buy_pct(window):
     return buy if buy is not None and 0 <= buy <= 100 else None
 
 
+def _flow_available(venue):
+    # Older projections cannot establish coverage after the last price expires.
+    status = venue.get("health", {}).get("trade", {}).get("status")
+    return _age(venue, "trade") is not None and (
+        status == "ok" or (status == "stale" and (venue.get("flow") or {}).get("stream_active") is True)
+    )
+
+
 def _pressure(window, label):
     if window.get("full_history") is not True:
         return label + "流量未满"
@@ -163,7 +171,7 @@ def flow_evidence(snapshot, *, recheck=True):
     """Do not present a partial trade window as a completed buy/sell split."""
     prefix = "触价核对 " if recheck else "短线成交 "
     hl = snapshot.get("venues", {}).get("hl", {})
-    if _status(hl, "trade") or _age(hl, "trade") is None:
+    if not _flow_available(hl):
         return prefix + "主动成交未知（逐笔不可用）" if recheck else None
     windows = (hl.get("flow") or {}).get("seconds", {})
     parts = []
@@ -211,6 +219,11 @@ def _costs(hl, now, compact, *, hourly=False):
         periods = ("1h",) if hourly else ("5m",) if compact else ("5m", "1h")
         moves = _series(ctx.get(f"oi_change_{p}_pct") for p in periods)
         oi += f" {'/'.join(periods)}变化{moves}"
+        span = ctx.get("oi_span_ms")
+        observed = _number(ctx.get("oi_observed_pct"))
+        if (hourly and ctx.get("oi_change_1h_pct") is None and type(span) is int
+                and 300_000 <= span < 3_600_000 and observed is not None):
+            oi += f" 已观测{span // 60_000}分{span // 1000 % 60}秒变化{_fmt(observed, 2, signed=True, unit='%')}"
     funding = _status(hl, "funding") or _rate(ctx.get("funding"))
     last = hl.get("settlement") or {}
     at = last.get("settlement_ms")
@@ -476,7 +489,7 @@ def _focused_market(snapshot, hl, bn, focus, flow_check):
     quotes = _quotes(hl, snapshot.get("execution", {}), False, current_only=True)
     structure = _structure(hl, now, focus=focus)
     flows = (hl.get("flow") or {}).get("seconds", {})
-    fresh = not _status(hl, "trade") and _age(hl, "trade") is not None
+    fresh = _flow_available(hl)
     hour = flows.get("3600", {})
     lines = [
         quotes[0],

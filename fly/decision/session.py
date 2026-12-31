@@ -21,6 +21,7 @@ from fly.runtime.cooldown import Cooldown
 from fly.runtime.exit_observations import ExitTracker
 from fly.store import Store
 from fly.wake import WakePolicy, WakeScheduler
+from fly.wake.scheduler import IDLE_WAIT, idle_account
 
 from .alerts import Alerts
 from .calendar_alerts import CalendarAlerts
@@ -37,6 +38,19 @@ DAY = 86_400_000
 
 def _earliest(*times):
     return min((t for t in times if t is not None), default=None)
+
+
+def _restore_scheduler(cp, *, allowed_metrics=None):
+    row = cp["scheduler"]
+    if "idle_pending" not in cp:
+        return WakeScheduler.from_dict(row, allowed_metrics=allowed_metrics)
+    pending = cp["idle_pending"]
+    check(row.get("idle_wait") is True and row.get("conditions") == []
+          and integer(row.get("price_until", 0)) <= integer(row["now"])
+          and type(pending) is list and 0 < len(pending) <= 64, "INVALID_WAKE_STATE")
+    scheduler = WakeScheduler.from_dict(dict(row, conditions=pending), allowed_metrics=allowed_metrics)
+    check(scheduler.to_dict()["conditions"] == pending, "INVALID_WAKE_CONDITION")
+    return scheduler
 
 
 def _sources(archive, news, path, policy, recorder, tokenizer_path, calendar_path=None):
@@ -204,11 +218,12 @@ class Session:
         check(cp["version"] == 1 and cp["sources"] == self.sources, "SESSION_INPUT_CHANGED")
         check(cp["now"] == self.state.now, "SESSION_TIME_MISMATCH")
         metrics = STRATEGY_WATCH_METRICS if self.state.config.strategy else None
-        self.scheduler = WakeScheduler.from_dict(cp["scheduler"], allowed_metrics=metrics)
+        self.scheduler = _restore_scheduler(cp, allowed_metrics=metrics)
         self.watch = Watch.from_dict(cp["watch"], allowed_metrics=metrics)
         saved = cp["recorder"]
-        if "entry_reference" in cp:
-            saved = dict(saved, entry_reference=cp["entry_reference"])
+        for key in ("entry_reference", "idle_extended"):
+            if key in cp:
+                saved = {**saved, key: cp[key]}
         self.recorder.restore(saved)
         if "entry_reference" in saved:
             check(saved["entry_reference"]["at_ms"] <= cp["now"], "INVALID_ENTRY_REFERENCE")
@@ -287,8 +302,15 @@ class Session:
 
         # Older engines validate the recorder keys strictly. On rollback
         # they can ignore this optional comparison at the session boundary.
-        if "entry_reference" in cp["recorder"]:
-            cp["entry_reference"] = cp["recorder"].pop("entry_reference")
+        for key in ("entry_reference", "idle_extended"):
+            if key in cp["recorder"]:
+                cp[key] = cp["recorder"].pop(key)
+        # Older schedulers only support queued hits during a future cooldown.
+        # A rollback can ignore unavailable evidence and keep the true timer.
+        scheduler = cp["scheduler"]
+        if (scheduler.get("idle_wait") and scheduler["conditions"]
+                and scheduler.get("price_until", 0) <= scheduler["now"]):
+            cp["idle_pending"], scheduler["conditions"] = scheduler["conditions"], []
         if self.sources != "live" and (self.exit_tracker.orders or self.exit_tracker.active):
             cp["scripted_observations"] = self.exit_tracker.script_checkpoint()
         if self.sources != "live" and (partial := self.cooldown.script_checkpoint()):
@@ -384,6 +406,16 @@ class Session:
             note = "强平后已恢复评估资格。请根据当前盘口独立判断，可继续等待。"
         if handoff := self._handoff_note():
             note = (note + "\n" if note else "") + handoff
+        # The flat ledger samples only a fraction of the public ticks. Keep
+        # coverage at the actual decision cut, outside model input and the UI.
+        hl = self.market.venues["hl"]
+        self.log["trade_flow"] = dict(
+            reset=hl.flow_reset_reason,
+            since_ms=hl.flow.started,
+            last_frame_ms=hl.last_flow_frame,
+            ready_5m=hl.flow_ready(now, 300),
+            ready_15m=hl.flow_ready(now, 900),
+        )
         ticket = self.recorder.capture(
             view,
             self.market.snapshot(now),
@@ -468,7 +500,17 @@ class Session:
             if due is not None:
                 self.alarm = (due, "RETRY")
             elif d.reason != "STALE_REQUEST":
-                self.alarm = (integer(now + self.policy.default_minutes * 60000), "RECOVERY")
+                # Once the bounded retry path ends, a broken reply must not
+                # turn a flat account into a recurring five-minute model poll.
+                delay = self.policy.default_minutes
+                if idle_account(self.state) and (
+                    (d.reason or "").startswith("REPLY_") or d.reason in {
+                        "WRONG_ID", "EMPTY", "TRUNCATED", "INVALID_REPLY", "NOT_JSON",
+                        "INVALID_NEXT_MIN", "NOT_COMPLETE", "INVALID_MESSAGE",
+                    }
+                ):
+                    delay = max(delay, IDLE_WAIT.min_minutes)
+                self.alarm = (integer(now + delay * 60000), "RECOVERY")
 
     def _retire_exit_retry(self, state, external):
         if not self._exit_retry:
@@ -665,7 +707,7 @@ def _write(path, value):
 def export(store, out, *, trader="baseline", costs=None, bounded=False):
     cp = store.decision_checkpoint()
     state = store.state
-    scheduler = WakeScheduler.from_dict(cp["scheduler"])
+    scheduler = _restore_scheduler(cp)
     results, wakes, frames, transitions, samples = [], [], [], [], []
     permissions = {}
     observations = []

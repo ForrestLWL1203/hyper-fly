@@ -25,10 +25,15 @@ class DeferredWakeTests(_EntrySession):
         self.feed(mark(at, "47500"), book(at, "47500", "47502"),
                   trade(at, "at-bid", "0.01", "47500"))
         self.actor.pulse(T + at + 1)
-        self.assertEqual(self.actor.log["deferred_reason"], "MARKET_NOT_ALIGNED")
         self.assertEqual(len(self.worker.requests), 1)
-        self.assertFalse(self.actor.watch.conditions)
-        self.assertIsNone(self.actor.scheduler.next_due_ms)
+        if scheduled:
+            self.assertEqual(self.actor.log["deferred_reason"], "MARKET_NOT_ALIGNED")
+            self.assertFalse(self.actor.watch.conditions)
+            self.assertIsNone(self.actor.scheduler.next_due_ms)
+        else:
+            self.assertNotIn("deferred", self.actor.log)
+            self.assertTrue(self.actor.watch.conditions)
+            self.assertGreater(self.actor.scheduler.next_due_ms, T + at)
         return at
 
     def quote(self, at):
@@ -41,21 +46,20 @@ class DeferredWakeTests(_EntrySession):
         self.actor.close(T + at + 2)
         self.assertTrue(self.db.verify())
 
-    def test_crossing_survives_reversal_with_original_trade_and_current_snapshot(self):
+    def test_changed_book_does_not_reverse_an_unchanged_trade_crossing(self):
         at = self.defer()
-        initial = self.actor.log["deferred"]
+        initial = self.actor.scheduler.to_dict()["conditions"][0][1]
         self.quote(at + 20)
         wake = self.actor.log["wake"]
         self.assertEqual(wake["reasons"], ["watch"])
         self.assertFalse(wake["urgent"])
         self.assertEqual(wake["at_ms"], T + at + 20)
-        self.assertEqual(wake["observations"], initial["observations"])
+        self.assertEqual(wake["observations"], [initial])
         self.assertEqual(wake["observations"][0]["recv_ms"], T + at)
         body = self.worker.requests[-1]["messages"][-1]["content"]
         self.assertEqual(body.count("当时47500"), 1)
         self.assertIn("48005", body)
-        self.assertEqual([v["deferred"] for _, v in self.db.decision_log() if "deferred" in v],
-                         [initial])
+        self.assertFalse(any("deferred" in v for _, v in self.db.decision_log()))
         self.finish(at + 40)
 
     def test_timer_keeps_its_due_time(self):
@@ -81,13 +85,13 @@ class DeferredWakeTests(_EntrySession):
         self.assertEqual(self.actor.scheduler.next_due_ms, T + at + 30 + 15 * 60000)
         self.finish(at + 50)
 
-    def test_calendar_preempts_the_delayed_touch(self):
+    def test_calendar_and_now_executable_touch_merge_once(self):
         at = self.defer()
         event = dict(reason="CALENDAR_APPROACHING", topic="CPI", at_ms=T + at + 20,
                      available_ms=T, scheduled_ms=T + 900000, event_id="CPI", version=1)
         with patch.object(self.actor, "_calendar_poll", return_value=[event]):
             self.quote(at + 20)
-        self.assertEqual(self.actor.log["wake"]["reasons"], ["CALENDAR_APPROACHING"])
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["CALENDAR_APPROACHING", "watch"])
         self.assertEqual(self.worker.requests[-1]["messages"][-1]["content"].count("当时47500"), 1)
         self.finish(at + 40)
 
