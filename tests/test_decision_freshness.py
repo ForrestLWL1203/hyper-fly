@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from fly.decision.context import Frozen
+from fly.decision.context import Frozen, Texts, freeze
 from fly.decision.prompt import render
 from fly.decision.protocol import Gate
 from fly.decision.wire import decode
@@ -52,6 +52,16 @@ class DecisionFreshnessTests(TestCase):
         self.actor.pulse(T + 3600)
         self.assertEqual(self.actor.state.gaps, {"Mark"})
         self.assertFalse(self.results())
+
+    def test_quote_size_requires_open_permission_and_aligned_market(self):
+        self.start()
+        market = self.actor.market.snapshot(self.db.state.now)
+        texts = Texts.read()
+        self.assertIn("首仓qty", freeze(self.db, market, texts=texts).body)
+        self.assertNotIn("首仓qty", freeze(self.db, market, texts=texts, block_increase=True).body)
+        market["venues"]["hl"]["book"]["book_id"] = "different"
+        self.assertNotIn("首仓qty", freeze(self.db, market, texts=texts).body)
+        self.finish(2)
 
     def test_idle_mark_timeout_still_accepts_wait_and_keeps_watch(self):
         self.silent_mark()
@@ -138,6 +148,7 @@ class DecisionFreshnessTests(TestCase):
         item = self.worker.requests[1]
         cut = self.actor.pending.at
         self.assertIn("PROTECT", item["actions"])
+        self.assertNotIn("首仓qty", item["messages"][-1]["content"])
         proposal = raw(dict(id=item["id"], action="PROTECT", plan_state="valid",
                             stop_mark_px="47800", why="收紧保护", next_min=5))
         for at in range(2_000, 40_001, 2_000):

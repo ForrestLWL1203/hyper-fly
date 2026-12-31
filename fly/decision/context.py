@@ -19,8 +19,8 @@ from fly.wake import WakePolicy
 from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
 from .add_preview import preview
-from .ledger import _ACTION, _REASONS, can_cancel, order_refs, project
-from .market import market_lines
+from .ledger import _ACTION, _REASONS, can_cancel, first_size_hint, order_refs, project
+from .market import flow_evidence, market_lines
 from .news import _TOPIC, news_lines
 from .prompt import MAX_ROOT_BYTES
 from .ranges import capability
@@ -355,6 +355,8 @@ def freeze(
         if state.config.strategy in STRATEGIES:
             managing = bool(state.account.qty or state.plan or state.live())
             focus = "manage" if managing else "entry"
+            if not managing and "OPEN" in view["actions"]:
+                view["lines"].append(first_size_hint(state))
         if not owner or not opening or opening["plan_id"] != owner:
             opening = None
         data = {
@@ -404,6 +406,8 @@ def freeze(
                 hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"]
                 if hits:
                     data["recheck_entry"] = True
+                    if any(e.get("check") == "flow" for e in hits):
+                        data["market"].append(flow_evidence(market))
                     # Bind the reviewed side to the actual trigger, never to
                     # prose, an old unconfirmed observation or the new reply.
                     data["idle_wait"]["reviewed"] = sorted({

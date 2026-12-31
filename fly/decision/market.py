@@ -159,6 +159,22 @@ def _pressure(window, label):
     return result
 
 
+def flow_evidence(snapshot):
+    """Short execution evidence only for a current, explicit flow watch."""
+    hl = snapshot.get("venues", {}).get("hl", {})
+    if _status(hl, "trade") or _age(hl, "trade") is None:
+        return "触价核对 主动成交未知（逐笔不可用）"
+    windows = (hl.get("flow") or {}).get("seconds", {})
+    parts = []
+    for key, label in (("900", "15m"), ("300", "5m")):
+        window = windows.get(key) or {}
+        if window.get("full_history") is True and _prints(window) and _buy_pct(window) is not None:
+            parts.append(_pressure(window, label))
+        else:
+            parts.append(label + "主动成交未知")
+    return "触价核对 " + " ".join(parts)
+
+
 def _flow(hl, compact):
     flow = hl.get("flow") or {}
     windows = flow.get("seconds", {})

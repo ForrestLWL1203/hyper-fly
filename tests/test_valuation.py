@@ -5,7 +5,7 @@ from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal as D, localcontext
 
-from fly.decision.ledger import project
+from fly.decision.ledger import first_size_hint, project
 from fly.ledger import Account, apply_fill
 from fly.market.paper import _observe, _Round
 from fly.matching import make_book
@@ -215,9 +215,32 @@ class ValuationTests(unittest.TestCase):
         self.assertNotIn("peak_exit_ms", old.report(s))
         self.assertIn("标记净峰", text(s, [old.report(s)]))
 
+    def test_open_size_uses_unrounded_cash_and_floors_both_sides_to_lots(self):
+        s = account()
+        s.account.cash = D("4967.35166575")
+        s.book = make_book("b", [["48313", "1"]], [["48314", "1"]])
+        before = deepcopy(s)
+        with localcontext() as ctx:
+            ctx.prec = 4
+            self.assertIn("多0.1023BTC@48314 空0.1023BTC@48313", first_size_hint(s))
+        self.assertEqual(s, before)
+        self.assertLessEqual(D("0.10230") * D("48420"), s.account.cash)
+        self.assertGreater(D("0.10281") * D("48420"), s.account.cash)
+        s.book.bids = [(D(48313), D(0)), (D(48000), D("0.01"))]
+        s.book.asks = [(D(50000), D(1))]
+        s.account.cash = D("5024.99999")
+        self.assertIn("多0.09999BTC@50000 空0.10416BTC@48000", first_size_hint(s))
+        s.account.cash = D(5025)
+        self.assertIn("多0.1BTC@50000", first_size_hint(s))
+        s.book.bids = []
+        s.account.cash = D(9)
+        self.assertIn("多预留后不足最小名义额 空缺报价", first_size_hint(s))
+
     def test_prompt_budget_is_locked_but_exposure_tracks_equity(self):
         s = account("conservative")
-        self.assertIn("首仓≤0.2倍即1000 总名义≤3000", text(s))
+        self.assertIn("首仓≤0.2倍权益", text(s))
+        self.assertIn("多0.00956BTC@104001", first_size_hint(s))
+        self.assertNotIn("理论余", text(s))
         self.assertIn("计划亏损上限25 USD", text(s))
         self.assertNotIn("硬止损距首笔", text(s))
         s = position()
@@ -279,6 +302,10 @@ class ValuationTests(unittest.TestCase):
         self.assertIn(
             "上轮多仓止损 触发价100000 成交均价100000 全程手续费2 此后标记较成交价400bp", text(s)
         )
+        self.assertNotIn("距今", text(s))
+        s.rounds[-1]["closed_ms"] = s.now
+        s.now += 5 * 3600000
+        self.assertIn("距今300分钟", text(s))
         s.gaps.add("Mark")
         self.assertIn("此后标记较成交价未知bp", text(s))
         s.rounds[-1]["reason"] = "FLAT"

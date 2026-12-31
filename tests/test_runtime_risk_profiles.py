@@ -83,7 +83,9 @@ class RiskProfileTests(TestCase):
                 actor.settings = SessionSettings(actor, self.root, controlled=True)
                 self.feed(actor, at)
                 msg = actor.worker.requests[0]["messages"][-1]["content"]
-                self.assertIn("首仓≤0.7倍即3500", msg)
+                self.assertIn("首仓≤0.7倍权益", msg)
+                self.assertIn("首仓qty参考(按报价上浮0.5%留量) 多0.07255BTC@48001 空0.07255BTC@47999", msg)
+                self.assertNotIn("理论余", msg)
                 self.assertIn("计划亏损上限60 USD", msg)
                 self.assertIn("敞口目标/硬限3/3.3倍", msg)
                 self.assertIn("逆势上限5次", msg)

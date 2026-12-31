@@ -17,6 +17,8 @@ from .compact_orders import order_runs, remaining_targets
 
 
 _MODE = {"RUNNING": "运行正常", "PAUSED": "暂停", "STOPPING": "平仓停机中", "STOPPED": "已停止"}
+# Sizing guidance only. The matching engine always checks actual authorized prices.
+_ENTRY_PRICE_ROOM = Decimal("0.005")
 _ACTION = {
     "MANAGE": "组合调仓",
     "OPEN": "开仓",
@@ -705,9 +707,13 @@ def _last_stop(state):
     avg = total / qty
     move = (state.mark / avg - 1) * 10000 if state.fresh("Mark") else None
     trigger = f" 触发价{_n(last['stop'])}" if "stop" in last else ""
+    closed = last.get("closed_ms")
+    age = ""
+    if type(closed) is int and 0 <= closed <= state.now:
+        age = f" 距今{(state.now - closed) // 60000}分钟"
     return (
         f"上轮{side}仓止损{trigger} 成交均价{_n(avg, 6)} 全程手续费{_n(paid)}"
-        f" 此后标记较成交价{_n(move, 2)}bp，同向重入须有新依据"
+        f" 此后标记较成交价{_n(move, 2)}bp{age}，同向重入须有新依据"
     )
 
 
@@ -742,13 +748,31 @@ def _exit_lines(state, trial, item, floating):
     return result
 
 
+def first_size_hint(state):
+    """Size at a higher notional price on either side, including improved short fills."""
+    cfg = state.config
+    with localcontext(CONTEXT):
+        cap = state.account.cash * cfg.first_multiple
+        step = lot(cfg.sz_decimals)
+
+        def quote(side, levels):
+            price = next((px for px, size in levels if size > ZERO), None)
+            if price is None:
+                return f"{side}缺报价"
+            qty = (cap // (price * (1 + _ENTRY_PRICE_ROOM) * step)) * step
+            if qty * price < cfg.min_notional:
+                return f"{side}预留后不足最小名义额"
+            return f"{side}{_n(qty)}BTC@{_n(price)}"
+
+        return (
+            f"首仓qty参考(按报价上浮{_n(_ENTRY_PRICE_ROOM * 100)}%留量) "
+            f"{quote('多', state.book.asks)} {quote('空', state.book.bids)}。"
+            "可少开，勿再乘杠杆。限价、补单或预计成交价超出预留须缩量，另核止损预算含费用及滑点"
+        )
+
+
 def _strategy_lines(state, view, increases, item):
     cfg, a, p = state.config, state.account, state.plan
-    equity = view["equity"]
-    base = p.start_equity if p else max(ZERO, equity)
-    cap = cfg.exposure_target * max(ZERO, equity)
-    pending = sum((o.remaining * max(px for px, _ in o.routes(cfg)) for o in increases), ZERO)
-    room = max(ZERO, cap - view["notional"] - pending)
     trial = exit_estimate(state)
     closed = trial["closed_net"]
     style = "保守型" if cfg.strategy == "conservative" else "积极型"
@@ -765,11 +789,17 @@ def _strategy_lines(state, view, increases, item):
             "未知" if row.get("uncertain", True) else _n(row.get("net"), 4) for row in recent
         )
     if p:
-        text += f" 回合起始{_n(base)}"
-    text += f" 首仓≤{_n(cfg.first_multiple)}倍即{_n(base * cfg.first_multiple)}"
-    if p and p.opening_notional:
-        text += f" 已开{_n(p.opening_notional)}"
-    text += f" 总名义≤{_n(cap, 4)} 待增占{_n(pending)} 理论余{_n(room, 4)} 逆势上限{cfg.adverse_limit}次"
+        text += f" 回合起始{_n(p.start_equity)}"
+        text += f" 首仓≤{_n(cfg.first_multiple)}倍即{_n(p.start_equity * cfg.first_multiple)}"
+        if p.opening_notional:
+            text += f" 已开{_n(p.opening_notional)}"
+        cap = cfg.exposure_target * max(ZERO, view["equity"])
+        pending = sum((o.remaining * max(px for px, _ in o.routes(cfg)) for o in increases), ZERO)
+        room = max(ZERO, cap - view["notional"] - pending)
+        text += f" 总名义≤{_n(cap, 4)} 待增占{_n(pending)} 理论余{_n(room, 4)}"
+    else:
+        text += f" 首仓≤{_n(cfg.first_multiple)}倍权益"
+    text += f" 逆势上限{cfg.adverse_limit}次"
     adverse_left = None
     if p:
         intents = {o.intent_id for o in increases if o.add_kind == "ADVERSE"}

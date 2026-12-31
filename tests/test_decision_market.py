@@ -2,7 +2,7 @@ import json
 import unittest
 from decimal import localcontext
 
-from fly.decision.market import market_lines
+from fly.decision.market import flow_evidence, market_lines
 from fly.market.candles import DAY, HOUR, MINUTE
 from fly.market.core import Market
 from fly.market.model import canonical
@@ -122,6 +122,25 @@ class DecisionMarketTests(unittest.TestCase):
         self.assertIn("收盘5m/15m/1h/4h/12h=缺/缺/-0.59/缺/缺%", text)
         self.assertIn("ATR14占比1h/4h/12h=0.24/缺/缺% 滚动1h/4h=+0.59/缺%", text)
         self.assertIn("收盘5m/1h=缺/-0.59%", render(snapshot, True))
+
+    def test_flow_recheck_needs_fresh_prints_full_coverage_and_side_data(self):
+        self.step(book(), trade(1))
+        snap = self.market.snapshot()
+        hl = snap["venues"]["hl"]
+        windows = hl["flow"]["seconds"]
+        windows["900"] = dict(prints=5, quote_volume="100000", full_history=True, buy_pct="68")
+        windows["300"] = dict(windows["900"], buy_pct="36", full_history=False)
+        self.assertNotIn("主买/卖", " ".join(market_lines(snap, focus="entry")))
+        self.assertIn("15m成交100k USD 主买/卖68/32% 5m主动成交未知", flow_evidence(snap))
+        windows["300"]["full_history"] = True
+        self.assertIn("5m成交100k USD 主买/卖36/64%", flow_evidence(snap))
+        for change in (dict(prints=0), dict(quote_volume="0"), dict(buy_pct=None), dict(buy_pct="101")):
+            windows["900"] = dict(windows["300"], **change)
+            self.assertIn("15m主动成交未知", flow_evidence(snap))
+        for status in ("stale", "gap"):
+            hl["health"]["trade"]["status"] = status
+            self.assertNotIn("主买/卖", flow_evidence(snap))
+            self.assertIn("主动成交未知", flow_evidence(snap))
 
     def test_strategy_uses_closed_paths_and_filters_noise_by_purpose(self):
         end = T // DAY * DAY

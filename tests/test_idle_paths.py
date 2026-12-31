@@ -54,6 +54,17 @@ class PathTests(_EntrySession):
         self.actor.close(T + 162)
         self.assertTrue(self.db.verify())
 
+    def test_only_the_hit_check_requests_flow_evidence(self):
+        self.arm(dict(SHORT, check="depth"),
+                 dict(metric="price", operator="<=", value="48500", direction="LONG", check="flow"))
+        self.quote(20, 49100)
+        self.quote(30, 48979)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["observations"][0]["check"], "depth")
+        self.assertNotIn("触价核对", self.worker.requests[-1]["messages"][-1]["content"])
+        self.actor.close(T + 32)
+        self.assertTrue(self.db.verify())
+
     def test_checkpoint_partial_path_and_multiple_candidates(self):
         long = dict(SHORT, direction="LONG", then=["49060", "49100"])
         self.arm(long, SHORT)
@@ -243,6 +254,7 @@ class PathTests(_EntrySession):
 
     def test_review_one_completed_pullback_only_then_allow_open_or_retire_the_side(self):
         self.quote(0, 48900)
+        self.assertNotIn("触价核对", self.worker.requests[0]["messages"][-1]["content"])
         down = dict(direction="LONG", metric="price", operator="<=", value="48750",
                     then=["48900"], check="flow")
         self.worker.answer("WAIT", next_min=30, review="收回48900且主动买入恢复才做多", watch=[down])
@@ -257,6 +269,9 @@ class PathTests(_EntrySession):
         self.assertEqual(request["idle_wait"]["reviewed"], ["LONG"])
         self.assertIn("OPEN", request["actions"])
         body = request["messages"][-1]["content"]
+        start, end = request["market_span"]
+        self.assertIn("触价核对 15m主动成交未知 5m主动成交未知", body.splitlines()[start:end])
+        self.assertIn("挂单深度不能证明主动成交", request["messages"][0]["content"])
         for term in ("收回48900且主动买入恢复才做多", "48750→48900", "待核对主动成交", "新反证"):
             self.assertIn(term, body)
         self.worker.answer("WAIT", next_min=30, review="主动卖出持续，原候选放弃", watch=[
