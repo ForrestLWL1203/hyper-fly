@@ -19,6 +19,7 @@ from fly.wake import WakePolicy
 from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
 from .add_preview import preview
+from .field_issue import describe
 from .ledger import _ACTION, _REASONS, can_cancel, first_size_hint, order_refs, project
 from .market import flow_evidence, market_lines
 from .news import _TOPIC, news_lines
@@ -307,6 +308,10 @@ def freeze(
             else ((item, 1) for item in intercepted)
         )
         for (action, reason), count in feedback:
+            if action == "REPLY" and reason.startswith("FIELD:"):
+                if issue := describe(reason[6:], feedback=True):
+                    view["changes"].append(f"上轮未执行（{issue}），按本轮动作校对字段层级")
+                    continue
             if reason == "RISK_PROFILE_CHANGED":
                 view["changes"].append("风控参数已更新，旧决策未执行，按本轮上限和最新报价重新评估")
                 continue
@@ -329,6 +334,8 @@ def freeze(
                 "REPLY_ID_MISSING": "漏填id，复制本轮id",
                 "REPLY_ID_INVALID": "id格式错误，复制本轮id",
                 "REPLY_ID_MISMATCH": "id不符，复制本轮id",
+                "REPLY_FIELDS": "字段与动作不符，勿混填不同动作的字段",
+                "REPLY_ORDER": "核对委托价量、执行方式及有效期",
             }.get(reason, reason)
             label = "回复" if action == "REPLY" else action
             view["changes"].append(f"{label}提交前被拒({why})" + (f"×{count}" if count > 1 else ""))
@@ -405,7 +412,7 @@ def freeze(
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
-                    price_path=2,
+                    price_path=2, field_rules=1,
                 )
                 hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"]
                 if hits:

@@ -34,7 +34,7 @@ def offered(p):
     return None
 
 
-def validate_range(item, kind, spec):
+def validate_range(item, kind, spec, *, path="legs"):
     """Check shape on the provider boundary. Only the ledger owner expands it."""
     cap = item.get("range_plan") or {}
     check(item.get("strategy") and item.get("execution_plan") == 1 and isinstance(cap, dict)
@@ -48,7 +48,7 @@ def validate_range(item, kind, spec):
             check(isinstance(refs, list) and all(
                 isinstance(ref, str) and ref and ref.isascii() and ref.isprintable()
                 for ref in refs), "INVALID_RANGE_TARGET")
-    validate_spec(fields, attached=kind == "TP")
+    validate_spec(fields, attached=kind == "TP", path=path)
 
 
 def _targets(spec, kind, f, state, data):

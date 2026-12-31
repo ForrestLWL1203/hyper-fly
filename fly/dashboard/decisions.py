@@ -11,12 +11,13 @@ import re
 import sqlite3
 
 from fly.decision.context import TRIGGERS
+from fly.decision.field_issue import describe
 from fly.decision.ledger import _ACTION, _REASONS, trigger_path
 from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
 from fly.market.reviews import WATCH_CHECKS, WATCH_SKIP_REASONS
-from fly.models.budget import Budget, _usage
+from fly.models.budget import Budget, REPLY_DIAGNOSTICS, _usage
 from fly.precision import positive
 from fly.review.history import _path, _tables
 from fly.review.protocol import parse_reply
@@ -110,6 +111,16 @@ def _stale_execution(result):
     action = result.get("action")
     prior = f"原计划{_ACTION[action]}。" if action in _ACTIONS else ""
     return prior + _REASON[code] + "，未执行。"
+
+
+def _reply_error(result):
+    """Do not invent an action or field for historical, unclassified failures."""
+    code = result.get("reason")
+    if result.get("outcome") != "REJECTED" or code not in REPLY_DIAGNOSTICS:
+        return None
+    notes = result.get("notes")
+    label = describe(notes.get("field_issue")) if isinstance(notes, dict) else None
+    return label or _REASON[code], "回复未通过校验，本次未提交交易指令。"
 
 
 def _text(value, limit=240):
@@ -614,6 +625,10 @@ def _decision(cid, frame, state, locate, result, late, costs):
     wake_note = _wake_detail(frame["touch"], frame["idle"], result)
     if stale := _stale_execution(result):
         row.update(action="WAIT", outcome="未执行", detail=stale + wake_note)
+        _bill(row, {"model": frame["model"], **result, **late}, costs)
+        return row
+    if issue := _reply_error(result):
+        row.update(reason=issue[0], detail=issue[1] + wake_note)
         _bill(row, {"model": frame["model"], **result, **late}, costs)
         return row
     cmd = json.loads(state.identities.get("command/" + cid, "{}"))

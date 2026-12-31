@@ -4,9 +4,10 @@ from collections import Counter
 import re
 
 from fly.market.reviews import STRATEGY_WATCH_METRICS, WATCH_CHECKS, idle_price, validate_watch
-from fly.model import MANAGEMENT_FIELDS, check, validate_entry_trigger, validate_management
+from fly.model import MANAGEMENT_FIELDS, NestedFieldError, check, validate_entry_trigger, validate_management
 from fly.precision import decimal, positive
 from fly.strategies import STRATEGIES
+from .field_issue import FieldError, check_fields, nested_error
 from .response import inspect_reply
 from .ranges import validate_range
 
@@ -36,12 +37,6 @@ _UNSAFE = re.compile(
 )
 
 
-def _fields(obj, allowed):
-    # fly.model.keys includes the unexpected key in its exception. Wire errors
-    # can be logged and must never quote any part of the provider payload.
-    check(isinstance(obj, dict) and obj.keys() <= allowed, "INVALID_FIELDS")
-
-
 def valid_entry_reference(key, value):
     """Only evidence. Neither field schedules a wake, a fill, or a forced exit."""
     if key == "basis_tf":
@@ -55,13 +50,15 @@ def _trade_fields(obj, allowed, item):
     if obj["action"] == "OPEN":
         allowed.update(("direction", "plan", "invalid_if", *ENTRY_REFERENCES))
         if "trigger" in obj:
-            check(obj.get("execution") == "IOC" and not {
-                "legs", "watch", "replaces_order_id", "rest_ttl_ms", "on_expiry",
-            }.intersection(obj), "INVALID_ENTRY_TRIGGER")
+            if obj.get("execution") != "IOC":
+                raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", "execution")
+            for field in ("legs", "watch", "replaces_order_id", "rest_ttl_ms", "on_expiry"):
+                if field in obj:
+                    raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", field)
             try:
                 validate_entry_trigger(obj["trigger"])
-            except (TypeError, ValueError):
-                raise ValueError("INVALID_ENTRY_TRIGGER") from None
+            except (TypeError, ValueError) as exc:
+                raise nested_error(exc, "trigger", code="INVALID_ENTRY_TRIGGER") from None
             allowed.add("trigger")
         # Invalid optional evidence is unknown. Never infer it from next_min or
         # reconstruct it from an untrusted explanation.
@@ -74,20 +71,22 @@ def _trade_fields(obj, allowed, item):
             fields.add("take_profits")
             if "take_profits" in plan:
                 targets = plan["take_profits"]
-                check("take_profit" not in plan and targets, "INVALID_TAKE_PROFIT")
+                if "take_profit" in plan:
+                    raise FieldError("INVALID_TAKE_PROFIT", "conflict", "plan.take_profits")
+                if not isinstance(targets, (list, dict)) or not targets:
+                    raise FieldError("INVALID_TAKE_PROFIT", "invalid", "plan.take_profits")
                 if isinstance(targets, dict):
-                    validate_range(item, "TP", targets)
+                    validate_range(item, "TP", targets, path="plan.take_profits")
                 else:
-                    check(isinstance(targets, list), "INVALID_TAKE_PROFIT")
-                    for t in targets:
-                        _fields(t, {"qty", "limit_px", "rest_ttl_ms"})
+                    for index, t in enumerate(targets):
+                        check_fields(t, {"qty", "limit_px", "rest_ttl_ms"}, f"plan.take_profits.{index}")
         if protected:
             fields.update(("stop_mark_px", "risk_usd"))
             positive(plan.get("stop_mark_px"), "INVALID_STOP")
             positive(plan.get("risk_usd"), "INVALID_RISK")
-        _fields(plan, fields)
+        check_fields(plan, fields, "plan")
         if "take_profit" in plan:
-            _fields(plan["take_profit"], {"limit_px", "rest_ttl_ms"})
+            check_fields(plan["take_profit"], {"limit_px", "rest_ttl_ms"}, "plan.take_profit")
     elif protected and obj["action"] == "ADD":
         # These apply to the whole round, never one leg of a batch.
         allowed.update(("stop_mark_px", "min_profit_usd"))
@@ -100,13 +99,14 @@ def _trade_fields(obj, allowed, item):
         if isinstance(obj["legs"], dict):
             validate_range(item, obj["action"], obj["legs"])
             return
-        for leg in obj["legs"]:
-            _fields(leg, _LEG)
+        for index, leg in enumerate(obj["legs"]):
+            check_fields(leg, _LEG, f"legs.{index}")
     else:
         allowed.update(_LEG, {"replaces_order_id"})
-    for leg in obj.get("legs", (obj,)):
+    for index, leg in enumerate(obj.get("legs", (obj,))):
         if "on_expiry" in leg:
-            _fields(leg["on_expiry"], {"action", "limit_px", "until_ms"})
+            prefix = f"legs.{index}." if "legs" in obj else ""
+            check_fields(leg["on_expiry"], {"action", "limit_px", "until_ms"}, prefix + "on_expiry")
 
 
 def _watch(conditions, *, idle):
@@ -215,6 +215,14 @@ def decode(choice, item) -> dict:
         allowed.add("ttl_ms")
     if action == "WAIT":
         allowed.add("review")
+        # Only a fresh idle WAIT may discard well-formed, non-executable
+        # horizon annotations. Never drop an order field, condition or TTL.
+        idle = item.get("idle_wait") or {}
+        if (item.get("held") is False and item.get("strategy") and item.get("execution_plan") == 1
+                and idle.get("price_path") == 2 and idle.get("field_rules") == 1):
+            for key in ENTRY_REFERENCES:
+                if key in obj and valid_entry_reference(key, obj[key]):
+                    obj.pop(key)
     elif action == "CANCEL":
         allowed.update(("order_id", "review_after_cancel"))
         check(type(obj.get("review_after_cancel", False)) is bool, "INVALID_CANCEL_WATCH")
@@ -227,14 +235,20 @@ def decode(choice, item) -> dict:
             check(item.get("held") and item.get("defensive_trim") == 1, "NOT_ALLOWED")
         allowed.update(MANAGEMENT_FIELDS.split())
         try:
-            validate_management(obj, range_validator=lambda kind, spec: validate_range(item, kind, spec))
+            validate_management(obj, range_validator=lambda kind, spec: validate_range(
+                item, kind, spec, path=kind.lower()
+            ))
+        except FieldError:
+            raise
+        except NestedFieldError as exc:
+            raise nested_error(exc, exc.path) from None
         except ValueError as exc:
             raise ValueError(str(exc).partition(":")[0]) from None
     elif action in _TRADES:
         _trade_fields(obj, allowed, item)
     else:
         raise ValueError("NOT_ALLOWED")
-    _fields(obj, allowed)
+    check_fields(obj, allowed)
     for field in ("order_id", "replaces_order_id"):
         if field in obj:
             name = obj[field]

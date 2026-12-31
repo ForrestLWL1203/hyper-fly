@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from fly.model import check, integer
 from fly.replay import load_json
+from .field_issue import leg_issue
 
 
 def output_limit(
@@ -126,16 +127,6 @@ def inspect_reply(item, choice, *, expired=False):
             if item.get("strategy") and item.get("execution_plan") == 1
             else ("IOC", "ALO")
         )
-        if (
-            not isinstance(legs, list)
-            or not legs
-            or any(
-                not isinstance(leg, dict)
-                or leg.get("execution") not in executions
-                or not all(isinstance(leg.get(k), str) for k in ("qty", "limit_px"))
-                or (leg.get("execution") in ("ALO", "GTC") and type(leg.get("rest_ttl_ms")) is not int)
-                for leg in legs
-            )
-        ):
+        if leg_issue(obj, executions):
             return "MISSING_LEG", None
     return "CANDIDATE", obj

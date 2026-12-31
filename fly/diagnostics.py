@@ -16,11 +16,13 @@ import time
 from threading import Lock
 from uuid import uuid4
 
+from fly.decision.field_issue import describe
+
 _current = ContextVar("diagnostics", default=None)
 MAX_BYTES = 5_000_000
 _FIELDS = frozenset(
     """
-    reason reasons code error_type location source stream model currency action outcome status mode role
+    reason reasons code error_type location field_issue source stream model currency action outcome status mode role
     command_id snapshot_id plan_id order_id batch cursor time_ms account_version config_version
     attempt retry_ms next_ms deadline_ms snapshot_ms response_ms delay_ms next_min qty filled
     prior_stop protection_version protected_profit_usd risk_usd adverse_adds
@@ -41,6 +43,8 @@ _WARN = frozenset(
 
 
 def _safe(key, value):
+    if key == "field_issue":
+        return value if describe(value) else None
     if value is None or type(value) in (int, bool):
         return value
     if isinstance(value, Decimal):
@@ -273,6 +277,8 @@ def decision(row, batch=None, alarm=None):
     if "result" in row:
         result = row["result"]
         fields = {k: v for k, v in result.items() if k in _FIELDS}
+        if isinstance(result.get("notes"), dict) and "field_issue" in result["notes"]:
+            fields["field_issue"] = result["notes"]["field_issue"]
         fields.update(result.get("usage") or {})
         if "actual" in result:
             fields["usage_kind"] = "reported" if result["actual"] is not None else "unknown"

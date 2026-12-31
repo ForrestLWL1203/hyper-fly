@@ -9,6 +9,7 @@ from fly import diagnostics
 from fly.conditional import in_transit_until
 from fly.execution_plan import increases
 from fly.decision.context import Texts
+from fly.decision.field_issue import describe
 from fly.decision.limits import Limits
 from fly.decision.protocol import DEFAULT_TIMEOUT_MS, aligned
 from fly.decision.recorder import Recorder
@@ -465,6 +466,8 @@ class LiveSession(Session):
                 # backdate a completion to the beginning of a slow pulse.
                 d.response = max(now, self._clock()) if self._clock else now
                 d.fixture = dict(status=done.status, receipt=done.receipt, choice=done.choice)
+                if describe(done.field_issue):
+                    d.fixture["field_issue"] = done.field_issue
                 if (self.supervised_model and not self.switching
                         and done.status in ("AUTH_ERROR", "MISSING_OR_INVALID_KEY")):
                     self.auth_failure_ms = now
@@ -847,6 +850,8 @@ class LiveSession(Session):
             d.reason = self.recorder.gate.expire(d.ticket, now=now)
         elif d.fixture.get("status") != "CANDIDATE":
             d.reason = d.fixture["status"]
+            if issue := d.fixture.get("field_issue"):
+                d.notes["field_issue"] = issue
         else:
             observed, records = self.store.preview(batch)
             newer = deepcopy(self.scheduler).observe(

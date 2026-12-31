@@ -10,11 +10,12 @@ from threading import Event, Lock
 from time import monotonic_ns
 
 from fly import diagnostics
+from fly.decision.field_issue import describe
 from fly.decision.wire import decode
 from fly.market.model import canonical
 from fly.model import check, integer
 from fly.models import gateway
-from fly.models.budget import Budget
+from fly.models.budget import Budget, REPLY_DIAGNOSTICS
 from fly.precision import positive
 
 
@@ -24,6 +25,7 @@ class Completion:
     status: str
     choice: dict | None = field(default=None, repr=False)
     receipt: dict | None = field(default=None, repr=False)
+    field_issue: str | None = None
 
 
 def _request_id(item):
@@ -97,7 +99,10 @@ def _completion(cid, item, result, receipt):
         )
     else:
         check(choice is None and result.action is None, "INVALID_RESULT")
-    return Completion(cid, status, choice, receipt)
+    issue = result.field_issue
+    if issue is not None:
+        check(status in REPLY_DIAGNOSTICS and describe(issue), "INVALID_RESULT")
+    return Completion(cid, status, choice, receipt, issue)
 
 
 class Worker:

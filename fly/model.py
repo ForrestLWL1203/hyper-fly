@@ -136,17 +136,32 @@ def _nonempty(items):
     return items
 
 
+class NestedFieldError(ValueError):
+    """Keep the failing group and index separate from the validator code."""
+
+    def __init__(self, path, cause):
+        super().__init__(str(cause))
+        self.path = path
+
+
+def _nested_keys(path, obj, required, optional=""):
+    try:
+        keys(obj, required, optional)
+    except ValueError as exc:
+        raise NestedFieldError(path, exc) from None
+
+
 def validate_management(p, *, range_validator=None):
     check(any(k in p for k in ("cancel", "replace", "add", "reduce", "stop_mark_px", "trim")), "EMPTY_PLAN")
     if p.get("trim") is not None:
-        keys(p["trim"], "mark_px qty")
+        _nested_keys("trim", p["trim"], "mark_px qty")
         for value in p["trim"].values():
             check(isinstance(value, str), "INVALID_TRIM")
             positive(value, "INVALID_TRIM")
     refs = list(_nonempty(p["cancel"])) if "cancel" in p else []
     if "replace" in p:
-        for leg in _nonempty(p["replace"]):
-            keys(leg, "order_id execution limit_px rest_ttl_ms")
+        for index, leg in enumerate(_nonempty(p["replace"])):
+            _nested_keys(f"replace.{index}", leg, "order_id execution limit_px rest_ttl_ms")
             check(leg["execution"] in ("ALO", "GTC"), "INVALID_REPLACEMENT")
             positive(leg["limit_px"])
             integer(leg["rest_ttl_ms"], minimum=1)
@@ -160,8 +175,8 @@ def validate_management(p, *, range_validator=None):
             if range_validator and isinstance(p[group], dict):
                 range_validator(group.upper(), p[group])
                 continue
-            for leg in _nonempty(p[group]):
-                keys(leg, "qty execution limit_px", "rest_ttl_ms")
+            for index, leg in enumerate(_nonempty(p[group])):
+                _nested_keys(f"{group}.{index}", leg, "qty execution limit_px", "rest_ttl_ms")
                 validate_leg(leg)
     for field in ("stop_mark_px", "restore_qty", "min_profit_usd"):
         if field in p:

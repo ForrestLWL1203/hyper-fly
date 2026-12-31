@@ -8,6 +8,7 @@ from fly.market.reviews import WATCH_SKIP_REASONS
 from fly.model import check, identifier, integer, keys
 from fly.review.gate import offer
 from .context import Cut, Frozen, Texts, freeze
+from .field_issue import describe
 from .prompt import render
 from .protocol import DEFAULT_TIMEOUT_MS, Gate
 from .wire import ENTRY_NOTES, ENTRY_REFERENCES, valid_entry_reference
@@ -171,7 +172,14 @@ class Recorder:
         pending = self._pending.pop(command["command_id"], None)
         # Rejections before engine admission are absent from Store.records().
         if precheck:
-            self._intercepted.append((batch, (command["action"], precheck)))
+            issue = notes.get("field_issue")
+            feedback = precheck
+            if command["action"] == "REPLY" and describe(issue):
+                # Keep every rejection in the journal but only the latest
+                # field correction in the prompt and recovery checkpoint.
+                self._intercepted = [(b, v) for b, v in self._intercepted if not v[1].startswith("FIELD:")]
+                feedback = "FIELD:" + issue
+            self._intercepted.append((batch, (command["action"], feedback)))
         if (
             not accepted
             or not pending

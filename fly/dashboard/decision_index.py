@@ -26,7 +26,7 @@ from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
-    _entry_condition, _month, _projected, _stale_execution, _text, _wake_detail,
+    _entry_condition, _month, _projected, _reply_error, _stale_execution, _text, _wake_detail,
 )
 
 
@@ -403,6 +403,8 @@ class DecisionIndex:
                 # however, must never inherit the previous round's direction.
                 plan, side = self._plan
         detail = _RESULTS[action] if success else stale or fail
+        if issue := _reply_error(result):
+            reason, detail = issue
         if success and condition:
             detail = _entry_condition(condition) + "。"
         if success and action == "MANAGE":

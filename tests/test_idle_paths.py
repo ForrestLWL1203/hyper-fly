@@ -30,6 +30,32 @@ class PathTests(_EntrySession):
         self.actor.pulse(T + 11)
         self.assertEqual(self.actor.log["result"]["outcome"], "ACCEPTED")
 
+    def test_idle_horizon_annotations_do_not_change_watches_or_authorize_a_trade(self):
+        self.quote(0, 49013)
+        item = self.worker.requests[-1]
+        self.assertIn("勿填plan_state", item["messages"][-1]["content"])
+        notes = dict(review="留意回落", next_min=30, watch=[SHORT], basis_tf="4h", horizon_min=60)
+        data = dict(reply(0, "WAIT", **notes)["reply"], id=item["id"])
+        legacy = dict(item, idle_wait={k: v for k, v in item["idle_wait"].items() if k != "field_rules"})
+        self.assertEqual(_interpret(legacy, raw(data), COUNTS, 1, ()), ("REPLY_FIELDS", None))
+        for extra in (dict(qty="0.001"), dict(plan=PLAN), dict(ttl_ms=30000), dict(horizon_min=-1),
+                      dict(basis_tf="bad"), dict(direction="LONG")):
+            self.assertEqual(_interpret(item, raw(data | extra), COUNTS, 1, ()), ("REPLY_FIELDS", None))
+        self.assertEqual(_interpret(item, raw(data), COUNTS, 1, ()), ("CANDIDATE", "WAIT"))
+        self.worker.answer("WAIT", **notes)
+        self.actor.pulse(T + 10)
+        self.actor.pulse(T + 11)
+        result = self.actor.log["result"]
+        self.assertEqual((result["outcome"], result["next_min"]), ("ACCEPTED", 30))
+        self.assertNotIn("basis_tf", result["notes"])
+        self.assertNotIn("horizon_min", result["notes"])
+        self.assertFalse(self.actor.state.orders)
+        self.quote(20, 49100)
+        self.quote(30, 48979)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.actor.close(T + 32)
+        self.assertTrue(self.db.verify())
+
     def test_rejection_needs_both_prices_then_ai_can_short_with_protection(self):
         self.arm(SHORT)
         self.quote(20, 48999)  # Wrong order.

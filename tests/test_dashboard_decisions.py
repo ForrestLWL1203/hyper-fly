@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -15,6 +16,7 @@ from fly.dashboard import mapper
 from fly.dashboard.board import Board
 from fly.dashboard.decision_index import DecisionIndex
 from fly.dashboard.decisions import _display_result, _record, _usage_totals, collect
+from fly.decision.recorder import Recorder
 from fly.models.budget import Budget
 from fly.models.catalog import KEYS, load
 from fly.review import history
@@ -51,6 +53,41 @@ class DecisionFeedTests(TestCase):
             data = collect(store, store.decision_checkpoint(), out)
             self.assertFalse(store.db.total_changes)
             return json.loads(json.dumps(data, allow_nan=False))
+
+    def test_rejected_field_is_persistent_and_visible_without_guessing_historical_actions(self):
+        issue = "OPEN:extra:plan.take_profit.qty"
+        message = "多余字段 OPEN.plan.take_profit.qty"
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            left, right = pair.sessions.values()
+            for actor in (left, right):
+                actor.worker.answer(error="REPLY_FIELDS")
+            right.worker.ready = replace(right.worker.ready, field_issue=issue)
+            pair.pulse(T + 10)
+            pair.pulse(T + 11)
+            self.assertEqual(right.log["result"]["notes"], {"field_issue": issue})
+            self.assertFalse(right.state.orders)
+            memory = right.recorder.to_dict()
+            restored = Recorder(None, session=right.recorder.session)
+            restored.restore(memory)
+            self.assertEqual(restored.to_dict(), memory)
+            recover(pair, T + 200)
+            self.assertIn(message, right.worker.requests[-1]["messages"][-1]["content"])
+            self.assertNotIn(message, left.worker.requests[-1]["messages"][-1]["content"])
+            wait(pair, T + 200)
+            self.assertFalse(right.recorder.to_dict()["intercepted"])
+            pair.close(T + 250)
+        row, = self.refresh()["rows"][1:]
+        self.assertFalse(row["success"])
+        self.assertEqual(row["action"], "ERROR")
+        detail = self.index.detail(row["id"])
+        self.assertEqual(detail["reason"], message)
+        self.assertIn("未提交交易指令", detail["result"])
+        self.assertNotIn("field_issue", detail)
+        legacy = self.read(FAST)["decisions"]
+        failed, = [d for d in legacy if d["reason"] == message]
+        self.assertEqual(failed["detail"], detail["result"])
+        self.assertIn("指令字段多余或与动作不符", str(self.read(SLOW)["decisions"]))
 
     def test_incremental_seek_paging_and_rebuild(self):
         self.assertEqual(self.index.page()["total"], 0)

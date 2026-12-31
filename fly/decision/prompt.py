@@ -521,6 +521,14 @@ def _body(f, short_id, mode):
     if "review_gate" in f:
         lines.append(f["review_gate"]["line"])
     lines.append(_instructions(f))
+    if (f.get("idle_wait") or {}).get("field_rules") == 1:
+        # The same frozen capability controls the gateway and the one-shot gate.
+        fields = "空仓顶层必填id,action,why,next_min，勿填plan_state。WAIT另填review，可选watch，勿带委托字段。"
+        if "OPEN" in ledger["actions"]:
+            fields += "OPEN另填direction,execution,qty,limit_px,invalid_if,plan，勿填review。"
+            if f["alo"]:
+                fields += "止盈放plan内，不填execution，单档take_profit不带qty。"
+        lines.append(fields)
     if f.get("market_focus"):
         lines.append(f'只回一个JSON对象，顶层必须原样包含 "id":"{short_id}"。不要附解释或代码块。')
     return "\n".join(lines), market_span

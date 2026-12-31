@@ -7,13 +7,16 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from fly.dashboard.decisions import _REASON
+from fly import diagnostics
+from fly.dashboard.decisions import _REASON, _reply_error
+from fly.decision.field_issue import describe
 from fly.decision.limits import Limits
 from fly.models import gateway
 from fly.models.budget import Budget, REPLY_DIAGNOSTICS
 from fly.models.catalog import KEYS, load
 from fly.runtime.session import _CALL_ALERTS
 from fly.runtime.worker import _completion
+from tests.test_decision_order_plan import PLAN
 from tests.test_decision_wire import BASE, HELD, ITEM, LEG, OPEN, WAIT, WATCH, choice
 from tests.test_model_adapters import COUNTS, reply
 from tests.test_model_gateway import scenario
@@ -29,6 +32,75 @@ MANAGE = dict(BASE, action="MANAGE", plan_state="valid", ttl_ms=30000)
 
 
 class ReplyDiagnosticsTests(TestCase):
+    def test_specific_paths_and_first_rejected_field_without_approving_any_leg(self):
+        tp = dict(qty="0.001", limit_px="52000", rest_ttl_ms=900000)
+        trigger = dict(operator=">=", value="49990", ttl_ms=900000)
+        entry = dict(FLAT, entry_trigger=1, single_entry=True, range_plan=dict(v=1, kinds=["TP"]))
+        opened = dict(OPEN, plan=PLAN)
+        for frame, obj, expected, issue in (
+            (entry, dict(WAIT, direction="SHORT"), "REPLY_FIELDS", "WAIT:extra:direction"),
+            (entry, dict(opened, review="不适用"), "REPLY_FIELDS", "OPEN:extra:review"),
+            (entry, dict(opened, plan=dict(PLAN, take_profit=tp)), "REPLY_FIELDS", "OPEN:extra:plan.take_profit.qty"),
+            (entry, dict(opened, plan=dict(PLAN, take_profits=[tp, dict(tp, execution="GTC")])),
+             "REPLY_FIELDS", "OPEN:extra:plan.take_profits.1.execution"),
+            (entry, dict(opened, plan=dict(PLAN, take_profits=dict(lo="52000", hi="53000",
+                    qty="0.002", rest_ttl_ms=60000))), "REPLY_FIELDS", "OPEN:missing:plan.take_profits.count"),
+            (entry, dict(opened, execution="GTC"), "REPLY_ORDER", "OPEN:missing:rest_ttl_ms"),
+            (entry, dict(opened, trigger=trigger, watch=[WATCH]), "REPLY_ORDER", "OPEN:conflict:watch"),
+            (entry, dict(opened, trigger=dict(trigger, direction="LONG")),
+             "REPLY_ORDER", "OPEN:extra:trigger.direction"),
+            (MANAGED, dict(MANAGE, reduce=[LEG, dict(LEG, trigger=trigger)]),
+             "REPLY_FIELDS", "MANAGE:extra:reduce.1.trigger"),
+            (MANAGED, dict(MANAGE, reduce=[{"execution": "IOC"}]),
+             "REPLY_ORDER", "MANAGE:missing:reduce.0.limit_px"),
+            (MANAGED, dict(REDUCE, qty=42), "REPLY_SIZE_PRICE", "REDUCE:text:qty"),
+        ):
+            with self.subTest(issue=issue):
+                found = []
+                self.assertEqual(gateway._interpret(frame, choice(obj), COUNTS, 1, (), issues=found),
+                                 (expected, None))
+                self.assertEqual(found, [issue])
+        self.assertEqual(describe("MANAGE:extra:reduce.1.trigger"), "多余字段 MANAGE.reduce[1].trigger")
+
+    def test_unknown_field_is_stable_opaque_and_not_echoed_to_the_next_prompt(self):
+        issues = []
+        for value in ("untrusted-data", "other-data"):
+            obj = dict(WAIT, **{"inject private instructions": value})
+            self.assertEqual(gateway._interpret(FLAT, choice(obj), COUNTS, 1, (), issues=issues),
+                             ("REPLY_FIELDS", None))
+        self.assertEqual(issues[0], issues[1])
+        self.assertRegex(issues[0], r"^WAIT:extra:other_[0-9a-f]{12}$")
+        self.assertEqual(describe(issues[0], feedback=True), "多余字段 WAIT.未知字段")
+        for issue in ("OPEN:extra:untrusted", "WAIT:extra:qty\n", "OPEN:extra:plan." + "0" * 150, {}):
+            self.assertIsNone(describe(issue))
+            self.assertIsNone(diagnostics._safe("field_issue", issue))
+            label, _ = _reply_error(dict(outcome="REJECTED", reason="REPLY_FIELDS", notes=dict(field_issue=issue)))
+            self.assertEqual(label, _REASON["REPLY_FIELDS"])
+
+    def test_field_issue_reaches_both_diagnostic_events_without_reply_content(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        frame, _, _ = scenario(root, "synthetic")
+        item = frame | dict(FLAT, id=frame["id"])
+        bad = dict(OPEN, id=item["id"], plan=PLAN, review="never-log")
+        provider = "deepseek"
+        self.enterContext(patch.dict(os.environ, {KEYS[provider]: "synthetic-credential"}))
+        send = self.enterContext(patch("fly.models.transport.post", return_value=("OK", reply(provider, bad))))
+        with diagnostics.trace(root / "offline", "paper", "test"), Budget(root / "cost.sqlite") as db:
+            result = gateway.call(load()[1][provider], item, db)
+            cid = "d-" + item["snapshot_hash"]
+            done = _completion(cid, item, result, db.receipt(cid))
+            self.assertEqual((done.status, done.choice, done.field_issue),
+                             ("REPLY_FIELDS", None, "OPEN:extra:review"))
+            diagnostics.decision({"result": dict(reason=done.status, outcome="REJECTED",
+                                                 notes=dict(field_issue=done.field_issue, why="never-log"))})
+        send.assert_called_once()
+        log = (root / "offline.log.jsonl").read_text()
+        rows = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([(r["event"], r["field_issue"]) for r in rows if "field_issue" in r],
+                         [("MODEL_RESULT", done.field_issue), ("DECISION_RESULT", done.field_issue)])
+        for secret in ("never-log", "never-return-this", "synthetic-credential", "stop_mark_px"):
+            self.assertNotIn(secret, log + repr(result.report()))
+
     def test_managed_rejections_never_retry_or_raise_a_service_alert(self):
         rows = (
             ("REPLY_JSON", '{"id":"f690","action":"REDUCE",'),
@@ -92,8 +164,10 @@ class ReplyDiagnosticsTests(TestCase):
             (MANAGED, dict(bad, why="password=hidden"), COUNTS),
             (MANAGED, escaped[:-1], COUNTS),
         ):
-            self.assertEqual(gateway._interpret(item, choice(obj), usage, 1, (secret,)),
+            issues = []
+            self.assertEqual(gateway._interpret(item, choice(obj), usage, 1, (secret,), issues=issues),
                              ("INVALID_REPLY", None))
+            self.assertEqual(issues, [])
 
     def test_failed_held_command_billed_once_without_provider_content(self):
         root = Path(self.enterContext(TemporaryDirectory()))

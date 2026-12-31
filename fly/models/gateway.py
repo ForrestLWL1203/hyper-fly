@@ -7,6 +7,7 @@ import re
 from time import monotonic_ns, time_ns
 
 from fly import diagnostics
+from fly.decision.field_issue import diagnose
 from fly.decision.protocol import SCHEMA
 from fly.decision.wire import STYLE_USES, _UNSAFE, decode
 from fly.market.model import canonical, digest
@@ -80,9 +81,11 @@ class Result:
     receipt: dict
     action: str | None = None
     choice: dict | None = field(default=None, repr=False)
+    field_issue: str | None = None
 
     def report(self):
-        return dict(self.receipt, action=self.action)
+        return dict(self.receipt, action=self.action,
+                    **({"field_issue": self.field_issue} if self.field_issue else {}))
 
 
 def _validate(item):
@@ -227,8 +230,9 @@ def _isolated_format_error(code, item, choice, secrets):
     )
 
 
-def _diagnose_rejection(code, text, secrets):
+def _diagnose_rejection(error, text, secrets, issues):
     """Describe a rejected reply without repairing it, keeping it or allowing a retry."""
+    code = str(error)
     if _sensitive(text, secrets) or _UNSAFE.search(text):
         return "INVALID_REPLY"
     try:
@@ -246,6 +250,8 @@ def _diagnose_rejection(code, text, secrets):
         return "REPLY_JSON"
     if _sensitive(raw, secrets) or _UNSAFE.search(raw) or not isinstance(obj, dict):
         return "INVALID_REPLY"
+    if issues is not None and (issue := diagnose(error, obj)):
+        issues.append(issue)
     if code == "INVALID_TEXT" and any(
         isinstance(obj.get(k), str) and len(obj[k]) > 240 for k in ("why", "review", "invalid_if")
     ):
@@ -261,7 +267,7 @@ def _diagnose_rejection(code, text, secrets):
     return _REPLY_ERRORS[code]
 
 
-def _interpret(item, choice, usage, latency, secrets):
+def _interpret(item, choice, usage, latency, secrets, *, issues=None):
     if choice is None:
         return "INVALID_RESPONSE", None
     try:
@@ -297,7 +303,7 @@ def _interpret(item, choice, usage, latency, secrets):
             and item.get("strategy") in STRATEGIES
             and item.get("execution_plan") == 1
         ):
-            return _diagnose_rejection(code, choice["message"]["content"], secrets), None
+            return _diagnose_rejection(error, choice["message"]["content"], secrets, issues), None
         return (code if code in _ERRORS else "INVALID_REPLY"), None
     # Scan decoded content too, so an escaped credential cannot reach the paper ledger.
     try:
@@ -337,6 +343,7 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
         return Result(budget.receipt(request_id))
     diagnostics.emit("MODEL_RESERVED", **meta, maximum=reservation["maximum"])
     usage = choice = action = None
+    issues = []
     status = "TRANSPORT_ERROR"
     try:
         limit = reservation["limit"] - profile.tolerance
@@ -356,7 +363,7 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
         if status != "NOT_SENT" and latency >= timeout:
             status = "REPLY_TIMEOUT"
         elif status == "OK":
-            status, action = _interpret(item, choice, usage, latency, secrets)
+            status, action = _interpret(item, choice, usage, latency, secrets, issues=issues)
     except BaseException:
         # Never release an unverified charge, even on Ctrl+C. A hard crash leaves it reserved.
         budget.settle(
@@ -375,12 +382,14 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
     status = receipt["status"]
     if status != "CANDIDATE":
         action = None
+    issue = issues[0] if issues else None
     diagnostics.emit(
         "MODEL_RESULT",
         "INFO" if status == "CANDIDATE" else "WARNING",
         **meta,
         status=status,
         action=action,
+        field_issue=issue,
         elapsed_ms=latency,
         usage_kind=usage_kind,
         amount=receipt["cost"],
@@ -395,5 +404,5 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
             actual=receipt["cost"],
         )
     if status != "CANDIDATE" or receipt["overrun"] or receipt["unknown"]:
-        return Result(receipt)
+        return Result(receipt, field_issue=issue)
     return Result(receipt, action, choice)

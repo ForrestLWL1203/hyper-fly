@@ -6,6 +6,7 @@ from fly.market.model import canonical
 from fly.model import MODEL_REQUEST_BYTES, check, integer
 from fly.precision import CONTEXT, lot, positive, quantize_perp_price
 
+from .field_issue import check_fields
 from .legs import _price, _size
 
 
@@ -15,11 +16,11 @@ _FIELDS = {"lo", "hi", "qty", "count", "rest_ttl_ms"}
 _MAX_BYTES = MODEL_REQUEST_BYTES
 
 
-def validate_spec(spec, *, attached=False) -> None:
+def validate_spec(spec, *, attached=False, path="legs") -> None:
     """Validate the wire fields alone, without assuming an instrument or side."""
     check(type(attached) is bool, "INVALID_FIELDS")
     fields = _FIELDS if attached else _FIELDS | {"execution"}
-    check(isinstance(spec, dict) and spec.keys() == fields, "INVALID_FIELDS")
+    check_fields(spec, fields, path, exact=True)
     integer(spec["count"], minimum=2)
     integer(spec["rest_ttl_ms"], minimum=1)
     if not attached:
