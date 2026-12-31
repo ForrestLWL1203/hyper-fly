@@ -186,8 +186,9 @@ class FullExitTests(TestCase):
         self.quote(1120, 47490)
         self.at(1221)
         self.assertEqual(self.db.state.rounds[-1]["reason"], "STOP")
-        self.assertEqual(len(self.model.requests), 2)
-        self.assertEqual(self.actor.alarm, (T + 300120, "RECOVERY"))
+        self.assertEqual(len(self.model.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["STOP_RESULT"])
+        self.assertIsNone(self.actor.alarm)
         self.finish(1250)
 
     def test_bounded_completion_and_exit_costs_in_prompt_use_current_config(self):

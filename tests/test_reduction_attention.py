@@ -191,7 +191,7 @@ class ReductionAttentionTests(TestCase):
         self.assertEqual(len(p.worker.requests), 3)
         p.finish(1350)
 
-    def test_stop_during_fragmented_exit_keeps_a_future_flat_review(self):
+    def test_stop_during_fragmented_exit_replaces_retry_with_one_flat_review(self):
         p = self.paper()
         self.reduce(p, [target(48010)])
         p.advance(231, book(230, "47999", "48050"))
@@ -203,13 +203,18 @@ class ReductionAttentionTests(TestCase):
         p.advance(1361)
         self.assertEqual(p.actor.alarm, (T + 2360, "RETRY"))
         p.advance(1401, mark(1400, "47499"))
+        self.assertEqual(len(p.worker.requests), 3)
         p.advance(1501)
         self.assertFalse(p.db.state.account.qty)
         self.assertIsNone(p.actor.scheduler.orders.reduction_due_ms)
-        self.assertEqual(len(p.worker.requests), 3)
-        self.assertEqual(p.actor.alarm, (T + 1360 + p.actor.policy.default_minutes * 60000, "RECOVERY"))
+        self.assertEqual(len(p.worker.requests), 4)
+        self.assertEqual(p.actor.log["wake"]["reasons"], ["STOP_RESULT"])
+        self.assertIsNone(p.actor.alarm)
+        self.assertNotIn("复核止盈覆盖及止损", p.prompt())
+        p.answer(1510, "WAIT")
         p.advance(2361)
-        self.assertEqual(len(p.worker.requests), 3)
+        self.assertEqual(len(p.worker.requests), 4)
+        self.assertEqual(p.actor.scheduler.next_due_ms, T + 901510)
         p.finish(2400)
 
     def test_stopping_drops_the_outstanding_review(self):

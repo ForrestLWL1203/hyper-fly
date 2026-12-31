@@ -198,6 +198,12 @@ class OrderWatch:
             self._reduction = None
         interrupted = bool(state.gaps.intersection({"Book", "Trade"}))
         for rec in records:
+            # ROUND_CLOSED is emitted only after the final fill, cancellation
+            # and receipt. Consume that edge once, never infer it from history.
+            if (rec["kind"] == "ROUND_CLOSED" and rec["closed_ms"] == now
+                    and rec["reason"] == "STOP" and state.config.strategy
+                    and state.mode == "RUNNING" and not plan):
+                output.append(dict(reason="STOP_RESULT", at_ms=now, plan_id=rec["plan_id"]))
             if rec["kind"] == "GAP" and rec["stream"] in ("Book", "Trade"):
                 # The stream can already have recovered by group end.
                 interrupted = True

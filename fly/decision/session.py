@@ -171,14 +171,21 @@ class Session:
             )
 
     def _quiet(self, request):
-        # Once flat there is nothing to manage. Keep an independent scheduled
-        # review so lifting the lock itself can never trigger a trade.
-        if self.cooldown.blocked and self.cooldown.settled_ms is not None:
+        # The guard owns the entire stop, including depth retries and late
+        # cancellations. ROUND_CLOSED will request one fresh flat decision.
+        plan = self.state.plan
+        if (self.state.config.strategy and plan and plan.exit_reason == "STOP"
+                and plan.started_ms is not None):
+            self.log["stop_skipped"] = request["reasons"]
+        elif self.cooldown.blocked and self.cooldown.settled_ms is not None:
             self.log["cooldown_skipped"] = request["reasons"]
-            self.alarm = None
-            self.scheduler.arm(self.state.now)
-            return True
-        return False
+        else:
+            return False
+        # A liquidation can supersede a pending stop. Keep an independent
+        # timer so lifting the lock itself can never trigger a trade.
+        self.alarm = None
+        self.scheduler.arm(self.state.now)
+        return True
 
     def _check_increase(self, decision, records):
         # Also fence a ticket created before liquidation on this very ledger cut.
@@ -331,7 +338,9 @@ class Session:
                 if self.state.config.strategy:
                     continue
                 key = (reason, event["venue"], str(event["observed"]).startswith("-"))
-            elif reason == "REDUCE_RESULT":
+            elif reason in ("REDUCE_RESULT", "STOP_RESULT"):
+                if reason == "STOP_RESULT":
+                    self.unconfirmed.clear()
                 key = (reason, event["plan_id"])
             elif reason.startswith("ALO_") or reason in (
                 "ENTRY_RESULT", "EXIT_INCOMPLETE", "ENTRY_MISSED", "TRIM_RESULT"

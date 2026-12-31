@@ -37,6 +37,7 @@ TRIGGERS = {
     "ALO_STALLED": "部分成交停滞",
     "ALO_CANCELED": "撤单确认",
     "ENTRY_RESULT": "首仓执行结束",
+    "STOP_RESULT": "止损后复核",
     "TRIM_RESULT": "防御减仓",
     "REDUCE_RESULT": "减仓成交",
     "EXIT_INCOMPLETE": "退出未完成",
@@ -201,7 +202,9 @@ def _trigger(request, refs, now):
             )
             if at < now:
                 line = f"({now - at}ms前)" + line
-        elif reason in {"SCHEDULED", "STARTUP", "RETRY", "HANDOVER", "BUDGET_RESET", "RECOVERY", "PLAN_ABORTED"}:
+        elif reason in {
+            "SCHEDULED", "STARTUP", "RETRY", "HANDOVER", "BUDGET_RESET", "RECOVERY", "PLAN_ABORTED", "STOP_RESULT",
+        }:
             check(integer(event["at_ms"]) <= now, "FUTURE_OBSERVATION")
             line = label
         elif reason.startswith(("CALENDAR_", "NEWS_")):
@@ -364,7 +367,6 @@ def freeze(
         if block_increase:
             view["actions"] = [a for a in view["actions"] if a not in ("OPEN", "ADD")]
         refs = order_refs(state)
-        reasons = _trigger(request, refs, now)
         owner = state.plan.plan_id if state.plan else None
         focus = None
         if state.config.strategy in STRATEGIES:
@@ -375,12 +377,23 @@ def freeze(
                 if hint := entry_quote_hint(state, market):
                     view["lines"].append(hint)
         idle = focus == "entry" and idle_account(state)
-        if idle and "OPEN" in view["actions"] and opening and request:
-            if missed := missed_entry_line(state, opening, request):
+        # The accepted decision cursor survives retries and restarts. Only a
+        # closure since that cursor warrants the one-turn comparison, never
+        # the mere presence of an old stop in the account history.
+        closed = next((r for r in reversed(records) if r["kind"] == "ROUND_CLOSED"), None) if idle else None
+        stopped = closed is not None and closed["reason"] == "STOP"
+        hits = []
+        if stopped and request:
+            # Paused stops have no STOP_RESULT wake. A resumed session must
+            # not present an unanswered fill/watch as a still-live position.
+            request = dict(request, unconfirmed=[
+                event for event in request.get("unconfirmed", ())
+                if event["reason"] == "STOP_RESULT" and event["plan_id"] == closed["plan_id"]
+            ])
+        elif idle and request:
+            hits = [e for e in request["observations"] if e["reason"] == "watch"]
+            if "OPEN" in view["actions"] and opening and (missed := missed_entry_line(state, opening, request)):
                 view["lines"].append(missed)
-        if not owner or not opening or opening["plan_id"] != owner:
-            opening = None
-        hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"] if idle else []
         data = {
             "schema": SCHEMA,
             "session": session,
@@ -400,10 +413,10 @@ def freeze(
                 for oid, short in refs.items()
                 if state.orders[oid].active or can_cancel(state.orders[oid])
             },
-            "wake": reasons,
+            "wake": _trigger(request, refs, now),
             "ledger": view,
             "prior": prior,
-            "opening": opening,
+            "opening": opening if owner and opening and opening["plan_id"] == owner else None,
             "held": bool(state.account.qty),
             "alo": "Trade" not in state.gaps and not (
                 state.plan and state.plan.exit_book_after_ms is not None
@@ -422,8 +435,13 @@ def freeze(
         if focus:
             data["market_focus"] = focus
             data["entry_timing"] = 1
+            data["compact_guidance"] = 1
             if idle:
-                if entry_reference and (prior or {}).get("action") == "WAIT":
+                if stopped:
+                    data["stop_review"] = (
+                        opening["notes"] if opening and opening["plan_id"] == closed["plan_id"] else None
+                    )
+                elif entry_reference and (prior or {}).get("action") == "WAIT":
                     view["lines"].append(comparison_line(entry_reference, now, hits))
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,

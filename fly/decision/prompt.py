@@ -186,6 +186,8 @@ def _contract(f):
     action_label = "顶层action只选一个" if flexible else "仅一动作"
     completion = plan and p.get("entry_completion") == 1
     focus = f.get("market_focus")
+    # Older frozen frames still render their original text for audit.
+    compact = f.get("compact_guidance") == 1
     if focus and (f.get("idle_wait") or {}).get("price_path") == 2:
         watch = _entry_terms(f, gtc=gtc)
     elif p.get("entry_trigger") == 1:
@@ -232,7 +234,12 @@ def _contract(f):
         f"{action_label}{'/'.join(actions)}，勿加字段。{p['deadline_ms'] - f['now']}ms内答复",
         watch,
     ]
-    if len(actions) > 1 and "default_ttl_ms" in p:
+    if len(actions) > 1 and "default_ttl_ms" in p and compact and persistent:
+        parts.append(
+            f"顶层ttl_ms默认省略，自快照起{p['default_ttl_ms']}ms含思考与下单，"
+            "仅可用正整数缩短，不影响挂单存续"
+        )
+    elif len(actions) > 1 and "default_ttl_ms" in p:
         parts.append(
             f"省略顶层ttl_ms，程序从本轮快照起给指令最多{p['default_ttl_ms']}ms有效期，包含思考和下单延迟。"
             "仅需主动缩短时填更短的正整数。"
@@ -251,7 +258,14 @@ def _contract(f):
                 else "比较延续、修复与等待，勿预设反转"
             )
         )
-    if f["held"] and plan:
+    if compact and f["held"] and plan and "default_ttl_ms" in p:
+        parts.append(
+            "按实际均价和余仓复核原依据、挂单与止损。比较多周期量能、主动成交与价格反应，参考趋势、深度、波动和OI。"
+            "挂墙非成交，深度减少未必撤单。结合权益、已平累计、即平净和压力退出净评估回吐，勿仅因回吐离场。"
+            "逆势可一次不加，依据失效退出无需等止损。原basis_tf和horizon_min只读，勿填开仓字段。"
+            "why写证据与反证，plan_state仅记录判断。仅WAIT给review写改判条件，WAIT不撤单"
+        )
+    elif f["held"] and plan:
         holding = (
             "你自主判断提前止损。成交后按实际均价和余仓复核原依据、挂单与止损。"
             "比较多周期量能、主动买卖与价格反应，参考深度、波动、趋势和OI。挂墙不等于成交，深度下降未必是撤单，缺数据勿推断买卖消失。"
@@ -347,14 +361,25 @@ def _contract(f):
         )
         if supports_policy(p, 6):
             conditional = "（含条件开仓）" if p.get("entry_trigger") == 1 else ""
-            opening += (
-                f"。仅OPEN{conditional}顶层必填leverage，无引号整数1～{p['max_leverage']}（合约上限）。"
-                "先按止损风险定量，再按首仓与计划加仓的保证金需求选回合杠杆，勿默认取上限。"
-                "初始保证金≈名义金额÷杠杆，倍数不放大qty、敞口或亏损额度。全仓强平看权益和分档维持保证金，勿用杠杆倒数当止损距离"
-            )
+            opening += f"。仅OPEN{conditional}顶层必填leverage，无引号整数1～{p['max_leverage']}（合约上限）。"
+            if compact:
+                opening += (
+                    "按止损定量后按首仓及加仓保证金选杠杆，勿默认取上限。初始保证金≈名义÷杠杆，不放大qty、敞口或预算。"
+                    "全仓强平看权益和分档维持保证金，勿按杠杆倒数定止损"
+                )
+            else:
+                opening += (
+                    "先按止损风险定量，再按首仓与计划加仓的保证金需求选回合杠杆，勿默认取上限。"
+                    "初始保证金≈名义金额÷杠杆，倍数不放大qty、敞口或亏损额度。全仓强平看权益和分档维持保证金，勿用杠杆倒数当止损距离"
+                )
         if p.get("program_budget") == 1:
             opening += "。程序锁定回合亏损上限，勿填预算。max_added_qty只授权数量，不预留风险额度"
-        if plan:
+        if compact and plan:
+            opening += (
+                "。多单止损低于标记及所有入场限价含补单，空单相反。结合权益、已平累计、双边费、压力滑点和预留定量。"
+                "首笔成交即保护，重挂不扩预算，加仓量与次数均可不用"
+            )
+        elif plan:
             opening += (
                 "。开仓前据盘口、结构和波动定失效价，多头低于标记和各入场限价含补单，空头相反。"
                 "结合权益、已平累计、双边费、压力滑点及预留定量，超预算缩量或等待，勿挤止损。"
@@ -394,7 +419,12 @@ def _contract(f):
                         f"。30秒补差按taker，买可高于原限价、卖可低于原限价最多{p['slippage_pct']}%，"
                         "有更严补单限价则从严。按最差成本评估"
                     )
-        if persistent:
+        if compact and persistent:
+            opening += (
+                "。仅OPEN顶层给basis_tf(1h/4h/8h/12h，日线仅背景)、horizon_min(首成起预计持有分钟，正整数)。"
+                "invalid_if写结构失效位，数小时计划若窄于1h ATR须在why解释为何小幅逆行就会破坏结构"
+            )
+        elif persistent:
             opening += (
                 "。仅OPEN在顶层给basis_tf(主依据1h/4h/8h/12h，日线仅背景)、horizon_min"
                 "(首成起预计持有分钟，正整数，独立于next_min)。invalid_if写结构失效位。"
@@ -417,9 +447,12 @@ def _contract(f):
                         f"扣除同期逆势增量后的实仓×{FRACTION:.0%}，成交前复核")
         parts.append(opening)
     if single and ("OPEN" in actions or p.get("can_increase")):
-        scale = "按持有周期校验波幅和往返费" if persistent else "按依据周期对照短线ATR、盘口及往返费"
-        parts.append("各档需独立依据。" + scale + "，止损留正常波动空间。"
-                     "勿在同一波动区密集补仓或止损后照旧重开。盈利也是本金")
+        if compact and persistent:
+            parts.append("各档需独立依据，勿在同一波动区密集补仓。盈利也是本金")
+        else:
+            scale = "按持有周期校验波幅和往返费" if persistent else "按依据周期对照短线ATR、盘口及往返费"
+            parts.append("各档需独立依据。" + scale + "，止损留正常波动空间。"
+                         "勿在同一波动区密集补仓或止损后照旧重开。盈利也是本金")
         if f["held"]:
             parts.append("逆势用why说明新增证据，比较均价改善、费用及止损增损。小波动或重复信号不足，可用watch只唤醒。"
                          "逆向放量或深度骤降先评估撤单或退出")
@@ -612,7 +645,15 @@ def _body(f, short_id, mode):
         lines.append("上次已处理 " + _note(f["prior"]))
     elif not ledger["changes"]:
         lines.append("无上轮")
-    if f.get("entry_timing") == 1 and idle:
+    if "stop_review" in f:
+        lines.append("已止损回合原开仓依据（仅供对照）" + (_note(f["stop_review"]) if f["stop_review"] else "未记录"))
+        lines.append(
+            "旧仓及授权已结束。对照原失效条件和当前行情，区分结构破坏与短暂越界。"
+            "同向须见关键位收复、出现新支撑或阻力等新证据，反向须有独立依据。勿为追回损失重开。"
+            + ("净优势成立可立即OPEN，重定失效价、止损与数量。仍WAIT写具体缺口。"
+               if "OPEN" in ledger["actions"] else "本轮不可开仓。")
+        )
+    elif f.get("entry_timing") == 1 and idle:
         if f.get("recheck_entry"):
             lines.append(
                 "先裁决原候选。价格路径已完成，按上轮review核对指定指标实值与原标准，不增加条件或挪价。"

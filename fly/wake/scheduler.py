@@ -439,6 +439,10 @@ class WakeScheduler:
                 self._reference_only = reference
                 events.append(hit)
         self._cursor = cursor
+        if any(item["reason"] == "STOP_RESULT" for item in events):
+            # A hit for the former position is not an entry candidate. The
+            # new flat review still merges independent events on this cut.
+            self._conditions.clear()
         for identity, item in incoming.items():
             if identity not in self._external_seen:
                 self._external_seen.add(identity)

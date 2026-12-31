@@ -1026,11 +1026,13 @@ class LiveSession(Session):
         if blocked:
             self.log["deferred"] = request
             self.log["deferred_reason"] = blocked
-            if blocked == "MARKET_NOT_ALIGNED" and set(request["reasons"]) <= {
-                "watch", "SCHEDULED", "CALENDAR_APPROACHING", "CALENDAR_RELEASE"
-            }:
-                # Only passive evidence may wait for a quote. Never retain
-                # order actions or IOC previews across market updates.
+            if request["reasons"] == ["STOP_RESULT"] or (
+                blocked == "MARKET_NOT_ALIGNED" and set(request["reasons"]) <= {
+                    "watch", "SCHEDULED", "CALENDAR_APPROACHING", "CALENDAR_RELEASE"
+                }
+            ):
+                # A settled stop is a passive fact too. Keep the cause while
+                # the old position's worker drains, never a command or quote.
                 self._quote_wake = request
             else:
                 self._remember(request)

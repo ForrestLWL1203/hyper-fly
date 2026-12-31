@@ -95,9 +95,11 @@ class RangeEntryFlowTests(TestCase):
         self.feed(mark(130, "47499"))
         self.pulse(131)
         self.assertEqual(self.db.state.plan.exit_reason, "STOP")
-        self.pulse(231, 1200)
-        self.assertFalse(self.db.state.account.qty)
         self.assertEqual(len(self.worker.requests), 1)
+        self.pulse(231, 1200)
+        self.assertFalse(self.db.state.account.qty or self.db.state.live())
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["STOP_RESULT"])
         self.assertTrue(self.db.verify())
 
     def test_late_prefill_reply_cannot_force_a_second_request_before_target_ack(self):
