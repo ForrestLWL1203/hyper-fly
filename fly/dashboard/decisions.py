@@ -43,6 +43,8 @@ _REASON = dict(
     STALE_REQUEST="决策已被新状态或事件取代",
     STALE_EXECUTION="行情未对齐或已过期",
     MARKET_GAP="行情中断，等待行情补齐",
+    RISK_PROFILE_CHANGED="风控参数已更新，旧决策已作废",
+    SETTINGS_UNAVAILABLE="无法核对风控参数，暂缓开仓",
     INTERRUPTED="运行中断",
     INPUT_LIMIT="超过输入上限",
     WRONG_ID="回复未通过快照编号校验",
@@ -99,9 +101,11 @@ def _display_result(db, batch, result):
 
 
 def _stale_execution(result):
-    """Only a verified quote veto is a neutral wait. Never infer a missing action."""
+    """A quote veto or an intentional settings change is a neutral wait."""
     code = result.get("reason")
-    if result.get("outcome") != "REJECTED" or code not in ("STALE_EXECUTION", "MARKET_GAP"):
+    if result.get("outcome") != "REJECTED" or code not in (
+        "STALE_EXECUTION", "MARKET_GAP", "RISK_PROFILE_CHANGED"
+    ):
         return None
     action = result.get("action")
     prior = f"原计划{_ACTION[action]}。" if action in _ACTIONS else ""

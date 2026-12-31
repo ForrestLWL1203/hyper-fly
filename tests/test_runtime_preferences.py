@@ -282,3 +282,20 @@ class ControlledSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(db.state.account.qty or db.state.orders)
             actor.close(T + 30)
             self.assertTrue(db.verify())
+
+    async def test_slow_watcher_cannot_restore_an_earlier_revision_after_entry_check(self):
+        settings = self.start()
+        save_preferences(self.root, 0, profiles=PROFILES, review=None)
+
+        async def interleave(fn, *args):
+            result = fn(*args)
+            if fn is read_preferences:
+                save_preferences(self.root, 1, profiles={"aggressive": SAFE}, review=None)
+                self.assertTrue(settings.sync_for_entry())
+            return result
+
+        with patch("fly.runtime.settings.asyncio.to_thread", side_effect=interleave):
+            await settings.refresh_preferences()
+        self.assertEqual(settings.snapshot()["revision"], 2)
+        self.assertEqual(self.actor.set_risk_profiles.call_count, 2)
+        self.actor.set_risk_profiles.assert_called_with(dict(aggressive=SAFE, conservative=SAFE))

@@ -11,6 +11,7 @@ from fly.dashboard.board import Board, _Read
 from fly.decision.context import Texts
 from fly.runtime.preferences import preference_path, read_preferences
 from fly.runtime.session import LiveSession
+from fly.runtime.settings import SessionSettings
 from fly.runtime.strategy import switch_strategy
 from fly.store import Store
 from fly.strategies import payload
@@ -199,6 +200,50 @@ class DashboardParameters(TestCase):
             self.assertEqual(db.state.config.exposure_target, Decimal("5"))
             self.ctl.submit.assert_not_called()
             actor.close(T + 112)
+
+    def test_saved_200_percent_replaces_unadmitted_open_and_sizes_the_next_round(self):
+        self.state.update(mode="RUNNING")
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(db, Controlled(db), start_ms=T, payload=payload(FAST))
+            actor.settings = SessionSettings(actor, self.root, controlled=True)
+            for row in stream(mark(0), book(0)):
+                actor.add(row)
+            actor.pulse(T + 1)
+            plan = dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47700", risk_usd="95")
+            actor.worker.answer("OPEN", qty="0.03", plan=plan)
+            actor.pulse(T + 10)  # received, not yet admitted
+            saved = self.save(0, risk={FAST: dict(first="200", exposure="5", risk="2")})
+            self.assertEqual(saved["risk"][FAST]["first"], "200")
+            self.assertEqual(db.state.config_version, 1)
+            # No settings watcher tick between the save and either decision.
+            actor.pulse(T + 11)
+            self.assertEqual(actor.log["result"]["reason"], "RISK_PROFILE_CHANGED")
+            self.assertFalse(db.state.orders)
+            actor.pulse(T + 12)
+            self.assertEqual(len(actor.worker.requests), 2)
+            frame = actor.worker.requests[-1]
+            self.assertEqual(frame["config_version"], 2)
+            msg = frame["messages"][-1]["content"]
+            self.assertIn("旧决策未执行", msg)
+            self.assertIn("首仓≤2倍权益", msg)
+            self.assertIn("多0.20729BTC@48001 空0.2073BTC@47999", msg)
+            self.assertIn("计划亏损上限100 USD", msg)
+            self.assertIn("敞口目标/硬限5/5.5倍", msg)
+            page = self.request(path="/api/decisions")
+            self.assertEqual(page["counts"]["issues"], 0)
+            [row] = page["rows"]
+            self.assertEqual((row["action"], row["success"]), ("WAIT", None))
+            self.assertIn("风控参数已更新", row["summary"])
+
+            # $9,600.20 is over the old cap, below the new one.
+            actor.worker.answer("OPEN", qty="0.2", plan=plan)
+            actor.pulse(T + 20)
+            actor.pulse(T + 121)
+            self.assertEqual(db.state.account.qty, Decimal("0.2"))
+            self.assertEqual(db.state.plan.stop, 47700)
+            self.assertEqual(db.state.config_version, 2)
+            actor.close(T + 122)
+            self.assertTrue(db.verify())
 
     def test_settings_sse_only_invalidates_the_settings_version(self):
         # Run the actual HTTP stream without a port. Make a second HTTP request

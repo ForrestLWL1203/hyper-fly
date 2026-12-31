@@ -247,7 +247,17 @@ class LiveSession(Session):
         # including cancellation races and late receipts, settle first.
         return state is None or not (
             state.plan or state.account.qty or state.receipts or state.frozen or state.next_config
+            or state.live()
         )
+
+    def _sync_entry_settings(self):
+        settings = getattr(self, "settings", None)
+        if settings is None or settings.sync_for_entry():
+            return True
+        # Drop only unapplied changes. The watcher will re-stage them on
+        # recovery. Leaving them queued would journal a retry every pulse.
+        self._risk_change = None
+        return False
 
     def _restore(self, cp):
         # Session restores script inputs from its archive. Live memory starts
@@ -512,7 +522,11 @@ class LiveSession(Session):
             self._group = None
         while (due := self._timer()) is not None and due < until:
             check(due > self.state.now, "SESSION_TIMER_STALLED")
-            self._commit(_Group(due))
+            # A just-in-time settings refresh is already inside this cut, so
+            # set_risk_profiles must not enqueue a second group at the old clock.
+            self._group = _Group(due)
+            self._commit(self._group)
+            self._group = None
 
     def _response_due(self):
         if self.pending and self.pending.book_wait_until is not None:
@@ -625,11 +639,6 @@ class LiveSession(Session):
         self.cooldown.observe(self.market, now, hits=group.hits, facts=group.facts)
         facts = self._facts(group)
         risk_ready = self._risk_ready()
-        apply_risk = risk_ready and self.pending is None
-        if apply_risk:
-            # Bind the complete policy before capturing the first flat prompt,
-            # including a fresh session's Init group. No file IO on this path.
-            facts.insert(0, ("risk", "ConfigChanged", self._risk_change, None))
         ready = self._ready(now)
         action = group.control
         if self.protection_only and self.control_pending in ("start", "resume"):
@@ -688,6 +697,15 @@ class LiveSession(Session):
             or any(t[0] == now for t in self.state.timers.values())
         ):
             return
+        # Refresh only on a committed flat cut, after dropping ordinary feed
+        # packets. A save can land after worker.poll() but before admission.
+        entry_settings_ok = True
+        if (first or not self.state.plan) and not (self.stopping or self._fenced):
+            entry_settings_ok = self._sync_entry_settings()
+            risk_ready = entry_settings_ok and self._risk_ready()
+        apply_risk = risk_ready and self.pending is None
+        if apply_risk:
+            facts.insert(0, ("risk", "ConfigChanged", self._risk_change, None))
         batch = [self.scenario.initial] if first else []
         seq = 0 if first else self.state.seq
         for source, kind, payload, stamp in self._latest.values():
@@ -711,13 +729,15 @@ class LiveSession(Session):
 
         if self.pending and self.protection_only:
             self.pending.reason = self.pending.reason or "STALE_REQUEST"
+        elif self.pending and (self.control_pending or self._change or self.stopping or self._fenced):
+            self._admit(batch, group, external)
+        elif self.pending and not entry_settings_ok:
+            self.pending.reason = "SETTINGS_UNAVAILABLE"
         elif self.pending and risk_ready:
             # An older flat reply cannot open a new round under retired limits.
             # Retire it at this cut, then commit the settings at the next cut.
-            self.pending.reason = "STALE_REQUEST"
-        elif self.pending and (
-            due or self.stopping or self._change or self._fenced or self.control_pending
-        ):
+            self.pending.reason = "RISK_PROFILE_CHANGED"
+        elif self.pending and due:
             self._admit(batch, group, external)
 
         def stage(state, records):
@@ -806,7 +826,12 @@ class LiveSession(Session):
                 if self.pending:
                     self.pending.reason = "STALE_REQUEST"
                     self._finish(records, group.conditions)
-                self._dispatch(request)
+                # An exit or cancellation may have settled the previous plan
+                # in this very batch. Do not issue a new prompt on old limits.
+                current = entry_settings_ok
+                if before and before.plan and idle_account(state):
+                    current = self._sync_entry_settings()
+                self._dispatch(request, entry_settings_ok=current)
             return self._checkpoint(), self.log
 
         self.store.apply_group(batch, stage=stage)
@@ -894,7 +919,7 @@ class LiveSession(Session):
     def _handoff_note(self):
         return recovery.handoff_note(self.handoff, self.state)
 
-    def _dispatch(self, request):
+    def _dispatch(self, request, *, entry_settings_ok=True):
         now = self.state.now
         # The crossing is already captured. Even if the worker or HL is not
         # ready yet, a second tick cannot consume the same decision twice.
@@ -909,6 +934,13 @@ class LiveSession(Session):
         self._warm_until = 0
         if self._quiet(request):
             self.starting = self.deferred = False
+            return
+        if not entry_settings_ok and idle_account(self.state):
+            # No paid retry loop or new risk on an unreadable preferences file.
+            self._remember(request)
+            self.log.update(deferred=request, deferred_reason="SETTINGS_UNAVAILABLE")
+            self.starting = self.deferred = False
+            self.alarm = (integer(now + self.policy.default_minutes * 60000), "RECOVERY")
             return
         blocked = None
         if self._fenced:
@@ -971,7 +1003,10 @@ class LiveSession(Session):
         if self.model != "mock" or self.supervised_model:
             # A completed response proves connectivity even if the decision
             # failed validation. Superseded work says nothing about recovery.
-            if d.reason not in ("STALE_REQUEST", "INTERRUPTED", "STALE_DECISION", "MARKET_GAP"):
+            if d.reason not in (
+                "STALE_REQUEST", "INTERRUPTED", "STALE_DECISION", "MARKET_GAP",
+                "RISK_PROFILE_CHANGED", "SETTINGS_UNAVAILABLE",
+            ):
                 code = _CALL_ALERTS.get(d.reason)
                 self.call_alert = dict(code=code) if code else None
         question = getattr(self.recorder, "review_gate", None)
@@ -1001,7 +1036,9 @@ class LiveSession(Session):
             # this fallback through the usual scheduler.
             self.deferred = False
             self.alarm = (integer(self.state.now + self.policy.stall_ms), "RECOVERY")
-        elif d.reason in ("STALE_REQUEST", "STALE_EXECUTION", "STALE_DECISION", "MARKET_GAP"):
+        elif d.reason in (
+            "STALE_REQUEST", "STALE_EXECUTION", "STALE_DECISION", "MARKET_GAP", "RISK_PROFILE_CHANGED"
+        ):
             self.deferred = True
             self.alarm = None
         # Fee exceptions keep the normal recovery timer from Session.

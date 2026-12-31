@@ -10,7 +10,9 @@ from fly.decision.recorder import Recorder
 from fly.decision.scenario import Scenario
 from fly.decision.session import Session
 from fly.market.journal import Archive
+from fly.runtime.preferences import save_preferences
 from fly.runtime.session import LiveSession
+from fly.runtime.settings import SessionSettings
 from fly.store import Store
 from fly.strategies import payload
 from fly.wake import WakePolicy
@@ -113,6 +115,29 @@ class ConditionalLiveTests(_EntrySession):
         self.assertEqual(self.actor.state.account.qty, Decimal("-0.01"))
         self.assertEqual(self.actor.state.plan.stop, 48500)
         self.finish(302)
+
+    def test_saved_limits_leave_authorized_trigger_and_stop_on_the_original_profile(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "account"
+        self.actor.settings = SessionSettings(self.actor, root, controlled=True)
+        oid = self.arm()
+        updated = dict(first_multiple="2", exposure_multiple="5", risk_fraction="0.02")
+        save_preferences(root, 0, profiles={"aggressive": updated}, review=None)
+        self.assertTrue(self.actor.settings.sync_for_entry())
+        self.advance(151, *tick(20, 47950), *tick(40, 48060), book(50, "48059", "48061"))
+        self.assertEqual(self.actor.state.orders[oid].config_version, 1)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.assertIn("首仓≤1倍", self.worker.requests[-1]["messages"][-1]["content"])
+        self.worker.answer("WAIT", held=True)
+        self.advance(160)
+        self.advance(161)
+        self.advance(301, mark(200, "47400"), book(200, "47399", "47401"))
+        self.advance(302)
+        self.assertFalse(self.actor.state.account.qty)
+        self.assertEqual(self.actor.state.rounds[-1]["reason"], "STOP")
+        self.assertEqual(self.actor.state.config_version, 2)
+        self.assertEqual(self.actor.state.config.first_multiple, 2)
+        self.finish(310)
 
     def test_three_step_path_requires_the_last_rebound(self):
         oid = self.arm(trigger=dict(

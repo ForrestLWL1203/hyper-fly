@@ -65,18 +65,45 @@ class SessionSettings:
         """Publish a complete file revision on the actor loop. Never mutate a live round."""
         if not self.controlled:
             return
+        previous = self._saved
         stamp = await asyncio.to_thread(self._stamp)
-        if stamp == self._file_stamp:
+        if previous is not self._saved or stamp == self._file_stamp:
             return
         saved = await asyncio.to_thread(read_preferences, self.out)
-        if self.actor.stopping or self.actor.failed:
+        # A decision boundary can have installed a newer revision during either await.
+        if previous is not self._saved or self.actor.stopping or self.actor.failed:
             return
+        self._install_preferences(saved, stamp)
+
+    def sync_for_entry(self):
+        """Close the watcher interval at a flat decision or admission boundary.
+
+        The Dashboard replaces one small local file atomically. No lock waits,
+        history reads or network calls. Never run this on each market update.
+        """
+        if not self.controlled:
+            return True
+        try:
+            stamp = self._stamp()
+            if stamp != self._file_stamp or self._saved is None:
+                self._install_preferences(read_preferences(self.out), stamp)
+            return True
+        except (ValueError, OSError, RecursionError, TypeError) as exc:
+            self.error = "INVALID_SETTINGS"
+            # Force a re-read even if a transient failure leaves the same inode.
+            self._file_stamp = object()
+            diagnostics.failure("SETTINGS_REJECTED", exc, throttle=True)
+            return False
+
+    def _install_preferences(self, saved, stamp):
         if saved == self._saved:
             # Replacement between stat and read can expose the same revision twice.
+            if self.error:
+                self.actor.set_risk_profiles(saved.profiles)
             self._file_stamp = stamp
             self.error = None
             return
-        check(saved.revision > self._options.revision, "STALE_SETTINGS")
+        check(self._saved is None or saved.revision > self._options.revision, "STALE_SETTINGS")
         options = saved.effective(self._base)
         changed = options.review != self._options.review or options.review_epoch != self.review_epoch
         reviewer = self._reviewer(options.review) if changed else self.reviewer
