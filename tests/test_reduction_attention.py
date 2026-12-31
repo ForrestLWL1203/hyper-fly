@@ -136,13 +136,14 @@ class ReductionAttentionTests(TestCase):
         p.advance(1241)
         self.assertEqual(len(p.worker.requests), 3)
         self.check_result(p, "0.0045")
-        # A late reply cannot act on the old amount, nor should every fill
-        # spur a new RECOVERY request before the coalesced follow-up.
+        # Only a full exit may survive a fill. A stale partial reduction
+        # must not act or bypass the coalesced follow-up.
         self.maker(p, 1350, "0.0005")
-        self.assertEqual(p.actor.log["result"]["reason"], "STALE_REQUEST")
-        p.worker.answer("CLOSE", held=True)
+        self.assertIsNotNone(p.actor.pending)
+        p.worker.answer("REDUCE", held=True, qty="0.001")
         p.advance(1360)
         p.advance(1361)
+        self.assertEqual(p.actor.log["result"]["reason"], "STALE_REQUEST")
         self.maker(p, 1470, "0.001")
         p.quote(1600)
         p.actor.scheduler = restart(p.actor.scheduler)
@@ -152,6 +153,29 @@ class ReductionAttentionTests(TestCase):
         self.check_result(p, "0.0015")
         self.assertEqual(len(p.worker.requests), 4)
         p.finish(31500)
+
+    def test_exit_correction_and_fragmented_fill_share_one_fresh_request(self):
+        p = self.paper()
+        self.reduce(p, [target(48010)])
+        p.advance(231, book(230, "47999", "48050"))
+        self.maker(p, 240, "0.001")
+        p.advance(1241)
+        self.maker(p, 1350, "0.0005")
+        p.worker.answer("CLOSE", held=True, qty="0.01")
+        p.advance(1360)
+        p.advance(1361)
+        self.assertEqual(p.actor.log["result"]["reason"], "CLOSE_SIZE")
+        self.assertEqual(p.actor.alarm, (T + 2360, "RETRY"))
+        p.advance(2361)
+        self.assertCountEqual(p.actor.log["wake"]["reasons"], ["REDUCE_RESULT", "RETRY"])
+        self.assertEqual(p.actor.attempt, 1)
+        self.assertEqual(len(p.worker.requests), 4)
+        p.worker.answer("CLOSE", held=True, qty="0.01")
+        p.advance(2370)
+        p.advance(2371)
+        self.assertEqual(p.actor.alarm[1], "RECOVERY")
+        self.assertEqual(p.db.state.account.qty, D("0.0085"))
+        p.finish(2400)
 
     def test_earlier_pause_review_absorbs_fill_and_clears_timer(self):
         p = self.paper()
@@ -177,13 +201,16 @@ class ReductionAttentionTests(TestCase):
         p.worker.answer("CLOSE", held=True)
         p.advance(1360)
         p.advance(1361)
+        self.assertEqual(p.actor.alarm, (T + 2360, "RETRY"))
         p.advance(1401, mark(1400, "47499"))
         p.advance(1501)
         self.assertFalse(p.db.state.account.qty)
         self.assertIsNone(p.actor.scheduler.orders.reduction_due_ms)
         self.assertEqual(len(p.worker.requests), 3)
-        self.assertEqual(p.actor.alarm, (T + 1350 + p.actor.policy.default_minutes * 60000, "RECOVERY"))
-        p.finish(1600)
+        self.assertEqual(p.actor.alarm, (T + 1360 + p.actor.policy.default_minutes * 60000, "RECOVERY"))
+        p.advance(2361)
+        self.assertEqual(len(p.worker.requests), 3)
+        p.finish(2400)
 
     def test_stopping_drops_the_outstanding_review(self):
         p = self.paper()

@@ -117,6 +117,11 @@ def _entry_terms(f, *, gtc):
     terms = []
     if can_open:
         terms.append("现在入场用OPEN单笔IOC，不带trigger")
+        if supports_policy(f["protocol"], 7):
+            terms.append(
+                "即时IOC试算是当前深度参考。按净优势自定可接受限价，不必贴买卖一。"
+                "立即首仓抵达若限内无量，原有效期内最多等一张新盘口(≤1.5秒)，不改价，部分成交不重试"
+            )
         if f["alo"]:
             terms.append("只差成交价用OPEN挂" + ("GTC或ALO" if gtc else "ALO"))
         if f["protocol"].get("entry_trigger") == 1:
@@ -235,6 +240,8 @@ def _contract(f):
         )
     elif len(actions) > 1:
         parts.append(f"非WAIT必给ttl_ms(从快照{f['now']}算，交易须长于推理及下单延迟)，时间均整数")
+    if p.get("book_stop"):
+        parts.append("标记失联时，HL可成交侧持续越过原止损也会触发程序退出")
     if f.get("shock"):
         parts.append(
             "急涨急跌无需猜消息原因。"
@@ -382,6 +389,11 @@ def _contract(f):
                      "。首仓达90%" if single else "。首成档达90%")
                     + "撤余不补，否则首成30秒撤妥尝试一次IOC补差，原到期更早则按原约定。结束即复核"
                 )
+                if "slippage_pct" in p:
+                    opening += (
+                        f"。30秒补差按taker，买可高于原限价、卖可低于原限价最多{p['slippage_pct']}%，"
+                        "有更严补单限价则从严。按最差成本评估"
+                    )
         if persistent:
             opening += (
                 "。仅OPEN在顶层给basis_tf(主依据1h/4h/8h/12h，日线仅背景)、horizon_min"
@@ -473,7 +485,15 @@ def _contract(f):
             )
         else:
             parts.append("REDUCE部分减仓≤可减量")
-    if "CLOSE" in actions:
+    if p.get("market_close") == 1:
+        parts.append(
+            "盈亏均可立即全平。CLOSE市价在通用字段外只给execution=MARKET，勿填qty或limit_px。"
+            f"程序按最新HL对手一档滑点≤{p['slippage_pct']}%发一次只减IOC。"
+            "坚持限价则用CLOSE加execution=IOC、qty全仓量、limit_px。"
+            "两种单笔即时全平均按抵达实仓执行，撤增仓及补单，可能未全成，余仓保留止损和不超量的减平挂单。"
+            "部分减仓用REDUCE"
+        )
+    elif "CLOSE" in actions:
         parts.append(
             "CLOSE总量须等于净仓绝对值，盈亏均可。仅单笔非替换CLOSE IOC同时撤冲突单并按抵达时实仓只减，可能未全成"
         )
@@ -484,7 +504,7 @@ def _contract(f):
             )
     if any(a in ("OPEN", "ADD", "REDUCE", "CLOSE") for a in actions):
         parts.append(
-            ("买卖" if protected else "交易")
+            ("除上述MARKET外买卖" if p.get("market_close") else "买卖" if protected else "交易")
             + "给qty(本次数量BTC)、limit_px(买最高卖最低)、execution=IOC(即吃撤余)"
             + ("或ALO(只挂)" if f["alo"] else "")
             + ("或GTC(限价内先吃、余量挂)" if gtc and f["alo"] else "")
@@ -691,6 +711,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         ),
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
         **({"position_targets": 1} if f.get("protocol", {}).get("position_targets") == 1 else {}),
+        **({"market_close": 1} if f.get("protocol", {}).get("market_close") == 1 else {}),
         **({"program_budget": 1} if f.get("protocol", {}).get("program_budget") == 1 else {}),
         **({"max_leverage": f["protocol"]["max_leverage"]}
            if supports_policy(f.get("protocol", {}), 6) and "max_leverage" in f["protocol"] else {}),

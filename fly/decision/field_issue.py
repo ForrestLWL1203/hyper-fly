@@ -34,6 +34,14 @@ class FieldError(ValueError):
         self.path = path
 
 
+class ExitCorrection(ValueError):
+    """A correctly bound single IOC whose size or price needs new authorization."""
+
+    @property
+    def issue(self):
+        return "CLOSE:invalid:limit_px" if str(self) == "PRICE_PRECISION" else "CLOSE:invalid:qty"
+
+
 def nested_error(exc, path, *, code=None):
     """Translate model.keys failures before they cross the provider boundary."""
     cause, _, name = str(exc).partition(":")

@@ -59,7 +59,7 @@ class IocAttentionTests(TestCase):
         self.actor.close(T + at)
         self.assertTrue(self.db.verify())
 
-    def test_partial_close_rechecks_actual_remaining_and_cancelled_tp_once(self):
+    def test_partial_close_rechecks_actual_remaining_and_resized_tp_once(self):
         self.open(tp=True)
         self.answer(220, "CLOSE", plan_state="invalid")
         self.quote(300, 47995, "0.003")
@@ -69,12 +69,14 @@ class IocAttentionTests(TestCase):
         self.assertEqual(len(self.worker.requests), 3)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["EXIT_INCOMPLETE"])
         for fact in ("平仓IOC实成0.003/0.01000BTC", "余量已撤", "多0.007 BTC",
-                     "标记止损47500", "止盈已撤", "不自动补单"):
+                     "标记止损47500", "止盈按余仓缩量，余挂0.007BTC", "不自动补单"):
             self.assertIn(fact, self.prompt())
+        self.assertNotIn("止盈已撤", self.prompt())
         self.answer(330, "WAIT")
         self.quote(400)
         self.assertEqual(self.db.state.account.qty, D("0.007"))
-        self.assertFalse(self.db.state.live())
+        target, = self.db.state.live()
+        self.assertEqual((target.origin, target.remaining), ("TP", D("0.007")))
         self.assertEqual(len(self.worker.requests), 3)
         self.assertEqual(self.actor.scheduler.next_due_ms, T + 900330)
         self.finish(410)
@@ -114,6 +116,8 @@ class IocAttentionTests(TestCase):
         self.answer(160, "OPEN", plan=PLAN)
         self.quote(200, 48020)
         self.advance(261)
+        self.assertEqual(len(self.db.state.live()), 1)
+        self.quote(262, 48020)
         self.assertEqual(len(self.worker.requests), 2)
         self.assertEqual(self.actor.scheduler.next_due_ms, T + 30110)
         self.finish(270)

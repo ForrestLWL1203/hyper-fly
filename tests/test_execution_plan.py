@@ -7,6 +7,7 @@ from unittest import TestCase
 
 from fly.decision.wire import decode
 from fly.execution_plan import restore_room
+from fly.model import CURRENT_POSITION_POLICY
 from fly.store import Store, _pack, _unpack
 from tests import test_decision_protection as protection
 from tests import test_decision_protocol as protocol
@@ -111,7 +112,7 @@ class ManagementTests(TestCase):
             with self.subTest(row=row):
                 state = self.run_plan(row, plan=targets())
                 self.assertEqual(self.results[1]["outcome"], "APPROVED")
-                self.assertEqual(state.plan.position_policy, 6)
+                self.assertEqual(state.plan.position_policy, CURRENT_POSITION_POLICY)
                 self.assertEqual(state.account.qty, D(size))
                 self.assertEqual(state.plan.stop, stop)
                 self.assertEqual([o.remaining for o in state.live()], [D("0.004")])

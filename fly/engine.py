@@ -22,6 +22,8 @@ from .risk import assess, closes_at_loss, exposure_band
 from .state import State
 
 PRIORITY = {"CANCEL": 0, "STALE": 1, "EXPIRY": 2, "GUARD": 3, "ARRIVE": 4, "REPLAN": 5}
+MARK_GAP_MIN_BOOKS = 3
+MARK_GAP_CONFIRM_MS = 2000
 
 
 def _canonical(value):
@@ -119,7 +121,8 @@ def manual_matches(state, request):
         and order.active
         and order.status != "CANCEL_PENDING"
         and order.origin != "GUARD"
-        and (order.can_rest or (order.trigger and order.status == "PENDING"))
+        and (order.can_rest or (order.trigger and order.status == "PENDING")
+             or conditional.immediate_entry(state, order))
     )
 
 
@@ -134,6 +137,7 @@ class Reducer:
         self.recheck_targets = None
         self.dirty = False
         self.trigger_dirty = False
+        self.mark_gap_book = False
 
     def record(self, kind, **data):
         self.log.append(dict(kind=kind, time_ms=self.s.now, **data))
@@ -224,6 +228,8 @@ class Reducer:
             return
         if kind == "Mark":
             s.mark, s.mark_ms = positive(p["mark"]), at
+            if s.plan:
+                s.plan.mark_gap_evidence = None
         else:
             try:
                 book = matching.make_book(**p)
@@ -234,6 +240,7 @@ class Reducer:
                 self.gap(kind)
                 return
             s.book, s.book_ms = book, at
+            self.mark_gap_book = "Mark" in s.gaps
             conditional.on_book(self)
             if s.queues:
                 matching.refresh_queues(s.queues, book, observed_ms=s.now)
@@ -243,6 +250,12 @@ class Reducer:
 
     def gap(self, stream):
         s = self.s
+        if s.plan and s.plan.position_policy >= 8:
+            if stream == "Mark" and stream not in s.gaps and s.account.qty and not s.plan.exit_reason:
+                self.record("MARK_GAP_PROTECTION", plan_id=s.plan.plan_id, qty=s.account.qty,
+                            stop=s.plan.stop, mark_ms=s.mark_ms)
+            if stream == "Book" or (stream == "Mark" and stream not in s.gaps):
+                s.plan.mark_gap_evidence = None
         s.gaps.add(stream)
         # A gap blocks freshness until data at or beyond this boundary arrives.
         # Keep the last mark for valuation, never for risk triggers in the gap.
@@ -891,13 +904,18 @@ class Reducer:
         self.record("APPROVED", command_id=cid, reason=reason, risk=details)
         self.commit_plan(plan)
         if immediate:
-            # Only an approved explicit full IOC may preempt existing reservations.
-            # Do not latch a guard exit: residual inventory keeps its original stop.
-            plan.tp, plan.tp_refresh = None, False
+            # Since v8 a full IOC supersedes increases, not existing resting
+            # exits. Their fills count before arrival. Only actual execution
+            # can shrink the remaining targets, without losing queue priority.
+            keep_exits = plan.position_policy >= 8
+            if not keep_exits:
+                plan.tp, plan.tp_refresh = None, False
             if plan.position_policy:
                 plan.increase_cut_ms = s.now
-            self.invalidate_authorizations()
+            self.invalidate_authorizations(preserve_targets=keep_exits)
             for other in active:
+                if keep_exits and other.reduce_only and other.can_rest:
+                    continue
                 self.cancel(other, "IMMEDIATE_CLOSE")
         elif not staged and plan.position_policy and reducing and any(
             execution_plan.exits_now(s, o) for o in orders
@@ -1037,8 +1055,13 @@ class Reducer:
             if plan.position_policy >= 2:
                 # Reconcile after a whole maker print or immediate batch, even
                 # when a late fill came from a target already being canceled.
-                self.recheck_targets = ("DEFENSIVE_TRIM" if o.usage == "DEFENSIVE_TRIM"
-                                        else "IMMEDIATE_REDUCE")
+                if plan.position_policy >= 8 and "IMMEDIATE_CLOSE" in (o.usage, o.reason):
+                    self.recheck_targets = "IMMEDIATE_CLOSE"
+                elif self.recheck_targets != "IMMEDIATE_CLOSE":
+                    # A later fill on the same maker print must not undo
+                    # the need to resize once for the whole sweep.
+                    self.recheck_targets = ("DEFENSIVE_TRIM" if o.usage == "DEFENSIVE_TRIM"
+                                            else "IMMEDIATE_REDUCE")
         fee = qty * px * (s.config.maker_rate if role == "maker" else s.config.taker_rate)
         if o.reduce_only:
             plan.entry_fees_left *= (abs(a.qty) - qty) / abs(a.qty)
@@ -1165,11 +1188,13 @@ class Reducer:
                     # the requested trim or turn it into an accidental full exit.
                     check(o.reduce_floor and abs(s.account.qty) > o.reduce_floor, "TRIM_SATISFIED")
                 else:
-                    # An in-flight market trim does not reserve maker inventory.
+                    # A v8 close resizes to the actual residual on arrival and
+                    # must not displace an already submitted resting target.
                     reserved = sum(
                         x.remaining
                         for x in s.live()
                         if x.reduce_only and x.usage != "IMMEDIATE_REDUCE"
+                        and not (s.plan.position_policy >= 8 and x.usage == "IMMEDIATE_CLOSE")
                     )
                     check(reserved <= abs(s.account.qty), "REDUCE_LIMIT")
             else:
@@ -1181,6 +1206,8 @@ class Reducer:
                 check(risk.approved, risk.reason)
                 if s.config.strategy:
                     managed.validate_profit(s, s.plan, s.live())
+                if conditional.wait_for_quote(self, o):
+                    return
             o.accepted_ms, o.accepted_seq = s.now, s.next_serial()
             if o.can_rest:
                 check("Trade" not in s.gaps, "TRADE_GAP")
@@ -1279,10 +1306,22 @@ class Reducer:
                 # Count until ACK for admission, but don't evict another target
                 # to make room for an order that is already on its way out.
                 continue
-            if other.remaining > available:
-                self.cancel(other, reason)
-            else:
+            if other.remaining <= available:
                 available -= other.remaining
+            elif reason == "IMMEDIATE_CLOSE" and available and other.can_rest:
+                # Simulated reduce-only amendment. Keep filled quantity, FIFO,
+                # deadline and identity. Never offer the clipped part as a
+                # canceled quantity that can later be replaced.
+                prior = other.qty
+                if other.original_target_qty is None:
+                    other.original_target_qty = prior
+                other.qty = other.filled + available
+                self.record("TARGET_RESIZED", order_id=other.order_id, requested=prior,
+                            qty=other.qty, remaining=available, reason=reason)
+                available = ZERO
+                self.dirty = True
+            else:
+                self.cancel(other, reason)
 
     def check_entry_remainder(self, o):
         s = self.s
@@ -1412,7 +1451,8 @@ class Reducer:
             return
         if not plan or not plan.tp or not plan.tp_refresh or plan.exit_reason:
             return
-        if any(o.usage == "IMMEDIATE_REDUCE" for o in s.live()):
+        if any(o.usage == "IMMEDIATE_REDUCE"
+               or (plan.position_policy >= 8 and o.usage == "IMMEDIATE_CLOSE") for o in s.live()):
             return
         prior = [x for x in s.live() if x.origin == "TP"]
         if prior:
@@ -1477,6 +1517,41 @@ class Reducer:
         if plan.trigger_mark is None:
             plan.trigger_mark = (s.mark_ms, s.mark)
         return dict(mark_ms=s.mark_ms)
+
+    def check_mark_gap_stop(self):
+        """Only a newly received executable HL quote can advance the fallback.
+
+        Run after all same-cut facts so Mark recovery, explicit exits and depth
+        invalidation win. A burst of delayed packets cannot satisfy both clocks.
+        """
+        s, plan = self.s, self.s.plan
+        if (not plan or plan.position_policy < 8 or not s.account.qty or plan.exit_reason
+                or "Mark" not in s.gaps or not s.fresh("Book") or s.book_ms <= s.mark_ms):
+            return
+        levels = s.book.bids if plan.side > 0 else s.book.asks
+        best = next((px for px, qty in levels if qty), None)
+        if best is None or not plan.triggered(best):
+            plan.mark_gap_evidence = None
+            return
+        run = plan.mark_gap_evidence
+        if run and s.book_ms <= run["last_book_ms"]:
+            return
+        if run is None or s.book_ms - run["last_book_ms"] > s.config.stale_ms:
+            run = plan.mark_gap_evidence = dict(first_ms=s.now, first_book_ms=s.book_ms, count=0)
+        run["last_book_ms"] = s.book_ms
+        run["count"] += 1
+        span = min(s.now - run["first_ms"], s.book_ms - run["first_book_ms"])
+        if run["count"] < MARK_GAP_MIN_BOOKS or span < MARK_GAP_CONFIRM_MS:
+            return
+        # This is a stop with distinct book evidence, never a synthetic mark
+        # or liquidation. The normal guard still checks depth at IOC arrival.
+        self.record("MARK_GAP_STOP", plan_id=plan.plan_id, qty=s.account.qty, stop=plan.stop,
+                    book_ms=s.book_ms, book_age_ms=s.now - s.book_ms, best_px=best,
+                    breach_count=run["count"], breach_ms=span)
+        plan.mark_gap_evidence = None
+        plan.exit_reason = "STOP"
+        self.dirty = True
+        self.guard()
 
     def guard(self):
         s, plan = self.s, self.s.plan
@@ -1700,7 +1775,8 @@ class Reducer:
             accepted_ms=s.now,
             config_version=s.config_version,
             usage="DEFENSIVE_TRIM" if trim else s.plan.exit_reason or "EXPOSURE_CORRECTION",
-            reference_px=s.mark,
+            # A missing mark cannot serve as the fill slippage benchmark.
+            reference_px=s.mark if s.plan.position_policy < 8 or s.fresh("Mark") else ZERO,
             entry_px=s.account.entry_px,
         )
         s.orders[oid] = o
@@ -1732,6 +1808,9 @@ class Reducer:
 
     def drain(self):
         s = self.s
+        if self.mark_gap_book:
+            self.mark_gap_book = False
+            self.check_mark_gap_stop()
         while s.timers:
             time, _, owner, kind = min(s.timers.values())
             if time > s.now:

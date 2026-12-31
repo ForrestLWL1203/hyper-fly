@@ -45,7 +45,7 @@ def _fills(state):
         # the full quantity left when this authorization began executing.
         trim = order.usage == "DEFENSIVE_TRIM"
         if order.origin in ("AI", "REPLACE") or (trim and order.decision_id not in trims):
-            ordered[order.decision_id] += order.qty
+            ordered[order.decision_id] += order.original_target_qty or order.qty
             plans[order.decision_id] = order.plan_id
             if trim:
                 trims.add(order.decision_id)

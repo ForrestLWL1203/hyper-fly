@@ -36,15 +36,52 @@ def prepare(s, command, order, plan):
     order.trigger = deepcopy(trigger)
 
 
+def immediate_entry(s, o):
+    """The v7 single protected open. Child, replacement and leg orders never inherit this wait."""
+    return (
+        s.execution_version == 2 and s.config.strategy and s.plan and s.plan.position_policy >= 7
+        and s.plan.started_ms is None and not s.account.qty and s.plan.plan_id == o.plan_id
+        and o.status == "PENDING" and not o.filled and o.action == "OPEN" and o.opening
+        and o.execution == "IOC" and not o.trigger and o.complete_entry
+        and o.origin == "AI" and o.order_id == o.command_id
+    )
+
+
+def wait_for_quote(r, o):
+    """Defer the original IOC before acceptance, never resubmit or chase a fill."""
+    s = r.s
+    if not immediate_entry(s, o):
+        return False
+    # The first arrival is derived from the committed command. The only
+    # mutable state is the existing ARRIVE timer, so replay cannot reset it.
+    due = o.created_ms + s.config.order_latency_ms
+    deadline = min(o.valid_until_ms, due + QUOTE_GRACE_MS)
+    if s.now > due:
+        check(s.now < deadline, "IOC_REMAINDER")
+        check(s.book_ms > due, "STALE_BOOK")
+        return False
+    # Only a fresh, valid book can show a price miss. Any executable
+    # quantity, however small, must be taken now and only once.
+    levels = s.book.asks if o.side > 0 else s.book.bids
+    best = next((price for price, size in levels if size), None)
+    if s.gaps or (best is not None and o.side * (best - o.limit_px) <= 0):
+        return False
+    r.schedule("ARRIVE", o.order_id, deadline)
+    r.record("ENTRY_QUOTE_WAIT", order_id=o.order_id, book_ms=s.book_ms,
+             book_id=s.book.book_id, best_px=best, limit_px=o.limit_px, until_ms=deadline)
+    return True
+
+
 def _pending(s):
     if s and s.plan and s.plan.started_ms is None and not s.account.qty:
-        return next((o for o in s.live() if o.trigger and o.status == "PENDING"), None)
+        return next((o for o in s.live() if o.status == "PENDING"
+                     and (o.trigger or immediate_entry(s, o))), None)
 
 
 def in_transit_until(s):
     """Next execution check, including a bounded wait for replacement depth."""
     o = _pending(s)
-    if o is not None and o.triggered_ms is not None:
+    if o is not None and (not o.trigger or o.triggered_ms is not None):
         return s.timers["ARRIVE/" + o.order_id][0]
 
 
@@ -84,6 +121,13 @@ def on_trade(r, px):
 def on_book(r):
     s = r.s
     o = _pending(s)
+    if o and not o.trigger:
+        due = o.created_ms + s.config.order_latency_ms
+        if s.book_ms > due and due < s.now < min(o.valid_until_ms, due + QUOTE_GRACE_MS):
+            # Only a post-arrival snapshot can release the wait. Let all
+            # same-cut safety events win before the final risk check.
+            r.schedule("ARRIVE", o.order_id, s.now)
+        return
     if o and o.triggered_ms is not None and s.book_ms > o.triggered_ms:
         due = o.triggered_ms + s.config.order_latency_ms
         if due <= s.now < min(o.valid_until_ms, due + QUOTE_GRACE_MS):

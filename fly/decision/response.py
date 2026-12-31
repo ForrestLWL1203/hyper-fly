@@ -46,7 +46,16 @@ def effective_ttl_ms(item, proposal):
     return min(ttl, cap)
 
 
-def inspect_reply(item, choice, *, expired=False):
+def direct_exit(item, obj):
+    """The relaxed metadata rules never apply to a ladder, replacement or partial exit."""
+    return bool(
+        item.get("market_close") == 1 and item.get("held") and item.get("strategy")
+        and obj.get("action") == "CLOSE" and obj.get("execution") in ("IOC", "MARKET")
+        and "legs" not in obj and "replaces_order_id" not in obj
+    )
+
+
+def inspect_reply(item, choice, *, expired=False, exit_defaults=None):
     """Reject truncation even if its prefix looks valid. No fallback decision."""
     if expired:
         return "STALE", None
@@ -69,6 +78,11 @@ def inspect_reply(item, choice, *, expired=False):
         and item.get("single_entry") and item.get("held") is False and item.get("entry_trigger") == 1
     ):
         return "NOT_ALLOWED", None
+    immediate = direct_exit(item, obj)
+    if immediate and "plan_state" not in obj:
+        obj["plan_state"] = "unknown"
+        if exit_defaults is not None:
+            exit_defaults.append("plan_state")
     if item.get("held") and obj.get("plan_state") not in ("valid", "invalid", "unknown"):
         return "MISSING_PLAN_STATE", None
     idle = item.get("idle_wait") if action == "WAIT" and not item.get("held") else None
@@ -83,7 +97,11 @@ def inspect_reply(item, choice, *, expired=False):
     if type(delay) is not int or not timer.get("min_minutes", 3) <= delay <= timer.get(
         "max_minutes", 15
     ):
-        return "INVALID_NEXT_MIN", None
+        if not immediate or type(delay) is not int or "default_minutes" not in timer:
+            return "INVALID_NEXT_MIN", None
+        obj["next_min"] = timer["default_minutes"]
+        if exit_defaults is not None:
+            exit_defaults.append("next_min")
     required = ["why"]
     if action == "WAIT":
         required.append("review")
@@ -103,6 +121,9 @@ def inspect_reply(item, choice, *, expired=False):
             return "NOT_ALLOWED", None
         if not isinstance(obj.get("stop_mark_px"), str):
             return "MISSING_STOP", None
+    if immediate and obj["execution"] == "MARKET":
+        # No implicit price or size authorization. wire.decode checks the exact field set.
+        return "CANDIDATE", obj
     if action in ("OPEN", "ADD", "REDUCE", "CLOSE"):
         if action == "OPEN" and (
             obj.get("direction") not in ("LONG", "SHORT") or not isinstance(obj.get("plan"), dict)

@@ -8,7 +8,7 @@ from .precision import CONTEXT, ZERO, decimal, lot, positive
 from .strategies import STRATEGIES
 
 # Commands retain their admission and matching semantics during journal replay.
-CURRENT_POSITION_POLICY = 6
+CURRENT_POSITION_POLICY = 8
 MODEL_REQUEST_BYTES = 256 * 1024
 # Keep half the model envelope for facts/history and allow 512 bytes per
 # uncompressed working order, including its references and pending receipt.

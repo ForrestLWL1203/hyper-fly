@@ -619,6 +619,8 @@ def _changes(state, records, refs):
             text = f"{ref} 申请撤单({reason})"
         elif kind == "CLOSE_RESIZED":
             text = f"{ref} 抵达时按余仓调整全平量{_n(row['requested'])}→{_n(row['qty'])}"
+        elif kind == "TARGET_RESIZED":
+            text = f"{ref} {_use(state.orders[oid])}按余仓缩量，余挂{_n(row['remaining'])}BTC"
         elif kind == "REJECTED":
             text = f"{_ACTION.get(row.get('action'), '委托')}被拒({reason})"
             if code == "ADVERSE_PACE" and "available" in row:
@@ -640,6 +642,9 @@ def _changes(state, records, refs):
             )
         elif kind in _TRIGGERS:
             text = f"{_TRIGGERS[kind]} 标记{_n(row['mark'])} 止损{_n(row['stop'])} 净仓{_n(row['qty'])}"
+        elif kind == "MARK_GAP_STOP":
+            text = (f"标记价缺失，HL盘口持续越过止损{_n(row['stop'])}，"
+                    f"按可成交侧{_n(row['best_px'])}触发保护退出")
         elif kind == "ROUND_CLOSED":
             reported.clear()
             text = f"回合已结束({_ACTION.get(code, '未知')}) 净{_n(row['net'])} USD"
@@ -761,20 +766,29 @@ def _exit_lines(state, trial, item, floating):
     return result
 
 
+def _first_size(state, levels):
+    """Shared by size and IOC previews under the decision decimal context."""
+    price = next((px for px, size in levels if size > ZERO), None)
+    if price is None:
+        return None, ZERO
+    cfg = state.config
+    cap = state.account.cash * min(cfg.first_multiple, cfg.contract_leverage)
+    step = lot(cfg.sz_decimals)
+    qty = (cap // (price * (1 + _ENTRY_PRICE_ROOM) * step)) * step
+    return price, qty
+
+
 def first_size_hint(state):
     """Size at a higher notional price on either side, including improved short fills."""
     cfg = state.config
     with localcontext(CONTEXT):
         cash = state.account.cash
-        cap = cash * min(cfg.first_multiple, cfg.contract_leverage)
-        step = lot(cfg.sz_decimals)
         examples = []
 
         def quote(side, levels):
-            price = next((px for px, size in levels if size > ZERO), None)
+            price, qty = _first_size(state, levels)
             if price is None:
                 return f"{side}缺报价"
-            qty = (cap // (price * (1 + _ENTRY_PRICE_ROOM) * step)) * step
             if qty * price < cfg.min_notional:
                 return f"{side}预留后不足最小名义额"
             notional = qty * price
@@ -787,10 +801,19 @@ def first_size_hint(state):
         text = (
             f"首仓qty参考(按报价上浮{_n(_ENTRY_PRICE_ROOM * 100)}%留量) "
             f"{quote('多', state.book.asks)} {quote('空', state.book.bids)}。"
-            "可少开，勿再乘杠杆。限价、补单或预计成交价超出预留须缩量，另核止损预算含费用及滑点"
+            "勿再乘杠杆。限价、补单或预计成交价超出预留须缩量，另核止损预算含费用及滑点"
         )
         if examples:
             text += "。假设按上述报价及数量一次吃入(含开仓费、不计滑点)，强平标记价≈" + "/".join(examples)
+        if examples and cfg.strategy == "aggressive" and state.fresh("Mark"):
+            # The model chooses the stop. Express costs per BTC without
+            # anchoring that choice to a fixed stop width or position size.
+            fees = state.mark * 2 * cfg.taker_rate
+            stress = state.mark * cfg.stress_bps / 10000
+            text += (
+                f"。按现标记粗估每BTC双吃费{_n(fees, 2)}、止损另计压力滑点{_n(stress, 2)}USD。"
+                "风险可开量≈扣预留后预算÷(止损价差+双吃费+压力滑点)，按实际价复算并向下取整至步长"
+            )
         return text
 
 

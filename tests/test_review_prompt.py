@@ -108,6 +108,36 @@ def body(result):
 
 
 class ReviewPromptTests(unittest.TestCase):
+    def test_active_experiment_is_a_reference_not_a_quota_or_a_style_override(self):
+        for strategy in ("aggressive", "conservative"):
+            trader = Texts.read(trader=strategy, saved_style="已积累的经验。")
+            self.assertEqual(trader.style, "已积累的经验。")
+            for system in (trader.system, prompt.template(strategy)):
+                for term in ("7天净增20%", "30天净增60%", "无日配额", "无最低仓位", "目标净利、压力止损损失"):
+                    self.assertEqual(term in system, strategy == "aggressive")
+            self.assertIn("首次触及或跌穿不证明守住", trader.system)
+            self.assertIn("最差获准入场价", trader.system)
+
+    def test_horizon_summary_tracks_intent_after_costs_and_excludes_incomplete_rounds(self):
+        def planned(i, net, minutes, **extra):
+            return case(i, net, fees_usd="0.31", entry_context=dict(horizon_min=minutes), **extra)
+
+        data = brief(
+            planned(1, "20", 15), planned(2, "-12", 20), planned(3, "-19", 120, held_ms=3000),
+            planned(4, "1", 30), case(5, "4"), planned(6, "200", 15, closed_ms=None),
+            planned(7, "150", 15, cross_window=True), planned(8, "-99", 20, uncertain=True),
+            planned(9, "120", 20, seeded=True),
+        )
+        self.assertNotIn("by_horizon", body(prompt.render(data | dict(strategy="conservative"))))
+        data["strategy"] = "aggressive"
+        groups = body(prompt.render(data))["by_horizon"]
+        self.assertEqual(groups["≤20m"], dict(n=2, wins=1, fees_usd="0.62", mean_net_usd="4.000000"))
+        self.assertEqual(groups["≥1h"]["mean_net_usd"], "-19.000000")
+        self.assertEqual(groups["21–59m"]["n"], 1)
+        self.assertIsNone(groups["未知"]["fees_usd"])
+        data["stats"]["missing_funding_rounds"] = 1
+        self.assertNotIn("by_horizon", body(prompt.render(data)))
+
     def test_review_distinguishes_trend_timing_and_immediate_risk_across_styles(self):
         for strategy in (None, "aggressive", "conservative"):
             with self.subTest(strategy=strategy):

@@ -19,10 +19,12 @@ from fly.wake import WakePolicy
 from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
 from .entry_memory import comparison_line
+from .entry_quotes import entry_quote_hint
 from .add_preview import preview
 from .field_issue import describe
 from .ledger import _ACTION, _REASONS, can_cancel, first_size_hint, order_refs, project
 from .market import market_lines
+from .missed_entry import missed_entry_line
 from .news import _TOPIC, news_lines
 from .prompt import MAX_ROOT_BYTES
 from .ranges import capability
@@ -370,9 +372,14 @@ def freeze(
             focus = "manage" if managing else "entry"
             if not managing and "OPEN" in view["actions"]:
                 view["lines"].append(first_size_hint(state))
+                if hint := entry_quote_hint(state, market):
+                    view["lines"].append(hint)
+        idle = focus == "entry" and idle_account(state)
+        if idle and "OPEN" in view["actions"] and opening and request:
+            if missed := missed_entry_line(state, opening, request):
+                view["lines"].append(missed)
         if not owner or not opening or opening["plan_id"] != owner:
             opening = None
-        idle = focus == "entry" and idle_account(state)
         hits = [e for e in (request or {}).get("observations", ()) if e["reason"] == "watch"] if idle else []
         data = {
             "schema": SCHEMA,

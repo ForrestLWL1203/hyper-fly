@@ -40,6 +40,12 @@ def template(strategy=None):
         return system
     check(strategy in STRATEGIES, "INVALID_REVIEW_STRATEGY")
     identity = (ROOT / "prompts/btc" / f"{strategy}.md").read_text(encoding="utf-8").strip()
+    if strategy == "aggressive":
+        system += (
+            "\nequity_pct_initial是最近7/30个已结束UTC日账本权益增量占初始本金的百分比，含浮盈亏，不含模型费，缺失不估。"
+            "by_horizon按计划时长列本窗完整回合数、胜数、每单平均净额和手续费，净额已扣交易费。"
+            "低频且均净低，分查机会识别、追价、仓位、未成、过早退出与磨损。勿外推短窗、按目标倒推单量或把挑战数字写进准则。"
+        )
     return (
         system + "\n交易员的固定目标如下。仅优化符合目标的方法，guidance不写身份、风格名称或硬参数。"
         "PROTECT仅收紧保护。首仓一笔，之后增仓用ADD或MANAGE。MANAGE可组合分档、撤换、收紧止损及一次防御减仓，uses的filled_btc为双边合计成交量。"
@@ -49,6 +55,7 @@ def template(strategy=None):
         "rejected按决策计，order_limits按受理后受限撤余量的委托计，adverse为决策时逆势额度。"
         "range_cases按决策及用途分组，成交只计该组实成量含改价余量，TP与入场分计，勿与uses相加。未激活、未决、拒绝和撤换中断不计胜负。"
         "仅据反复可比案例调整区间、档数或时机。不得改拆单算法，只有执行异常或证据不足时KEEP。"
+        "首单申请planned_btc与实成entry_btc分开。first_used_pct为实成名义额占首仓上限%，stress_used_pct为含费压力止损占回合预算%。低占比查原因，勿把部分成交当主动缩量。"
         "上限不是目标。核对分档间距、实际均价、费用和止损风险。仅有新证据才考虑恢复仓位，避免机械补仓或放宽风控。\n" + identity
     )
 
@@ -303,6 +310,37 @@ def _per_round(stats):
         )
 
 
+def _by_horizon(brief):
+    """Classify by intention, so an early stop doesn't become a short-term strategy."""
+    if brief["stats"].get("missing_funding_rounds"):
+        return {}
+    groups = {}
+    with localcontext(CONTEXT):
+        for row in brief["rounds"]:
+            if (row.get("seeded") or row.get("uncertain") or row.get("cross_window")
+                    or row["closed_ms"] is None or row["net_usd"] is None):
+                continue
+            minutes = (row.get("entry_context") or {}).get("horizon_min")
+            if not minutes:
+                key = "未知"
+            elif minutes <= 20:
+                key = "≤20m"
+            else:
+                key = "21–59m" if minutes < 60 else "≥1h"
+            bucket = groups.setdefault(key, dict(n=0, wins=0, net=Decimal(0), fees_usd=Decimal(0)))
+            net = Decimal(row["net_usd"])
+            bucket["n"] += 1
+            bucket["wins"] += int(net > 0)
+            bucket["net"] += net
+            if bucket["fees_usd"] is not None:
+                bucket["fees_usd"] = (
+                    bucket["fees_usd"] + Decimal(row["fees_usd"]) if row.get("fees_usd") is not None else None
+                )
+        for bucket in groups.values():
+            bucket["mean_net_usd"] = round(bucket.pop("net") / bucket["n"], 6)
+    return groups
+
+
 def render(brief, previous=None, *, count=None):
     """Keep all totals and one validated prior summary. Refuse an oversized base."""
     strategy = brief.get("strategy")
@@ -356,6 +394,8 @@ def render(brief, previous=None, *, count=None):
         )
     if "opportunities" in brief:
         data["opportunities"] = brief["opportunities"]
+    if strategy == "aggressive" and (groups := _by_horizon(brief)):
+        data["by_horizon"] = groups
     if data["previous"] and data["previous"].get("guidance") == data["current_style"]:
         # The prompt already includes the complete current version.
         data["previous"].pop("guidance", None)
@@ -391,6 +431,11 @@ def render(brief, previous=None, *, count=None):
     roots = [data["current_style"], (data["previous"] or {}).get("guidance")]
     allowance = sum(len(s.encode("utf-8")) for s in roots if s)
     evidence_space = 1200 if "opportunities" in data else 0
+    # In byte-estimate mode the fixed identity must not crowd out the
+    # two contrasting cases. The provider ceiling still applies.
+    if strategy and count is None:
+        evidence_space += max(0, len(system.encode("utf-8")) - 5800)
+        evidence_space += len(canonical(data.get("by_horizon", {})).encode("utf-8"))
     # Preserve the two contrast rounds' entry facts before falling back to
     # just outcome and side. No extra allowance for empty or legacy rounds.
     evidence_space += 512 * min(2, sum(bool(r.get("entry_context")) for r in brief["rounds"]))

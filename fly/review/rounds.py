@@ -9,6 +9,24 @@ from fly.state import State
 from .opportunities import INTRADAY_LINES
 
 
+def _entry_use(order, fills, terms):
+    """Charge only the actual opening fills against the initial risk budget."""
+    cap = terms["start_equity"] * terms["first_multiple"]
+    stop = order.entry_stop * (1 - order.side * terms["stress_bps"] / 10000)
+    notional = ZERO
+    # Same stress convention as risk.assess. Rebates do not create room.
+    used = terms["funding_reserve"]
+    for f in fills:
+        notional += f["px"] * f["qty"]
+        downside = max(ZERO, order.side * (f["px"] - stop))
+        used += max(ZERO, f["fee"]) + f["qty"] * (downside + stop * terms["taker_rate"])
+    return dict(
+        first_cap_usd=cap,
+        first_used_pct=round(100 * notional / cap, 2),
+        stress_used_pct=round(100 * used / order.entry_risk, 2),
+    )
+
+
 def _entry(orders, trades, openings):
     order = orders[0] if orders else None
     if not order or order.origin not in ("AI", "REPLACE") or order.action != "OPEN":
@@ -29,12 +47,15 @@ def _entry(orders, trades, openings):
             first = [f for o, f in zip(orders, trades, strict=True)
                      if o.action == "OPEN" and o.intent_id == order.intent_id]
             context.update(
+                planned_btc=order.qty,
                 entry_btc=sum((f["qty"] for f in first), ZERO),
                 gross_to_stop_usd=sum(
                     (max(ZERO, order.side * (f["px"] - order.entry_stop)) * f["qty"] for f in first), ZERO
                 ),
                 cap_usd=order.entry_risk,
             )
+            if terms := result.get("entry_terms"):
+                context.update(_entry_use(order, first, terms))
     for line in result.get("market", ()):
         if line.startswith("持有波幅USD "):
             context.setdefault("volatility", line)

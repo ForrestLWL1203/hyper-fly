@@ -25,6 +25,7 @@ from fly.replay import load_json
 from fly.wake.scheduler import idle_account
 from . import continuation, performance, recovery, totals
 from .accounting import billing_fields
+from .revalidation import Revalidation
 from .risk_settings import risk_change
 
 
@@ -70,12 +71,6 @@ class _Group:
 
     def append(self, source, kind, payload, stamp=None):
         self.facts.append((source, kind, payload, stamp))
-
-
-def _invalidation(d, state, records, batch):
-    if d.command["account_version"] != state.version:
-        return "STALE_REQUEST"
-    return d.observe_gap(state, records, batch)
 
 
 class LiveSession(Session):
@@ -207,6 +202,7 @@ class LiveSession(Session):
         self.deferred = False
         self._resume_reason = "RECOVERY"
         self._quote_wake = None
+        self._recheck = None
         self.closing = self.failed = False
         self.paused_until = 0
         self._now = start_ms
@@ -514,6 +510,7 @@ class LiveSession(Session):
             if self.pending:
                 self.recorder.gate.discard(self.pending.ticket)
                 self.pending = None
+                self._recheck = None
                 self.orphan = cp["in_flight"]
             hl_lot = self.market.venues["hl"].trade_lot
             self.market = self.feed.market = Market(self.market.policy)
@@ -777,12 +774,15 @@ class LiveSession(Session):
             if self.pending:
                 d = self.pending
                 if not d.reason and d.outcome != "SUBMITTED":
-                    d.reason = _invalidation(d, state, records, batch)
+                    d.reason = self._recheck.observe(d, before, state, records, batch)
                     if not d.reason and d.market_gap and d.book_wait_until is not None:
                         d.reason = "MARKET_GAP"
                 if d.reason or d.outcome == "SUBMITTED":
                     self._finish(records, group.conditions)
             self._exit_evidence(before, state, group.facts, records)
+            if self._retire_exit_retry(state, external) and self._resume_reason == "RETRY":
+                self.deferred = False
+                self._resume_reason = "RECOVERY"
             if self._change and not self.stopping:
                 self._apply_change(now)
                 external.append(dict(reason="HANDOVER", at_ms=now))
@@ -822,6 +822,13 @@ class LiveSession(Session):
                 state, records, group.hits, conditions=group.conditions, external=external,
                 market=self.market,
             )
+            if request and self.pending and self._recheck.absorbs(request):
+                # The new passive fill can only narrow the outstanding
+                # ticket to a full exit. Preserve its evidence for the
+                # follow-up if the pending answer cannot do that.
+                self._remember(request)
+                self.log.update(deferred=request, deferred_reason="EXIT_REVALIDATION")
+                request = None
             if self._quote_wake is not None and (request or can_resume):
                 delayed, self._quote_wake = self._quote_wake, None
                 if request:
@@ -878,21 +885,46 @@ class LiveSession(Session):
                 observed, records, group.hits, conditions=group.conditions, external=external,
                 market=self.market,
             )
-            d.reason = "STALE_REQUEST" if newer else _invalidation(d, observed, records, batch)
+            scope = self._recheck
+            d.reason = scope.observe(d, self.state, observed, records, batch)
+            if newer and not scope.absorbs(newer):
+                d.reason = "STALE_REQUEST"
             if d.reason:
                 return
+            if scope.causes:
+                if scope.exit_only:
+                    plan = observed.plan
+                    if (plan.exit_book_after_ms is not None or observed.gaps
+                            or not self._ready(now)):
+                        if d.book_wait_until is None:
+                            d.book_wait_until = min(now + _NEXT_BOOK_MS, d.deadline)
+                        if now < d.book_wait_until:
+                            return
+                        d.reason = "MARKET_GAP" if observed.gaps else "STALE_EXECUTION"
+                        return
+                if observed.version != self.state.version:
+                    # Commands at this millisecond would run before timer
+                    # effects and the ledger version increment. Commit the
+                    # fills first, never forge a lower expected version.
+                    d.book_wait_until = now + 1
+                    return
             # Peek only to decide whether to await a replacement quote. The
             # one-shot gate still validates the original response on admission.
-            if idle_account(observed) and (d.market_gap or self.market.venues["hl"].book_used):
+            idle = idle_account(observed)
+            protocol = d.ticket.frame.facts["protocol"]
+            used = self.market.venues["hl"].book_used
+            if (idle and (d.market_gap or used)) or (used and protocol.get("market_close")):
                 try:
                     proposal = load_json(d.fixture["choice"]["message"]["content"])
                 except (KeyError, TypeError, ValueError, RecursionError):
                     proposal = None
-                if isinstance(proposal, dict) and proposal.get("action") == "OPEN":
+                if isinstance(proposal, dict) and (
+                        (idle and proposal.get("action") == "OPEN")
+                        or (proposal.get("action") == "CLOSE" and proposal.get("execution") == "MARKET")):
                     if d.market_gap:
                         d.reason = "MARKET_GAP"
                         return
-                    ttl = effective_ttl_ms(d.ticket.frame.facts["protocol"], proposal)
+                    ttl = effective_ttl_ms(protocol, proposal)
                     hl = self.market.venues["hl"]
                     if (d.book_wait_until is None and type(ttl) is int
                             and "Book" not in observed.gaps and hl.fresh("book", now)
@@ -905,7 +937,8 @@ class LiveSession(Session):
                         if until > now:
                             d.book_wait_until = until
                             return
-            d.receive(self.recorder.gate, observed, self.market.snapshot(now), superseded=False)
+            d.receive(self.recorder.gate, observed, self.market.snapshot(now), superseded=False,
+                      exit_only=scope.exit_only, idle_wait_only=scope.idle_wait_only)
             self._check_increase(d, records)
             if not d.reason:
                 if d.market_gap and d.command["action"] != "WAIT":
@@ -919,6 +952,9 @@ class LiveSession(Session):
                     return
                 if admission >= d.command["valid_until_ms"]:
                     d.reason = "EXPIRED"
+                    return
+                if scope.causes and not self._ready(admission):
+                    d.reason = "STALE_EXECUTION"
                     return
                 action = d.command["action"]
                 if increases(d.command, observed) and not self._ready(admission):
@@ -937,6 +973,8 @@ class LiveSession(Session):
                 if (action in ("CLOSE", "REDUCE") or d.command.get("replace") or d.command.get("reduce")) and admission - observed.book_ms > self.feed.stale_ms:
                     d.reason = "STALE_EXECUTION"
                     return
+                if scope.causes:
+                    scope.audit(observed)
                 seq = batch[-1].seq + 1
                 batch.append(Event(f"response:{seq}", seq, now, "Command", d.command))
                 d.outcome = "SUBMITTED"
@@ -1019,6 +1057,7 @@ class LiveSession(Session):
         blank = dict(action="REPLY", command_id=None, valid_until_ms=None)
         d = _Decision(now, now + self.recorder.timeout_ms, blank, 0, [], False, {}, fixture={})
         d.bind(self.state, self.feed.cursor, ticket, market=self.market)
+        self._recheck = Revalidation(ticket)
         self.pending = d
 
     def _account(self, d, now, cid):
@@ -1032,6 +1071,18 @@ class LiveSession(Session):
         if self.worker.busy:
             self._cancel = d.command["command_id"]
         super()._finish(records, conditions)
+        scope, self._recheck = self._recheck, None
+        if scope.binding:
+            # Decision log only. This audit data is not part of the
+            # model's prior notes or the next prompt.
+            key = "exit_rebind" if scope.exit_only else "idle_rebind"
+            self.log["result"]["notes"][key] = scope.binding
+            if scope.exit_only and d.outcome == "ACCEPTED":
+                # The bound quantity includes this burst. A scheduled receipt
+                # review must not race an approved IOC during its latency.
+                # An incomplete IOC still has independent execution feedback.
+                if receipt := self.scheduler.orders.take_reduction(self.state, waking=True):
+                    self.log["exit_receipt"] = receipt
         if self.model != "mock" or self.supervised_model:
             # A completed response proves connectivity even if the decision
             # failed validation. Superseded work says nothing about recovery.

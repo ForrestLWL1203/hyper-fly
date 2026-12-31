@@ -83,6 +83,15 @@ class RangeReviewTests(TestCase):
         self.assertEqual((tp["orders"], tp["submitted_levels"], tp["filled_levels"]), (3, 2, 1))
         self.assertEqual((tp["status"], tp["filled_btc"]), ("PARTIAL", D("0.005")))
 
+    def test_target_clipped_after_partial_close_keeps_original_review_quantity(self):
+        row = decision("d", spec("REDUCE"))
+        self.fill(self.order("a", "d"))
+        self.fill(self.order("b", "d", qty="0.003", original_target_qty=D("0.005")), "0.003")
+        case, = summarize(self.state, [row])
+        self.assertEqual((case["submitted_btc"], case["filled_btc"]), (D("0.01"), D("0.008")))
+        _, examples = adoption(self.state, [row], [], "s", start=10)
+        self.assertEqual(examples[0]["status"], "PARTIAL")
+
     def test_repriced_and_expiry_children_do_not_create_new_levels(self):
         prior = self.order("a", "p", action="OPEN")
         self.fill(prior, "0.001")

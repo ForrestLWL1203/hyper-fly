@@ -9,10 +9,13 @@ from fly.execution_plan import increases, pending_change, restore_room, retired
 from fly.margin import max_leverage
 from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, supports_policy, validate_command
 from fly.precision import CONTEXT, ZERO, decimal
+from fly.protection import exit_price
 from fly.wake.scheduler import idle_account
+from .field_issue import ExitCorrection
 from .ledger import can_cancel
 from .legs import validate_stop, validate_trade
 from .ranges import bind_ranges, offered
+from .response import direct_exit
 from .wire import ENTRY_NOTES, decode
 
 if TYPE_CHECKING:
@@ -147,6 +150,12 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
                     old["leverage"] = int(previous)
             replacements[refs[oid]] = old
     management = {}
+    if cfg.strategy and CURRENT_POSITION_POLICY >= 8 and (not plan or plan.single_entry):
+        management["slippage_pct"] = format(cfg.exit_slippage_bps / 100, "f")
+        if not plan or plan.position_policy >= 8:
+            management["book_stop"] = True
+        if pos and "CLOSE" in actions:
+            management["market_close"] = 1
     if cfg.strategy and CURRENT_POSITION_POLICY >= 5 and "OPEN" in actions:
         # The engine locks the round budget at admission. Keep archived
         # snapshots on the wire format that required a model-supplied amount.
@@ -275,22 +284,38 @@ def _trade(cmd, source, f, now):
     )
 
 
-def _bind(ticket, choice, state, market):
+def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=False):
     f = ticket.frame.facts
     p = f["protocol"]
     now = state.now
     check(not ticket.blocked, "INPUT_LIMIT")
     check("command/" + ticket.command_id not in state.identities, "ALREADY_PROCESSED")
     check(f["now"] <= now < p["deadline_ms"], "REPLY_TIMEOUT")
+    recheck = exit_only or idle_wait_only
+    original = decimal(p["position"])
     check(
         state.execution_version == 2
-        and state.version == f["account_version"]
+        and (state.version >= f["account_version"] if recheck else state.version == f["account_version"])
         and state.config_version == f["config_version"]
         and state.config.strategy == p.get("strategy")
         and (state.plan.plan_id if state.plan else None) == f["plan_id"]
-        and state.account.qty == decimal(p["position"]),
+        and (state.account.qty * original > ZERO if exit_only else state.account.qty == original),
         "STALE_DECISION",
     )
+    if recheck:
+        # Only the session can attest to the *intervening* events. The gate
+        # independently verifies everything visible at these two endpoints.
+        check(supports_policy(p, 8) and not (exit_only and idle_wait_only)
+              and not (state.frozen or state.receipts or state.gaps)
+              and aligned(state, market, after=f["cut"]["market"]), "STALE_REQUEST")
+        if exit_only:
+            plan = state.plan
+            check(plan and not (plan.exit_reason or plan.adjustment or plan.trim_pending)
+                  and (state.mode == "RUNNING" or state.manage_paused)
+                  and not any(o.usage in ("IMMEDIATE_CLOSE", "IMMEDIATE_REDUCE")
+                              for o in state.live()), "STALE_REQUEST")
+        else:
+            check(idle_account(state), "STALE_REQUEST")
     item = dict(
         id=ticket.snapshot_id[:12],
         actions=f["ledger"]["actions"],
@@ -304,6 +329,7 @@ def _bind(ticket, choice, state, market):
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
         position_targets=p.get("position_targets"),
+        market_close=p.get("market_close"),
         program_budget=p.get("program_budget"),
         max_leverage=p.get("max_leverage") if supports_policy(p, 6) else None,
         single_entry=supports_policy(p, 3),
@@ -313,6 +339,11 @@ def _bind(ticket, choice, state, market):
     )
     data = decode(choice, item)
     action = data["action"]
+    immediate = direct_exit(item, data)
+    if exit_only:
+        check(immediate, "STALE_REQUEST")
+    if idle_wait_only:
+        check(action == "WAIT", "STALE_REQUEST")
     expiry = (
         p["deadline_ms"]
         if action == "WAIT"
@@ -325,6 +356,8 @@ def _bind(ticket, choice, state, market):
     minutes = data.pop("next_min")
     integer(now + minutes * 60_000)
     notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
+    if "exit_defaults" in data:
+        notes["exit_defaults"] = data.pop("exit_defaults")
     if "watch_skipped" in data:
         notes["watch_skipped"] = data.pop("watch_skipped")
     if ranges:
@@ -339,7 +372,7 @@ def _bind(ticket, choice, state, market):
         command_id=ticket.command_id,
         decision_id=ticket.command_id,
         snapshot_id=ticket.snapshot_id,
-        account_version=f["account_version"],
+        account_version=state.version,
         config_version=f["config_version"],
         action=action,
         valid_until_ms=expiry,
@@ -405,7 +438,30 @@ def _bind(ticket, choice, state, market):
         if "trigger" in data:
             _check_start(state, market, data["trigger"])
             integer(now + data["trigger"]["ttl_ms"] + p["order_latency_ms"])
-        _trade(cmd, data, f, now)
+        if immediate:
+            qty = format(abs(state.account.qty), "f")
+            if data["execution"] == "MARKET":
+                # An explicit instruction to take existing depth once. Never
+                # infer market authorization from a missing or outdated limit.
+                check(aligned(state, market, after=f["cut"]["market"]), "STALE_EXECUTION")
+                price = exit_price(state)
+                check(price is not None, "STALE_EXECUTION")
+                data.update(execution="IOC", qty=qty, limit_px=format(price, "f"))
+                notes["market_close"] = True
+            elif exit_only:
+                # Only an exact full size from the original snapshot can
+                # follow intervening fills. Otherwise preserve the literal
+                # size and require an exact match at admission, never round.
+                if decimal(data["qty"]) == abs(original):
+                    data["qty"] = qty
+            if exit_only:
+                f = dict(f, protocol=dict(p, position=format(state.account.qty, "f")))
+        try:
+            _trade(cmd, data, f, now)
+        except ValueError as exc:
+            if immediate and str(exc) in ("CLOSE_SIZE", "PRICE_PRECISION", "SIZE_PRECISION"):
+                raise ExitCorrection(str(exc)) from None
+            raise
         if p.get("strategy") and action in ("OPEN", "ADD"):
             validate_stop(cmd, state)
     return Decision(cmd, notes, watch, minutes, review)
@@ -434,13 +490,16 @@ class Gate:
         if ticket is self._active:
             self._active = None
 
-    def receive(self, ticket, choice, *, state, market, superseded=False):
+    def receive(self, ticket, choice, *, state, market, superseded=False,
+                exit_only=False, idle_wait_only=False):
         check(ticket is not None and ticket is self._active, "STALE_REQUEST")
         self._active = None
         check(not superseded, "STALE_REQUEST")
         try:
             with localcontext(CONTEXT):
-                return _bind(ticket, choice, state, market)
+                return _bind(ticket, choice, state, market, exit_only=exit_only, idle_wait_only=idle_wait_only)
+        except ExitCorrection:
+            raise
         except ValueError as exc:
             # Schema validators can append untrusted field names. Never reflect them.
             code = str(exc).partition(":")[0]

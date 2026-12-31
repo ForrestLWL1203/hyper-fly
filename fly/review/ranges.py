@@ -106,7 +106,7 @@ def summarize_ranges(state, rows, rounds, *, start, aborted, tp_failures, expiry
                 errors=dict(errors),
                 orders=len(original),
                 submitted_levels=len({by_id[o.order_id][1] for o in original}),
-                submitted_btc=sum((o.qty for o in original), ZERO),
+                submitted_btc=sum((o.original_target_qty or o.qty for o in original), ZERO),
                 working_btc=sum((o.remaining for o in orders if o.active), ZERO),
                 pending_btc=sum((o.remaining for o in orders if o.status == "PENDING"), ZERO),
                 canceling_btc=sum((o.remaining for o in orders if o.status == "CANCEL_PENDING"), ZERO),

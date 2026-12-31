@@ -27,6 +27,7 @@ _FIELDS = frozenset(
     attempt retry_ms next_ms deadline_ms snapshot_ms response_ms delay_ms next_min qty filled
     prior_stop protection_version protected_profit_usd risk_usd adverse_adds
     mark_ms trigger_mark_ms trigger_mark book_ms book_age_ms best_px deviation_bps uncertain_quote
+    breach_count breach_ms
     canceled fee px mark stop realized first_fill_px side maximum actual input_tokens output_tokens
     reasoning_tokens cache_hit_tokens body_tokens in_flight market news active level_count skipped
     elapsed_ms usage_kind amount uncertain net line written errno sqlite_errorcode free_mb paper_mb
@@ -37,6 +38,7 @@ _WARN = frozenset(
     """
     CONFLICT GAP BAD_BOOK OUT_OF_ORDER QUEUE_UNCERTAIN RECONCILING EXPIRY_SKIPPED TP_UNAVAILABLE
     TP_PENDING ENTRY_INVALIDATED STOP_TRIGGERED LIQUIDATION_TRIGGERED PROTECTION RESUME_BLOCKED
+    MARK_GAP_PROTECTION MARK_GAP_STOP
     PROTECTION_LOST REJECTED AUTH_REVOKED EXIT_PENDING LIQUIDATION_UNRESOLVED
 """.split()
 )

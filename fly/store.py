@@ -72,6 +72,8 @@ def _encode(value):
             del data["reduce_floor"]
         if cls is Order and value.venue_revision is None:
             del data["venue_revision"]
+        if cls is Order and value.original_target_qty is None:
+            del data["original_target_qty"]
         if cls is Order and not value.complete_entry:
             del data["complete_entry"]
         if cls is Order and value.trigger is None and not value.trigger_step and value.triggered_ms is None:
@@ -82,6 +84,8 @@ def _encode(value):
             del data["increase_cut_ms"]
         if cls is Plan and value.exit_book_after_ms is None:
             del data["exit_book_after_ms"]
+        if cls is Plan and value.mark_gap_evidence is None:
+            del data["mark_gap_evidence"]
         if cls is Plan:
             for field in ("adjustment", "ladder", "restored", "trim", "position_policy"):
                 if not getattr(value, field):
@@ -126,6 +130,8 @@ def _decode(value):
             data = dict(data, reduce_floor=None)
         if cls is Order and "venue_revision" not in data:
             data = dict(data, venue_revision=None)
+        if cls is Order and "original_target_qty" not in data:
+            data = dict(data, original_target_qty=None)
         if cls is Order and "complete_entry" not in data:
             data = dict(data, complete_entry=False)
         if cls is Order and not {"trigger", "trigger_step", "triggered_ms"}.intersection(data):
@@ -135,7 +141,7 @@ def _decode(value):
         if cls is Plan:
             data = {"ladder": None, "adjustment": None, "restored": ["decimal", "0"],
                     "trim": None, "position_policy": 0, "increase_cut_ms": None,
-                    "exit_book_after_ms": None, **data}
+                    "exit_book_after_ms": None, "mark_gap_evidence": None, **data}
         names = {f.name for f in fields(cls)}
         extensions = _EXTENSIONS.get(Config if cls is JournalConfig else cls, set())
         if set(data) == names or set(data) == names - extensions:

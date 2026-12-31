@@ -323,6 +323,7 @@ def summary(state: State, records: Iterable[dict]) -> dict:
                 plan.pop("trim")
             plan.pop("position_policy")
             plan.pop("increase_cut_ms")
+            plan.pop("mark_gap_evidence")
             if cfg.strategy:
                 plan.pop("stop_distance_usd")
                 plan["adverse_intents"] = sorted(plan["adverse_intents"])

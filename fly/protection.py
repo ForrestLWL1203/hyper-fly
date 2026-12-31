@@ -18,11 +18,12 @@ def trim_ready(state):
     )
 
 
-def protection_request(state, *, trim=False):
-    account, cfg = state.account, state.config
-    if not account.qty or not state.fresh("Book"):
+def exit_price(state):
+    """Bound one reduction against the original best on this fresh paper book."""
+    cfg = state.config
+    if not state.account.qty or not state.fresh("Book"):
         return None
-    side = -1 if account.qty > 0 else 1
+    side = -1 if state.account.qty > 0 else 1
     levels = state.book.asks if side > 0 else state.book.bids
     best = next((p for p, q in levels if q), None)
     if best is None:
@@ -35,6 +36,15 @@ def protection_request(state, *, trim=False):
     )
     if state.execution_version == 2 and side * (best - px) > 0:
         return None
+    return px
+
+
+def protection_request(state, *, trim=False):
+    px = exit_price(state)
+    if px is None:
+        return None
+    account, cfg = state.account, state.config
+    side = -1 if account.qty > 0 else 1
     qty = abs(account.qty)
     if trim:
         if not trim_ready(state):

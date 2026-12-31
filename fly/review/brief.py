@@ -20,6 +20,7 @@ from .ranges import summarize_ranges
 from .rounds import summarize_rounds
 
 HOUR = 3_600_000
+DAY = 24 * HOUR
 BEIJING = 8 * HOUR
 _ORDER_LIMITS = frozenset(
     "ADVERSE_LIMIT ADVERSE_PACE ADD_LIMIT ADD_NOT_ALLOWED ADD_PATH_CHANGED EXPOSURE_LIMIT FIRST_LIMIT "
@@ -38,6 +39,22 @@ def _value(state, at):
     if state.account.qty and (not state.fresh("Mark") or at - state.mark_ms > state.config.stale_ms):
         return None
     return state.account.equity(state.mark)
+
+
+def _period_returns(state, end, since):
+    """UTC day-end ledger changes as of this cut. Never mix strategy epochs."""
+    # The first recorded date can start mid-day. Require the preceding
+    # valuation as well as every daily change. No new query or journal walk.
+    stop = end // DAY
+    returns = {}
+    for days in (7, 30):
+        start = stop - days
+        if start * DAY < since or str(start - 1) not in state.daily:
+            continue
+        changes = [state.daily.get(str(i)) for i in range(start, stop)]
+        if None not in changes:
+            returns[f"{days}d"] = round(100 * sum(changes, ZERO) / state.account.initial_cash, 3)
+    return returns
 
 
 def _watch_evidence(header):
@@ -147,8 +164,25 @@ def _trace(log, batch, now, frames, results, state, start):
             frame and frame["issued_ms"] == row["snapshot_ms"] and frame["model"] == row["model"],
             "REVIEW_RESULT_MISMATCH",
         )
-        if now >= start or (row["action"] == "OPEN" and row["outcome"] == "APPROVED"):
-            results.append(dict(frame | row, at_ms=now, batch=batch))
+        opening = row["action"] == "OPEN" and row["outcome"] == "APPROVED"
+        if now >= start or opening:
+            result = dict(frame | row, at_ms=now, batch=batch)
+            if opening and state.plan and state.config.strategy:
+                # A cut may replay the approval from an already filled plan.
+                # Its start equity and risk settings stay fixed until settlement
+                # (only venue tiers can change). Never use the later cash balance.
+                order = state.orders.get(cid)
+                if (order and order.opening and order.plan_id == state.plan.plan_id
+                        and order.config_version == frame["config_version"]):
+                    cfg = state.config
+                    result["entry_terms"] = dict(
+                        start_equity=state.plan.start_equity,
+                        first_multiple=cfg.first_multiple,
+                        stress_bps=cfg.stress_bps,
+                        taker_rate=cfg.taker_rate,
+                        funding_reserve=cfg.funding_reserve,
+                    )
+            results.append(result)
     return dispatched
 
 
@@ -416,6 +450,9 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
             funding_usd=a.funding - (before.account.funding if before else ZERO),
             open_qty_btc=a.qty,
         )
+        if (trader == "aggressive" and not stats["uncertain"] and not stats.get("missing_funding_rounds")
+                and (returns := _period_returns(state, end, since))):
+            stats["equity_pct_initial"] = returns
         return json.loads(
             canonical(
                 dict(

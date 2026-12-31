@@ -14,6 +14,7 @@ from itertools import chain, groupby
 from pathlib import Path
 
 from fly import diagnostics, engine, execution_plan
+from fly.decision.field_issue import ExitCorrection
 from fly.model import Event, check, identifier, integer, keys, validate_command
 from fly.precision import CONTEXT, ZERO, decimal, lot
 from fly.replay import load_json
@@ -85,7 +86,7 @@ class _Decision:
             else:
                 return "MARKET_GAP" if state.config.strategy else "STALE_REQUEST"
 
-    def receive(self, gate, state, market, *, superseded):
+    def receive(self, gate, state, market, *, superseded, exit_only=False, idle_wait_only=False):
         # Only the offline fixture format expands $snapshot. Raw choices always
         # need the real echoed id, even in a local replay.
         if "reply" in self.fixture:
@@ -97,10 +98,13 @@ class _Decision:
             choice = self.fixture["choice"]
         try:
             result = gate.receive(
-                self.ticket, choice, state=state, market=market, superseded=superseded
+                self.ticket, choice, state=state, market=market, superseded=superseded,
+                exit_only=exit_only, idle_wait_only=idle_wait_only,
             )
         except ValueError as exc:
             self.reason = str(exc)
+            if isinstance(exc, ExitCorrection):
+                self.notes["field_issue"] = exc.issue
             return
         finally:
             self.ticket = None

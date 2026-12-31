@@ -103,6 +103,7 @@ class Session:
         self.pending = self.orphan = None
         self.attempt = 0
         self.alarm = None
+        self._exit_retry = None
         self.exit_tracker = ExitTracker()
         self.state = store.state
         cp = {}
@@ -350,8 +351,12 @@ class Session:
         now = self.state.now
         # A distinct urgent event preempts a pending retry or a budget timer.
         reasons = request["reasons"]
-        self.attempt = self.attempt + 1 if reasons == ["RETRY"] else 0
+        # A late maker receipt merged into the correction is still the same
+        # retry. Do not give each fragment another correction budget.
+        retry = "RETRY" in reasons and set(reasons) <= {"RETRY", "REDUCE_RESULT"}
+        self.attempt = self.attempt + 1 if retry else 0
         self.alarm = None
+        self._exit_retry = None
         self.watch.replace(dict(conditions=[]), self.feed.cursor)
         self.log["wake"] = request
         self.log["model"] = self.model
@@ -444,10 +449,32 @@ class Session:
             # Never resubmit an old command. Every permitted retry takes a new
             # cut. No fast retry after an execution veto or stale reply.
             due = self.limits.retry_at(d.reason, now=now, attempt=self.attempt)
+            if (self.attempt == 0 and self.limits.max_retries and self.state.account.qty
+                    and d.reason in ("CLOSE_SIZE", "SIZE_PRECISION", "PRICE_PRECISION")
+                    and d.notes.get("field_issue") in ("CLOSE:invalid:qty", "CLOSE:invalid:limit_px")):
+                # Valid standalone full-exit intent but no authority to change
+                # the given quantity or price. Ask once on a new snapshot.
+                due = integer(now + self.limits.retry_ms)
+                self._exit_retry = (self.state.plan.plan_id, now)
             if due is not None:
                 self.alarm = (due, "RETRY")
             elif d.reason != "STALE_REQUEST":
                 self.alarm = (integer(now + self.policy.default_minutes * 60000), "RECOVERY")
+
+    def _retire_exit_retry(self, state, external):
+        if not self._exit_retry:
+            return False
+        plan_id, failed_at = self._exit_retry
+        if state.account.qty and state.plan and state.plan.plan_id == plan_id and not state.plan.exit_reason:
+            return False
+        self._exit_retry = None
+        # A stop can arrive on the very millisecond the correction is due.
+        # Keep unrelated wakes, including the next normal flat-account review.
+        external[:] = [e for e in external if e["reason"] != "RETRY"]
+        if not self.alarm or self.alarm[1] == "RETRY":
+            self.alarm = (integer(max(state.now + 1, failed_at + self.policy.default_minutes * 60000)),
+                          "RECOVERY")
+        return True
 
     def _account(self, d, now, cid):
         returned = now == d.response and now < d.deadline and d.reason != "STALE_REQUEST"
@@ -571,6 +598,7 @@ class Session:
                     self.recorder.gate.discard(self.pending.ticket)
                     self._finish(records, conditions)
             self._exit_evidence(before, state, facts, records)
+            self._retire_exit_retry(state, external)
             if switch:
                 if self.pending:
                     self.pending.reason = "STALE_REQUEST"

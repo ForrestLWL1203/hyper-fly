@@ -8,7 +8,7 @@ from fly.model import MANAGEMENT_FIELDS, NestedFieldError, check, validate_entry
 from fly.precision import decimal, positive
 from fly.strategies import STRATEGIES
 from .field_issue import FieldError, check_fields, nested_error
-from .response import inspect_reply
+from .response import direct_exit, inspect_reply
 from .ranges import validate_range
 
 
@@ -213,12 +213,14 @@ def decode(choice, item) -> dict:
     for envelope in (choice, message or {}):
         check(all(envelope.get(key) is None for key in _NON_TEXT), "INVALID_MESSAGE")
     try:
-        status, obj = inspect_reply(item, choice)
+        exit_defaults = []
+        status, obj = inspect_reply(item, choice, exit_defaults=exit_defaults)
     except (AttributeError, KeyError, TypeError, RecursionError, OverflowError):
         raise ValueError("INVALID_MESSAGE") from None
     check(status == "CANDIDATE", status)
     check(isinstance(obj.get("id"), str) and obj["id"].strip(), "WRONG_ID")
     action = obj["action"]
+    immediate = direct_exit(item, obj)
     # Optional self-report for later review. A malformed value carries no
     # evidence and must never block a valid order or be echoed into the ledger.
     if obj.get("style_use") not in STYLE_USES:
@@ -228,6 +230,8 @@ def decode(choice, item) -> dict:
     allowed = {"id", "action", "why", "next_min", "watch", "style_use", "review_vote"}
     if item.get("held"):
         allowed.add("plan_state")
+    if immediate:
+        allowed.add("review")
     if action != "WAIT":
         allowed.add("ttl_ms")
     if action == "WAIT":
@@ -262,6 +266,8 @@ def decode(choice, item) -> dict:
             raise nested_error(exc, exc.path) from None
         except ValueError as exc:
             raise ValueError(str(exc).partition(":")[0]) from None
+    elif immediate and obj["execution"] == "MARKET":
+        allowed.add("execution")
     elif action in _TRADES:
         _trade_fields(obj, allowed, item)
     else:
@@ -274,9 +280,19 @@ def decode(choice, item) -> dict:
     for field in ("why", "review", "invalid_if"):
         if field in obj:
             text = obj[field]
-            check(
-                len(text) <= 240 and text.isprintable() and not _UNSAFE.search(text), "INVALID_TEXT"
-            )
+            check(isinstance(text, str) and text.isprintable() and not _UNSAFE.search(text),
+                  "INVALID_TEXT")
+            if immediate and field == "review":
+                obj.pop(field)
+                exit_defaults.append(field)
+            elif immediate and field == "why" and len(text) > 240:
+                check(text[:240].strip(), "INVALID_TEXT")
+                obj[field] = text[:240]
+                exit_defaults.append(field)
+            else:
+                check(len(text) <= 240, "INVALID_TEXT")
+    if exit_defaults:
+        obj["exit_defaults"] = exit_defaults
     if "watch" in obj:
         policy = (item.get("idle_wait") or {}) if action == "WAIT" and not item.get("held") else {}
         if policy.get("price_path") == 2:

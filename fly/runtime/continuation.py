@@ -18,6 +18,7 @@ _INTRADAY_SEEDS = {
         "032f2020824da44dbca08485bbc4630c35be66162ba36cfc1fd858f3989cfebc",
         "b7eb225a401ef42de34cfa2665231003b0898e257d5305c698ab06ba21647836",
         "0a80642a9991f7dedc333f99ac2731f703c9ff4bbe69e7cedb7f64a1c95fe587",
+        "80bdd668361525523785b3ebceeee01102fa99d7b483d0736edaa2ceab6826c7",
     ),
     "conservative": (
         "bfa42ff4e0a02d574c650ce5cd2b5c65438e2baaafaabe9c771bc7479504cded",

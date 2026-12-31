@@ -213,6 +213,8 @@ class Recorder:
         self._prior.pop("review_vote", None)
         self._prior.pop("review_window", None)
         self._prior.pop("ranges", None)
+        for field in ("exit_defaults", "market_close"):
+            self._prior.pop(field, None)
         # Annotate only the one-turn handoff, never edit the model's logged
         # review. Do not echo a rejected field name or value into a prompt.
         skipped = self._prior.pop("watch_skipped", None)

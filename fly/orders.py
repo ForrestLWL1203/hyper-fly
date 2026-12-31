@@ -61,6 +61,8 @@ class Plan:
     exit_book_after_ms: int | None = None
     # None for historical rounds, which used their fixed configuration.
     leverage: int | None = None
+    # Only while Mark is missing. A bounded run of independent HL quotes.
+    mark_gap_evidence: dict | None = None
 
     def margin_leverage(self, config):
         return config.leverage if self.leverage is None else Decimal(self.leverage)
@@ -197,6 +199,9 @@ class Order:
 
     # The original config_version remains immutable evidence for review.
     venue_revision: int | None = None
+    # A resting reduce-only exit may shrink after another order closes some
+    # inventory. Its initial submitted quantity is still evidence for review.
+    original_target_qty: Decimal | None = None
 
     @property
     def execution_revision(self):

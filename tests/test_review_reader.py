@@ -100,7 +100,8 @@ class ReviewReaderTests(unittest.TestCase):
         card = dict(zip(packet["round_fields"].split(), packet["rounds"][0], strict=True))
         self.assertEqual(card["entry_context"], dict(
             first_px="48001", initial_stop="47500", basis_tf="8h", horizon_min=180, volatility=volatility, leverage=5,
-            entry_btc="0.01000", gross_to_stop_usd="5.01000", cap_usd="100.00",
+            planned_btc="0.01000", entry_btc="0.01000", gross_to_stop_usd="5.01000", cap_usd="100.00",
+            first_cap_usd="5000.00", first_used_pct="9.60", stress_used_pct="5.91",
         ))
 
     def test_resting_queue_and_split_fills_keep_one_entry(self):
