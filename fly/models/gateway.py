@@ -384,6 +384,8 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
             status = "REPLY_TIMEOUT"
         elif status == "OK":
             status, action = _interpret(item, choice, usage, latency, secrets, issues=issues)
+            if status == "EMPTY":
+                meta["code"] = adapters.empty_code(profile.provider, data)
     except BaseException:
         # Never release an unverified charge, even on Ctrl+C. A hard crash leaves it reserved.
         budget.settle(

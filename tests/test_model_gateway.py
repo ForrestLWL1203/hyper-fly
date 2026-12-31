@@ -232,6 +232,27 @@ class GatewayTests(unittest.TestCase):
                 result.receipt["maximum"] if status == "INVALID_USAGE" else "0.006066",
             )
 
+    def test_empty_diagnostics_only_record_the_content_shape(self):
+        for message, code in (
+            ({}, "EMPTY_MISSING_CONTENT"),
+            (dict(content=None), "EMPTY_NULL"),
+            (dict(content=""), "EMPTY_STRING"),
+            (dict(content="   "), "EMPTY_SPACES"),
+            (dict(content=" \n\t"), "EMPTY_WHITESPACE"),
+        ):
+            with self.subTest(code=code), patch("fly.models.gateway.diagnostics.emit") as emit:
+                data = self.fixture()
+                data["choices"][0]["message"] = dict(message, reasoning_content="never-return-this")
+                data["usage"]["completion_tokens_details"]["reasoning_tokens"] = 550
+                self.post.return_value = "OK", data
+                result = self.decide(db=self.root / f"{code}.sqlite")
+                self.assertEqual(result.receipt["status"], "EMPTY")
+                self.assertEqual(result.receipt["usage"]["reasoning_tokens"], 550)
+                self.assertIsNone(result.choice)
+                self.assertIsNone(result.action)
+                self.assertEqual(emit.call_args.kwargs["code"], code)
+                self.assertNotIn("never-return-this", str(emit.call_args_list))
+
     def test_provider_id_errors_carry_no_choice_and_allow_one_new_cut(self):
         for i, (status, obj) in enumerate((
             ("REPLY_NOT_OBJECT", [WAIT]),

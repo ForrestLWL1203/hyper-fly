@@ -66,6 +66,16 @@ class ReviewModelTests(unittest.TestCase):
                 **options,
             )
 
+    def test_blank_review_has_no_proposal_or_raw_model_text(self):
+        data = reply("deepseek")
+        data["choices"][0]["message"]["content"] = "   "
+        with patch("fly.review.model.diagnostics.emit") as emit:
+            result, receipt = self.send(data=data)
+        self.assertIsNone(result)
+        self.assertEqual(receipt["status"], "EMPTY")
+        self.assertEqual(emit.call_args.kwargs["code"], "EMPTY_SPACES")
+        self.assertNotIn("never-return-this", str(emit.call_args_list))
+
     def test_four_review_modes_only_send_the_two_bound_messages_and_record_usage(self):
         original = deepcopy(self.request)
         for provider, profile in self.profiles.items():

@@ -211,6 +211,8 @@ def call(
         elapsed = (monotonic_ns() - start) // 1_000_000
         if elapsed >= profile.timeout_ms:
             status = "REPLY_TIMEOUT"
+        elif status == "EMPTY":
+            meta["code"] = adapters.empty_code(profile.provider, data)
     except BaseException:
         budget.settle(
             request_id,

@@ -203,6 +203,21 @@ def _choice(data, gemini):
     )
 
 
+def empty_code(provider, data):
+    """Classify a validated but blank completion without retaining any model text."""
+    if provider == "gemini":
+        return "EMPTY_VISIBLE_PARTS"
+    message = data["choices"][0]["message"]
+    if "content" not in message:
+        return "EMPTY_MISSING_CONTENT"
+    text = message["content"]
+    if text is None:
+        return "EMPTY_NULL"
+    if not text:
+        return "EMPTY_STRING"
+    return "EMPTY_SPACES" if not text.strip(" ") else "EMPTY_WHITESPACE"
+
+
 def parse(provider: str, data: dict) -> tuple[dict | None, dict | None]:
     """Keep valid metering even on failed generations. The v2 gate still checks every decision."""
     thinking_modes(provider)

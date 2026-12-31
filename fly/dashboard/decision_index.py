@@ -26,7 +26,7 @@ from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
-    _config_leverage, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
+    _config_leverage, _empty_reply, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
     _stale_execution, _text, _wake_detail,
 )
 
@@ -47,6 +47,20 @@ _RESULTS = {
 }
 _REVIEW_ID = re.compile(r"review-[0-9a-f]{64}")
 _DECISION_ID = re.compile(r"d-[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class _EmptyCall:
+    """Only retain the identity and charge needed to reconcile late receipts."""
+
+    id: str
+    at: int
+    tokens: int | None = None
+
+    def billed(self, fields):
+        usage = dict(action=None)
+        _bill(usage, fields, None)
+        return replace(self, tokens=usage.get("tokens"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +190,7 @@ class DecisionIndex:
         self._links = {}
         self._keys = {name: [] for name in ("all", "trades", "WAIT", "REVIEW", "issues")}
         self._months = defaultdict(lambda: [0, 0])
+        self._empty_reviews = 0
         self._history_stamp = self._cost_stamp = None
         self._attempt_end = self._reply_end = self._bill_cursor = self._archived = -1
         self._reviews = {}
@@ -197,6 +212,16 @@ class DecisionIndex:
             return
         if old:
             self._account(old, -1)
+        if isinstance(old, _EmptyCall):
+            self._empty_reviews -= int(old.id.startswith("review-"))
+            old = None
+        if isinstance(row, _EmptyCall):
+            # A retry has its own id. The empty attempt must never take a
+            # history slot, create a link or invalidate the decision feed.
+            self._rows[row.id] = row
+            self._empty_reviews += int(row.id.startswith("review-"))
+            self._account(row, 1)
+            return
         if not old or old.at != row.at or old.success != row.success:
             if old:
                 for name in old.groups():
@@ -241,13 +266,14 @@ class DecisionIndex:
             return result
 
     def link(self, cid):
-        if cid in self._rows:
+        if isinstance(self._rows.get(cid), _Row):
             short = cid[-12:]
             return short if self._links.get(short) == cid else cid
 
     def detail(self, cid, *, orders=None):
         with self._lock:
-            if row := self._rows.get(self._links.get(cid, cid)):
+            row = self._rows.get(self._links.get(cid, cid))
+            if isinstance(row, _Row):
                 item = row.render(detail=True)
                 if orders and row.action == "OPEN" and row.success:
                     # A conditional entry is a single IOC keyed by its command ID.
@@ -263,7 +289,7 @@ class DecisionIndex:
     def usage(self, now):
         with self._lock:
             tokens, missing = self._months.get(_month(now)[0], (0, 0))
-            reviews = len(self._keys["REVIEW"])
+            reviews = len(self._keys["REVIEW"]) + self._empty_reviews
             return dict(
                 count=len(self._rows) - reviews,
                 reviews=reviews,
@@ -367,6 +393,9 @@ class DecisionIndex:
             and at == result["snapshot_ms"],
             "MISMATCHED_DASHBOARD_RESULT",
         )
+        if _empty_reply(result):
+            self._bill(_EmptyCall(cid, at), result)
+            return
         action = result.get("action")
         if action not in _ACTIONS:
             action = "ERROR"
@@ -454,6 +483,9 @@ class DecisionIndex:
         action, at = self._applied.get(rid, (None, end))
         reply = self._reviews.get(rid)
         complete = bool(action or reply or status == "CANDIDATE")
+        if not complete and status == "EMPTY" and not old:
+            self._put(_EmptyCall(rid, end))
+            return
         if reply:
             recorded, reason, note = reply
             if not action:
@@ -470,7 +502,7 @@ class DecisionIndex:
         else:
             result = _REASON.get(status, "复盘未完成")
             reason = result
-        if old:
+        if isinstance(old, _Row):
             row = replace(old, at=at, success=complete, reason=reason, result=result)
         else:
             row = _Row(rid, at, "周期复盘", "REVIEW", complete, reason, result)

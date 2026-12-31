@@ -59,6 +59,29 @@ class DashboardContracts(TestCase):
         usage = self.index.usage(t + 66)
         self.assertEqual((usage["count"], usage["reviews"], usage["monthTokens"]), (131, 1, 130))
 
+    def test_late_empty_bills_do_not_displace_the_oldest_visible_decision(self):
+        t = self.row.at
+        for i in range(1, 100):
+            self.index._put(replace(self.row, id=f"d-{i:064x}", at=t + i, success=True))
+        before = self.index.page(page=5)
+        version = self.index.version
+        cid = "d-" + "b" * 64
+        rid = "review-" + "c" * 64
+        self.index._pending = (cid, t + 100, "条件触发", True, "deepseek", 1, "", False)
+        self.index._finish(None, 1, dict(
+            command_id=cid, snapshot_id=cid[2:], model="deepseek", snapshot_ms=t + 100,
+            reason="EMPTY", outcome="REJECTED", billing_status="NO_RECEIPT",
+        ))
+        self.assertEqual(self.index.usage(t)["missingUsage"], 1)
+        self.index._review(rid, t + 101, status="EMPTY")
+        usage = dict(input_tokens=4481, output_tokens=198, cache_hit_tokens=1408, reasoning_tokens=198)
+        for key in (rid, cid, cid):
+            self.index._bill(self.index._rows[key], dict(billing_status="EMPTY", usage=usage))
+            self.assertIsNone(self.index.detail(key))
+        self.assertEqual(self.index.usage(t), dict(count=101, reviews=1, monthTokens=9358, projected=None))
+        self.assertEqual(self.index.page(page=5), before)
+        self.assertEqual(self.index.version, version)
+
     def test_timeout_without_usage_preserves_known_monthly_tokens(self):
         day = 86_400_000
         t = self.row.at

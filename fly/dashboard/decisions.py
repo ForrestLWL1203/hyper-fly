@@ -102,6 +102,15 @@ def _display_result(db, batch, result):
     return dict(result, reason="MARKET_GAP") if found else result
 
 
+def _empty_reply(result):
+    """A blank completion has a bill, but no decision or execution to display."""
+    return (
+        result.get("reason") == "EMPTY"
+        and result.get("outcome") == "REJECTED"
+        and result.get("action") is None
+    )
+
+
 def _stale_execution(result):
     """A quote veto or an intentional settings change is a neutral wait."""
     code = result.get("reason")
@@ -318,6 +327,7 @@ def _bill(row, result, costs):
         row.update(inputTokens=i, outputTokens=o, tokens=i + o, fee=bill.get("actual"))
     elif bill.get("billing_status") in ("DENIED", "NOT_SENT"):
         row.update(inputTokens=0, outputTokens=0, tokens=0, fee="0")
+    return bill.get("billing_status")
 
 
 def _costs(stack, cp, out):
@@ -361,7 +371,7 @@ def _review_history(out, session):
     return reviews
 
 
-def _reviews(out, cp, applied, styles, costs):
+def _reviews(out, cp, applied, styles, costs, empty):
     try:
         history = _review_history(out, cp["recorder"]["session"])
     except (sqlite3.Error, ValueError, OSError):
@@ -387,7 +397,8 @@ def _reviews(out, cp, applied, styles, costs):
             row.update(before=styles.get(change["before"]), after=styles.get(change["after"]))
         elif reply.get("guidance"):
             row["detail"] = "建议调整为" + reply["guidance"] + " " + reply["check"]
-        _bill(row, {}, costs)
+        if _bill(row, {}, costs) == "EMPTY" and not action:
+            empty.add(rid)
         yield row
 
 
@@ -739,6 +750,7 @@ def collect(store, cp, out, *, state=None):
                     if raw.startswith(header) and digest(raw) == frame["style_hash"]:
                         styles[frame["style_hash"]] = _text(raw[len(header) :], 8192) or None
     rows = []
+    empty = set()
     out = Path(out)
     with ExitStack() as stack:
         costs = _costs(stack, cp, out)
@@ -752,9 +764,12 @@ def collect(store, cp, out, *, state=None):
                 or frame["time"] != result["snapshot_ms"]
             ):
                 raise ValueError("MISMATCHED_DASHBOARD_RESULT")
+            if _empty_reply(result):
+                empty.add(cid)
             row = _decision(cid, frame, state, locate, result, late.get(cid, {}), costs)
             rows.append(row)
-        rows.extend(_reviews(out, cp, applied, styles, costs))
+        rows.extend(_reviews(out, cp, applied, styles, costs, empty))
     rows.sort(key=lambda item: item["time"], reverse=True)
     first = store.db.execute("SELECT recv_ms FROM batches ORDER BY id LIMIT 1").fetchone()[0]
-    return dict(decisions=rows, usage=_usage_totals(rows, first, cp["now"]))
+    usage = _usage_totals(rows, first, cp["now"])
+    return dict(decisions=[r for r in rows if r["id"] not in empty], usage=usage)

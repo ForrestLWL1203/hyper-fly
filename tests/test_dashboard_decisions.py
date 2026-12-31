@@ -89,6 +89,41 @@ class DecisionFeedTests(TestCase):
         self.assertEqual(failed["detail"], detail["result"])
         self.assertIn("指令字段多余或与动作不符", str(self.read(SLOW)["decisions"]))
 
+    def test_empty_call_is_billed_but_only_its_retry_enters_history(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            self.refresh()
+            version = self.index.version
+            for actor in pair.sessions.values():
+                actor.worker.answer(error="EMPTY")
+            pair.pulse(T + 10)
+            pair.pulse(T + 11)
+            result = pair.sessions[FAST].log["result"]
+            self.assertEqual(result["reason"], "EMPTY")
+            cid = result["command_id"]
+            self.assertEqual(self.refresh()["total"], 0)
+            self.assertEqual(self.index.version, version)
+            self.assertEqual(self.index.usage(T)["count"], 1)
+            self.assertIsNone(self.index.link(cid))
+            self.assertIsNone(self.index.detail(cid))
+            self.assertIsNone(self.index.detail(cid[-12:]))
+            # Let the engine retry on a fresh cut, without forcing a wake.
+            retry, cause = actor.alarm
+            self.assertEqual(cause, "RETRY")
+            feed(pair, retry)
+            wait(pair, retry)
+            pair.close(retry + 50)
+        for index in (self.index, DecisionIndex()):
+            self.index = index
+            page = self.refresh()
+            self.assertEqual(page["counts"], dict(all=1, WAIT=1, REVIEW=0, trades=0, issues=0))
+            self.assertTrue(page["rows"][0]["success"])
+            self.assertNotEqual(page["rows"][0]["id"], cid)
+            self.assertEqual(index.usage(T)["count"], 2)
+        snapshot = self.read(FAST)
+        self.assertEqual([r["action"] for r in snapshot["decisions"]], ["WAIT"])
+        self.assertEqual(snapshot["usage"]["count"], 2)
+
     def test_incremental_seek_paging_and_rebuild(self):
         self.assertEqual(self.index.page()["total"], 0)
         self.assertEqual(self.index.usage(T)["count"], 0)
