@@ -137,7 +137,7 @@ def positions(page, usage, seq, inventory):
             page["summary"],
             "initial equity available opens longs shorts holding pending realized wins closed unrealized",
         ),
-        usage=pick(usage, "count reviews monthTokens projected"),
+        usage=pick(usage, "count reviews monthTokens projected confirmedTokens missingUsage"),
         seq=seq,
         inventory=inventory,
     )

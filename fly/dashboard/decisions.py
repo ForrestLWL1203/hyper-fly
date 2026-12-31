@@ -597,32 +597,35 @@ def _month(now):
     return int(month.timestamp()) * 1000, int(next_month.timestamp()) * 1000
 
 
-def _projected(used, start, now):
+def _month_usage(tokens, missing, start, now):
+    # One timeout must not erase known usage. Keep the exact total absent for
+    # older clients, and never extrapolate from incomplete billing evidence.
+    if missing:
+        return dict(monthTokens=None, projected=None, confirmedTokens=tokens, missingUsage=missing)
     first, through = _month(now)
     elapsed = now - max(first, start)
-    if used is not None and elapsed >= _DAY:
-        return used + round(used * (through - now) / elapsed)
+    projected = tokens + round(tokens * (through - now) / elapsed) if elapsed >= _DAY else None
+    return dict(monthTokens=tokens, projected=projected)
 
 
 def _usage_totals(rows, start, now):
-    first, _ = _month(now)
+    first, through = _month(now)
     complete = [r for r in rows if r["action"] != "PENDING" and r["source"] == "AI"]
     reviews = sum(r["action"] == "REVIEW" for r in complete)
     delayed = [r["latency"] for r in complete if r["action"] != "REVIEW" and r["latency"] is not None]
 
-    def total(key, since=0):
-        values = [r[key] for r in complete if r["time"] >= since]
+    def total(key):
+        values = [r[key] for r in complete]
         return sum(values) if None not in values else None
 
-    used = total("tokens", first)
+    monthly = [r["tokens"] for r in complete if first <= r["time"] < through]
     return dict(
         count=len(complete) - reviews,
         reviews=reviews,
         tokens=total("tokens"),
         inputTokens=total("inputTokens"),
         outputTokens=total("outputTokens"),
-        monthTokens=used,
-        projected=_projected(used, start, now),
+        **_month_usage(sum(v for v in monthly if v is not None), monthly.count(None), start, now),
         avgLatency=round(sum(delayed) / len(delayed)) if delayed else None,
     )
 

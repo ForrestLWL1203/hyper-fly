@@ -190,14 +190,11 @@ class DecisionFeedTests(TestCase):
         with Budget(self.root / "costs.sqlite") as costs:
             cp = dict(recorder=dict(session="s"), runtime=dict(binding=dict(budget_id=costs.identity)))
             self.index.refresh(db, cp, self.root)
+            self.assertEqual(self.index.usage(T)["missingUsage"], 1)
             self.assertIsNone(self.index.usage(T)["monthTokens"])
             claim(costs, cid, now=T, daily_limit="1")
             self.index.refresh(db, cp, self.root)
             self.assertIsNone(self.index.usage(T)["monthTokens"])
-            bill(costs, cid)
-            self.index.refresh(db, cp, self.root)
-            self.assertEqual(self.index.usage(T)["monthTokens"], 1500)
-            self.assertFalse(self.index.detail(cid)["success"])
             with history._write(self.root) as aux:
                 aux.execute("INSERT INTO attempts_v1 VALUES(?,?,?,?)", ("s", T + 1, rid, T + 1))
             claim(costs, rid, now=T + 1, daily_limit="1")
@@ -207,7 +204,16 @@ class DecisionFeedTests(TestCase):
             self.index.refresh(db, cp, self.root)
             self.assertEqual(self.index.page("issues")["total"], 2)
             self.assertEqual(self.index.detail(rid)["result"], "模型回复不完整")
-            self.assertEqual(self.index.usage(T + 2)["monthTokens"], 3000)
+            partial = dict(count=1, reviews=1, monthTokens=None, projected=None,
+                           confirmedTokens=1500, missingUsage=1)
+            self.assertEqual(self.index.usage(T + 2), partial)
+            self.index = DecisionIndex()
+            self.index.refresh(db, cp, self.root)
+            self.assertEqual(self.index.usage(T + 2), partial)
+            bill(costs, cid)
+            self.index.refresh(db, cp, self.root)
+            self.assertFalse(self.index.detail(cid)["success"])
+            self.assertEqual(self.index.usage(T + 2), dict(count=1, reviews=1, monthTokens=3000, projected=None))
             with patch("fly.dashboard.decision_index._costs", side_effect=AssertionError):
                 self.index.refresh(db, cp, self.root)
 
@@ -560,4 +566,10 @@ class DecisionFeedTests(TestCase):
         self.assertEqual(data["avgLatency"], 550)
         self.assertIsNone(_usage_totals(rows, first, first + day - 1)["projected"])
         rows[0]["time"] = first + 10
-        self.assertIsNone(_usage_totals(rows, first, first + day)["projected"])
+        partial = _usage_totals(rows, first, first + day)
+        self.assertIsNone(partial["monthTokens"])
+        self.assertIsNone(partial["projected"])
+        self.assertEqual((partial["confirmedTokens"], partial["missingUsage"]), (20, 1))
+        january = _usage_totals(rows, first, first + 31 * day)
+        self.assertEqual(january["monthTokens"], 0)
+        self.assertNotIn("missingUsage", january)

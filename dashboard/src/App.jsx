@@ -6,7 +6,7 @@ import {Empty,Info,Pager,Pnl,Select} from "./shared";
 import {pageURL,withQuote} from "./resources";
 import {preview,useAccount,useResource} from "./useBoard";
 import {canRequest,confirmationKey,modelAlert} from "./control";
-import {compact,money,number,percent,strategyName} from "./data";
+import {money,monthlyUsage,number,percent,strategyName} from "./data";
 
 import {TradingControls,ManualDialog} from "./Controls";
 import {Settings} from "./Settings.jsx";
@@ -42,6 +42,7 @@ function Stat({label,main,sub,info}){
 const count=(n,unit="笔")=><>{number(n)} <em>{unit}</em></>;
 function Metrics({data}){
   const a=data?.summary||{},u=data?.usage||{};
+  const {main,sub,info}=monthlyUsage(u);
   const signed=a.equity!=null&&a.initial>0?(a.equity/a.initial-1)*100:null;
   return <section aria-label="账户统计" className="stats">
     <Stat label="初始资金" main={money(a.initial)} sub={preview?"演示数据":"模拟账户"}/>
@@ -51,7 +52,7 @@ function Metrics({data}){
       <Stat label="已实现盈亏" main={<Pnl v={a.realized}/>} sub={<>胜率 <span className="positive">{a.closed?percent(a.wins/a.closed*100):"—"}</span></>} info="含已实现的交易盈亏、已付手续费和已结资金费。胜率按已平回合计算。"/>
       <Stat label="浮动盈亏" main={<Pnl v={a.unrealized}/>} sub={<>总收益率 <span className={signed>0?"positive":signed<0?"negative":""}>{signed>0?"+":""}{percent(signed)}</span></>}/>
       <Stat label="AI 决策" main={count(u.count,"次")} sub={"复盘 "+number(u.reviews)+" 次"}/>
-    <Stat label="本月 Token" main={number(u.monthTokens)} sub={"整月预估 "+compact(u.projected)} info="按北京时间本月已观测时段外推。样本或计费用量不足时不估算。"/>
+    <Stat label="本月 Token" main={<span className="token-count" style={{"--chars":main.length}}>{main}</span>} sub={sub} info={info}/>
   </section>
 }
 

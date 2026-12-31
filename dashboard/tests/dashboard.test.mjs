@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  compact, decisionOutcome, direction, money, number, orderType,
+  compact, decisionOutcome, direction, money, monthlyUsage, number, orderType,
   percent, price, quantity, seconds, stamp,
 } from "../src/data.js";
 import {indexPositions, indexDecisions, simulateManual} from "./fixtureActions.mjs";
@@ -11,6 +11,17 @@ const NOW = Date.parse("2026-12-29T06:30:00Z");
 const DAY = 86_400_000;
 const example = (strategy = "aggressive") => createDemo(strategy, NOW);
 const total = (rows, key) => rows.reduce((sum, row) => sum + (row[key] ?? 0), 0);
+test("monthly usage keeps confirmed tokens visible when a call lacks usage", () => {
+  const partial = monthlyUsage({confirmedTokens:469814, missingUsage:1});
+  assert.equal(partial.main, "≥ 469,814");
+  assert.equal(partial.sub, "1 笔用量未知");
+  assert.equal(monthlyUsage({confirmedTokens:0, missingUsage:2}).main, "待确认");
+  assert.equal(monthlyUsage({monthTokens:0}).main, "0");
+  assert.equal(monthlyUsage({}).main, "—");
+  const settled = monthlyUsage({monthTokens:472500, projected:525000});
+  assert.equal(settled.main, "472,500");
+  assert.equal(settled.sub, "整月预估 52.5 万");
+});
 test("a skipped decision remains distinct from success and failure", () => {
   assert.deepEqual(decisionOutcome(null), {label:"未执行", color:"muted"});
   assert.deepEqual(decisionOutcome(false), {label:"失败", color:"negative"});

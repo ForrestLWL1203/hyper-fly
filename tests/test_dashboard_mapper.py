@@ -28,6 +28,28 @@ class DashboardContracts(TestCase):
         )
         self.index._put(self.row)
 
+    def test_timeout_without_usage_preserves_known_monthly_tokens(self):
+        day = 86_400_000
+        t = self.row.at
+        self.index._started = t
+        known = replace(self.row, tokens_in=300000, tokens_out=169814)
+        self.index._put(known)
+        timeout = replace(self.row, id="d-" + "b" * 64, at=t + 1, action="ERROR", success=False)
+        self.index._bill(timeout, dict(model="deepseek", billing_status="REPLY_TIMEOUT", usage=None))
+        usage = self.index.usage(t + day)
+        page = dict(rows=[], counts={}, page=1, summary={})
+        self.assertEqual(
+            mapper.positions(page, tagged(**usage), 0, "i")["usage"],
+            dict(count=2, reviews=0, confirmedTokens=469814, missingUsage=1),
+        )
+        self.index._put(replace(known, tokens_in=300500))
+        self.assertEqual(self.index.usage(t + day)["confirmedTokens"], 470314)
+        self.index._put(replace(timeout, tokens_in=1000, tokens_out=250))
+        settled = self.index.usage(t + day)
+        self.assertNotIn("missingUsage", settled)
+        self.assertEqual(settled["monthTokens"], 471564)
+        self.assertIsNotNone(settled["projected"])
+
     def test_header_stream_control_and_receipt(self):
         raw = tagged(
             mode="RUNNING",

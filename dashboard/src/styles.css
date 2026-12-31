@@ -150,6 +150,7 @@ p+p{margin-top:9px}
 .stat-main,.stat-note{max-width:100%;font-variant-numeric:tabular-nums}
 .stat{container-type:inline-size}
 .stat-main{font-size:clamp(18px,min(1.81vw,19cqw),28px)}
+.token-count{font-size:min(1em,calc(165cqw / var(--chars)))}
 .stat-note{font-size:clamp(11px,min(1.08vw,10.4cqw),13px)}
 .stat:last-child{padding-right:0}
 .stat:nth-child(2) .stat-note,.stat:last-child .stat-note{font-size:clamp(11px,8.4cqw,13px)}

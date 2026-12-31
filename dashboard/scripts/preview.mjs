@@ -77,7 +77,7 @@ function page(rows, params, filters, size, render) {
 
 export function demoApi(data = createDemo()) {
   const positions = data.positions.filter(p => p.status !== "cancelled").map(demoPosition);
-  const usage = pick(data.usage, "count reviews monthTokens projected");
+  const usage = pick(data.usage, "count reviews monthTokens projected confirmedTokens missingUsage");
   const summary = pick(data.summary, "initial realized opens longs shorts closed wins holding pending equity available unrealized");
   const status = {...pick(data,"strategy now model running"),health:pick(data.health,"book mark binance ai calendar")};
 

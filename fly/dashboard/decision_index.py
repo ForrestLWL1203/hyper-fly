@@ -26,7 +26,7 @@ from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
-    _config_leverage, _entry_condition, _month, _opening_leverage, _projected, _reply_error,
+    _config_leverage, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
     _stale_execution, _text, _wake_detail,
 )
 
@@ -256,13 +256,11 @@ class DecisionIndex:
     def usage(self, now):
         with self._lock:
             tokens, missing = self._months.get(_month(now)[0], (0, 0))
-            used = None if missing else tokens
             reviews = len(self._keys["REVIEW"])
             return dict(
                 count=len(self._rows) - reviews,
                 reviews=reviews,
-                monthTokens=used,
-                projected=_projected(used, self._started or now, now),
+                **_month_usage(tokens, missing, self._started or now, now),
             )
 
     def refresh(self, db, cp, out):
