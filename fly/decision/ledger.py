@@ -5,7 +5,8 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation, localcontext
 
 from fly.add_guard import FRACTION, WINDOW_MS, allowance
-from fly.ledger import value_account
+from fly.ledger import Account, value_account
+from fly.margin import liquidation_price, max_leverage
 from fly.execution_plan import pending_change, restore_room
 from fly.matching import match_ioc
 from fly.orders import ENTRY_WAIT_MS
@@ -42,6 +43,9 @@ _ACTION = {
     "FLAT": "仓位归零",
 }
 _REASONS = {
+    "INVALID_LEVERAGE": "首仓杠杆须为正整数",
+    "LEVERAGE_LIMIT": "杠杆超过合约分档上限",
+    "LEVERAGE_MISMATCH": "撤换首仓须沿用本回合杠杆",
     "INVALID_ENTRY_TRIGGER": "条件开仓参数无效",
     "INVALID_TRIGGER_WINDOW": "条件开仓有效期无效",
     "TRIGGER_LIMIT": "限价未覆盖最终触发价",
@@ -314,7 +318,13 @@ def _pending_terms(state, o):
                 and (state.book is None or state.book_ms <= o.triggered_ms)):
             return f"条件已达，等待触发后的新盘口，最迟余{arrive - state.now}ms"
         text = "条件已达 " + text
-    return text + (f" 挂{o.ttl}ms" if o.can_rest else "")
+    return text + (" 随仓有效" if o.position_bound else f" 挂{o.ttl}ms" if o.can_rest else "")
+
+
+def _resting_terms(order, now):
+    if order.position_bound:
+        return "随仓有效，待恢复排队" if order.reason == "QUEUE_PAUSED" else "随仓有效"
+    return f"挂单余{order.accepted_ms + order.ttl - now}ms"
 
 
 def _order(state, order, ref):
@@ -329,7 +339,7 @@ def _order(state, order, ref):
         cancel = state.timers["CANCEL/" + o.order_id][0]
         text += f" 撤单在途{cancel - now}ms"
     else:
-        text += f" 挂单余{o.accepted_ms + o.ttl - now}ms"
+        text += " " + _resting_terms(o, now)
     if (
         o.can_rest and o.filled and o.primary_entry(state.plan)
         and (o.reason == "ENTRY_TIMEOUT" or (
@@ -341,7 +351,7 @@ def _order(state, order, ref):
             text += f" 限价{_n(o.fallback_px)}"
     elif o.fallback_px is not None and now < o.fallback_until:
         text += f" 到期撤余可转IOC@{_n(o.fallback_px)} 授权余{o.fallback_until - now}ms"
-    elif o.can_rest:
+    elif o.can_rest and not o.position_bound:
         text += " 到期撤余" if o.status != "CANCEL_PENDING" else " 无补单"
     return text
 
@@ -359,11 +369,13 @@ def _compact_orders(state, live, refs):
         side = "买" if first.side > 0 else "卖"
         step = batch[1].limit_px - first.limit_px
         terms = (_pending_terms(state, first) if first.status == "PENDING"
-                 else f"挂单余{first.accepted_ms + first.ttl - state.now}ms")
+                 else _resting_terms(first, state.now))
+        if not first.position_bound:
+            terms += " 到期撤余"
         lines.append(
             f"{name}({ids[0]}–{ids[-1]}含首尾) {_use(first)} {first.execution}{side}"
             f"{len(batch)}档各余{_n(first.remaining)}@{_n(first.limit_px)}至{_n(batch[-1].limit_px)}"
-            f"步{_n(step)} {terms} 到期撤余"
+            f"步{_n(step)} {terms}"
         )
     return lines, groups
 
@@ -478,7 +490,8 @@ def _protection(state, live, add_left, adverse_left, *, compact=False):
             status = "待挂" if p.tp_refresh or p.first_fill_px is None else "未挂"
             text += f" 预设止盈{_n(p.tp['limit_px'])}{status}"
             if compact:
-                text += (f"余{max(0, p.tp_until - state.now)}ms" if p.tp_until
+                text += ("随仓有效" if "rest_ttl_ms" not in p.tp else
+                         f"余{max(0, p.tp_until - state.now)}ms" if p.tp_until
                          else f"首成起{p.tp['rest_ttl_ms']}ms")
     if p.trim_pending:
         return text + " 防御减仓期间禁增仓"
@@ -752,8 +765,10 @@ def first_size_hint(state):
     """Size at a higher notional price on either side, including improved short fills."""
     cfg = state.config
     with localcontext(CONTEXT):
-        cap = state.account.cash * cfg.first_multiple
+        cash = state.account.cash
+        cap = cash * min(cfg.first_multiple, cfg.contract_leverage)
         step = lot(cfg.sz_decimals)
+        examples = []
 
         def quote(side, levels):
             price = next((px for px, size in levels if size > ZERO), None)
@@ -762,13 +777,46 @@ def first_size_hint(state):
             qty = (cap // (price * (1 + _ENTRY_PRICE_ROOM) * step)) * step
             if qty * price < cfg.min_notional:
                 return f"{side}预留后不足最小名义额"
+            notional = qty * price
+            fee = notional * cfg.taker_rate
+            assumed = Account(cash, cash=cash - fee, qty=qty if side == "多" else -qty, cost=notional)
+            liq = liquidation_price(assumed, price, cfg.tiers)
+            examples.append(f"{side}{_n(liq, 2) if liq is not None else '无正价'}")
             return f"{side}{_n(qty)}BTC@{_n(price)}"
 
-        return (
+        text = (
             f"首仓qty参考(按报价上浮{_n(_ENTRY_PRICE_ROOM * 100)}%留量) "
             f"{quote('多', state.book.asks)} {quote('空', state.book.bids)}。"
             "可少开，勿再乘杠杆。限价、补单或预计成交价超出预留须缩量，另核止损预算含费用及滑点"
         )
+        if examples:
+            text += "。假设按上述报价及数量一次吃入(含开仓费、不计滑点)，强平标记价≈" + "/".join(examples)
+        return text
+
+
+def _contract_line(state, view):
+    cfg, account = state.config, state.account
+    tiers = "、".join(
+        f"≥{_n(t['lowerBound'])}限{_n(t['maxLeverage'])}×"
+        for t in cfg.tiers
+    )
+    text = f"HL名义USD分档 {tiers}，维持率=1/(2×档位上限)，跨档累进"
+    if not account.qty:
+        return text + "。毛盈亏=方向×价差×BTC数量，与所选杠杆无关"
+    text += (
+        f"。现档上限{_n(max_leverage(view['notional'], cfg.tiers))}×"
+        f" 初始保证金{_n(view['margin'], 2)} 维持保证金{_n(view['maintenance'], 2)}"
+    )
+    if not state.fresh("Mark"):
+        return text + " 标记失效，强平距离未知"
+    if state.effective_leverage > max_leverage(view["notional"], cfg.tiers):
+        text += " 杠杆超出现档，禁增仓，可减仓或退出"
+    price = liquidation_price(account, state.mark, cfg.tiers)
+    if price is None:
+        return text + " 现仓无正数强平价"
+    side = 1 if account.qty > 0 else -1
+    distance = side * (state.mark - price) / state.mark * 100
+    return text + f" 现仓强平标记价≈{_n(price, 2)} 距标记{_n(distance, 2)}%"
 
 
 def _strategy_lines(state, view, increases, item):
@@ -793,9 +841,11 @@ def _strategy_lines(state, view, increases, item):
         text += f" 首仓≤{_n(cfg.first_multiple)}倍即{_n(p.start_equity * cfg.first_multiple)}"
         if p.opening_notional:
             text += f" 已开{_n(p.opening_notional)}"
-        cap = cfg.exposure_target * max(ZERO, view["equity"])
+        cap = min(cfg.exposure_target, state.effective_leverage) * max(ZERO, view["equity"])
         pending = sum((o.remaining * max(px for px, _ in o.routes(cfg)) for o in increases), ZERO)
         room = max(ZERO, cap - view["notional"] - pending)
+        if state.effective_leverage > max_leverage(view["notional"], cfg.tiers):
+            room = ZERO
         text += f" 总名义≤{_n(cap, 4)} 待增占{_n(pending)} 理论余{_n(room, 4)}"
     else:
         text += f" 首仓≤{_n(cfg.first_multiple)}倍权益"
@@ -863,7 +913,7 @@ def project(state: State, records, excursions=(), *, compact=False) -> dict:
         possible = _reserves(state, live)
         risk = assess(a, cfg, p, state.mark, possible) if p else None
         reserved = risk.reserved if risk else ZERO
-        view = value_account(a, state.mark or Decimal(1), cfg.leverage, cfg.tiers, reserved)
+        view = value_account(a, state.mark or Decimal(1), state.effective_leverage, cfg.tiers, reserved)
         equity, available = view["equity"], view["available"]
         reducible = max(ZERO, abs(a.qty) - sum((o.remaining for o in live if o.reduce_only), ZERO))
         add_left = ZERO
@@ -885,6 +935,8 @@ def project(state: State, records, excursions=(), *, compact=False) -> dict:
             flags.append("盘口失效")
         if "Trade" in state.gaps:
             flags.append("逐笔断流禁ALO/GTC" if cfg.strategy else "逐笔断流禁ALO")
+        elif p and p.exit_book_after_ms is not None:
+            flags.append("待新盘口恢复排队，暂禁ALO/GTC")
         if p and p.uncertain:
             flags.append("回合含数据缺口")
         if equity == available:
@@ -939,10 +991,9 @@ def project(state: State, records, excursions=(), *, compact=False) -> dict:
                     lines.append(_last_entry_fill(state))
         target, buffer = (p.target, p.buffer) if p else cfg.budget(equity)
         if cfg.strategy:
-            cap = cfg.budget(p.start_equity if p else max(ZERO, equity))[0]
-            budget = f"计划亏损上限{_n(cap)} USD"
-            if p:
-                budget += f" 自选预算{_n(target)}"
+            # Historical rounds and replacement intents can carry a tighter
+            # authorization. Present only the amount actually enforceable.
+            budget = f"计划亏损上限{_n(target if p else max(ZERO, target))} USD"
         else:
             budget = f"回合预算{_n(target)} 缓冲{_n(buffer)} USD"
         if risk:
@@ -955,10 +1006,16 @@ def project(state: State, records, excursions=(), *, compact=False) -> dict:
             budget += f" 资金费预留{_n(cfg.funding_reserve)} 压力滑点{_n(cfg.stress_bps)}bp"
         if not p and not cfg.strategy:
             budget += f" 硬止损距首笔{_n(cfg.stop_distance_usd)} USD/BTC"
-        limits = (
-            f"敞口目标/硬限{_n(cfg.exposure_target)}/{_n(cfg.exposure_hard)}倍 杠杆{_n(cfg.leverage)}"
-        )
-        lines.append(f"{budget} {limits}" + (" 全仓" if cfg.strategy else ""))
+        limits = f"敞口目标/硬限{_n(cfg.exposure_target)}/{_n(cfg.exposure_hard)}倍"
+        if cfg.strategy:
+            limits += f" HL全仓杠杆1–{cfg.contract_leverage}×"
+            if p:
+                limits += f" 本回合{_n(state.effective_leverage)}×"
+        else:
+            limits += f" 杠杆{_n(cfg.leverage)}"
+        lines.append(f"{budget} {limits}")
+        if cfg.strategy:
+            lines.append(_contract_line(state, view))
         prices = "整数价" if cfg.sz_decimals == 6 else f"价整数或≤5有效位且≤{6 - cfg.sz_decimals}位小数"
         lines.append(
             f"增仓最小名义{_n(cfg.min_notional)} 数量步长{_n(lot(cfg.sz_decimals))} {prices}"

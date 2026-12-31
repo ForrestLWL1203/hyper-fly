@@ -2,7 +2,7 @@
 
 from decimal import localcontext
 
-from fly.market.candles import MINUTE, WINDOW_MS
+from fly.market.candles import HOLDING_HOURS, HOLDING_MIN_N, MINUTE, REFERENCE_N, WINDOW_MS
 from fly.precision import CONTEXT, decimal
 
 
@@ -225,7 +225,7 @@ def _trends(hl, compact, *, hourly_at=None):
     windows = candles.get("windows", {})
     periods = ("5m", "1h") if compact else ("5m", "15m", "1h", "4h", "12h")
     if hourly_at is not None:
-        periods = ("1h", "4h", "12h")
+        periods = ("1h", "4h", "8h", "12h")
     moves = []
     atr_values = []
     for p in periods:
@@ -237,10 +237,11 @@ def _trends(hl, compact, *, hourly_at=None):
         atr_values.append(windows.get(p, {}).get("atr14_pct") if bar or hourly_at is None else None)
     line = f"收盘{'/'.join(periods)}={_series(moves)}"
     if not compact:
-        atr = _series(atr_values[-3:], signed=False)
+        labels = periods if hourly_at is not None else periods[-3:]
+        atr = _series(atr_values[-len(labels):], signed=False)
         paths = hl.get("rolling_paths", {})
         rolling = _series(paths.get(p, {}).get("change_pct") for p in ("1h", "4h"))
-        line += f" ATR14占比1h/4h/12h={atr} 滚动1h/4h={rolling}"
+        line += f" ATR14占比{'/'.join(labels)}={atr} 滚动1h/4h={rolling}"
         if hourly_at is not None:
             # Candles.trends uses five-minute samples and omits an entire
             # rolling path if any of its closed constituents are missing.
@@ -283,6 +284,25 @@ def _noise(hl, now, *, strategy=False):
             value = _number(windows[period].get("atr14"))
         values.append(_fmt(value if value is not None and value >= 0 else None, 2))
     return ["已收ATR14美元 " + "/".join(periods) + "=" + "/".join(values)]
+
+
+def _holding_ranges(hl, now):
+    """Use the same as-of cutoff for stop sizing and for later review."""
+    windows = hl.get("candles", {}).get("windows", {})
+    if not _latest_bar(windows, "1h", now):
+        return []
+    scale = windows["1h"].get("holding_ranges") or {}
+    n, values = scale.get("n"), scale.get("median_usd")
+    if type(n) is not int or not HOLDING_MIN_N <= n <= REFERENCE_N or not isinstance(values, dict):
+        return ["持有波幅USD 连续样本不足"] if scale else []
+    labels = [f"{h}h" for h in HOLDING_HOURS]
+    ranges = [_number(values.get(key)) for key in labels]
+    if any(v is None or v < 0 for v in ranges):
+        return []
+    typical = "/".join(_fmt(v, 2) for v in ranges)
+    atr = "/".join(_fmt(windows[name].get("atr14"), 2)
+                   if _latest_bar(windows, name, now) else "缺" for name in ("1h", "4h"))
+    return [f"持有波幅USD {'/'.join(labels)}高低差中位数={typical}({n}个已收滚动窗口) ATR14 1h/4h={atr}"]
 
 
 def _volumes(pair, now):
@@ -342,7 +362,7 @@ def _structure(hl, now, *, focus=None):
                 rank = None
             background.append(f"分位{_fmt(rank, 1, unit='%')}(前{n}根)")
 
-    for name in (("1h", "4h", "12h") if focus else ("4h", "12h")):
+    for name in (("1h", "4h", "8h", "12h") if focus else ("4h", "12h")):
         bar = _latest_bar(windows, name, now)
         if bar:
             low, high = _number(bar.get("low")), _number(bar.get("high"))
@@ -360,6 +380,8 @@ def _structure(hl, now, *, focus=None):
             f"UTC昨收{_fmt(day.get('close'))} 涨跌{_fmt(day.get('change_pct'), 2, signed=True, unit='%')}"
             f" 低/高{_fmt(low)}/{_fmt(high)} 标记位置(低0高100){_fmt(position, 1, unit='%')}"
         )
+        if focus and windows["24h"].get("atr14_pct") is not None:
+            background.append("日ATR14占比" + _fmt(windows["24h"]["atr14_pct"], 2, unit="%"))
     return [" ".join(short), " ".join(background)]
 
 
@@ -434,7 +456,7 @@ def _hourly_path(hl, now):
     """A single green bar cannot distinguish a rebound from a sustained move."""
     windows = hl.get("candles", {}).get("windows", {})
     paths = []
-    for name in ("1h", "4h"):
+    for name in ("1h", "4h", "8h", "12h"):
         bar = _latest_bar(windows, name, now)
         if not bar:
             continue
@@ -458,6 +480,7 @@ def _focused_market(snapshot, hl, bn, focus):
         _trends(hl, False, hourly_at=now),
         *structure[1:],
         *_hourly_path(hl, now),
+        *_holding_ranges(hl, now),
         _costs(hl, now, False, hourly=True),
     ]
     if fresh and hour.get("full_history") is True and _prints(hour):

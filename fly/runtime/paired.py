@@ -117,6 +117,9 @@ class PairedSession:
         results = self._dispatch("add", row)
         return next((item for item in results if not item[0]), results[0])
 
+    def set_contract_tiers(self, tiers, recv_ms):
+        self._dispatch("set_contract_tiers", tiers, recv_ms)
+
     def pulse(self, now):
         self._dispatch("pulse", now)
 

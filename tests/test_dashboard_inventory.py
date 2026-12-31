@@ -36,8 +36,9 @@ class PairedInventory(TestCase):
         return row, page["summary"], view.detail(row["id"], state)
 
     def test_pending_has_no_exposure_or_open_then_zero_fill_expiry_disappears(self):
-        self.open(execution="ALO", limit_px="47999", rest_ttl_ms=500)
+        self.open(execution="ALO", limit_px="47999", rest_ttl_ms=500, leverage=3)
         row, summary, detail = self.current()
+        self.assertEqual(row["leverage"], 3)
         self.assertEqual((row["status"], row["qty"], row["notional"]), ("pending", 0, 0))
         self.assertEqual((row["entry"], row["price"], row["pnl"]), (47999, 48000, None))
         self.assertEqual(row["progress"], dict(filled=0, qty=D(".03")))
@@ -96,7 +97,7 @@ class PairedInventory(TestCase):
         self.assertEqual(entry["decisionId"], row["id"])
 
     def test_attached_take_profit_is_cancellable_but_stop_is_separate(self):
-        self.open(plan=dict(take_profit=dict(limit_px="49000", rest_ttl_ms=50000)))
+        self.open(plan=dict(take_profit=dict(limit_px="49000")))
         self.pair.pulse(T + 212)
         row, summary, detail = self.current()
         self.assertEqual((row["pending"], row["tp"], row["stop"]), (1, 49000, 47500))
@@ -113,11 +114,11 @@ class EntryAttribution(TestCase):
         self.init = dict(kind="Init", payload=payload("conservative"))
 
     def test_attached_targets_and_initial_stop_follow_filled_open_after_requote(self):
-        single = dict(take_profit=dict(limit_px="48500", rest_ttl_ms=90000))
+        single = dict(take_profit=dict(limit_px="48500"))
         exact = dict(take_profits=[
-            dict(limit_px=px, qty="0.005", rest_ttl_ms=90000) for px in ("48500", "48600")
+            dict(limit_px=px, qty="0.005") for px in ("48500", "48600")
         ])
-        interval = dict(take_profits=dict(lo="48500", hi="48600", qty="0.009", count=3, rest_ttl_ms=90000))
+        interval = dict(take_profits=dict(lo="48500", hi="48600", qty="0.009", count=3))
         fallback = dict(
             execution="ALO", limit_px="47998", rest_ttl_ms=100,
             on_expiry=dict(action="IOC_REMAINDER", limit_px="48005", until_ms=T + 10000),
@@ -131,9 +132,9 @@ class EntryAttribution(TestCase):
                     (1100, "trade", dict(tid="high", px="48501", side="BUY", qty="0.01")),
                     clock(1400),
                     replies=[
-                        reply(10, "OPEN", plan=PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
+                        reply(10, "OPEN", leverage=3, plan=PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
                         reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
-                        reply(500, "OPEN", plan=dict(PLAN, **targets), replaces_order_id="o1", **options),
+                        reply(500, "OPEN", leverage=3, plan=dict(PLAN, **targets), replaces_order_id="o1", **options),
                     ],
                 )
                 pid, cancellation, entry = (d["command_id"] for d in result["decisions"])
@@ -145,6 +146,7 @@ class EntryAttribution(TestCase):
                                  [("TP", entry), ("OPEN", entry)])
                 _, (row,) = project(state, self.records, {1: state.config.leverage})
                 self.assertEqual(row["id"], pid)
+                self.assertEqual(row["leverage"], 3)
                 self.assertEqual(row["orders"][-1]["decisionId"], pid)
                 self.assertEqual(row["events"][-1]["decisionId"], cancellation)
                 self.assertEqual({o["decisionId"] for o in row["orders"][:-1]}, {entry})

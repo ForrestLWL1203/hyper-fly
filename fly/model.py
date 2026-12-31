@@ -8,7 +8,7 @@ from .precision import CONTEXT, ZERO, decimal, lot, positive
 from .strategies import STRATEGIES
 
 # Commands retain their admission and matching semantics during journal replay.
-CURRENT_POSITION_POLICY = 4
+CURRENT_POSITION_POLICY = 6
 MODEL_REQUEST_BYTES = 256 * 1024
 # Keep half the model envelope for facts/history and allow 512 bytes per
 # uncompressed working order, including its references and pending receipt.
@@ -26,8 +26,7 @@ STRATEGY_FIELDS = (
     "adverse_limit",
 )
 
-# A same-style edit records its derived hard limit, but cannot alter the
-# adverse-add policy, leverage, or any other account or execution setting.
+# Style edits cannot override venue rules or change an existing round's leverage.
 RISK_PROFILE_FIELDS = (
     "strategy", "first_multiple", "exposure_target", "exposure_hard", "risk_target"
 )
@@ -52,6 +51,27 @@ def keys(obj, required="", optional=""):
         raise ValueError("MISSING_FIELD:" + min(missing))
     if extra:
         raise ValueError("UNKNOWN_FIELD:" + min(extra))
+
+
+def entry_leverage(value, limit=None):
+    """A new round must explicitly choose an integer, never inherit its ceiling."""
+    check(type(value) is int and value >= 1, "INVALID_LEVERAGE")
+    if limit is not None:
+        check(value <= limit, "LEVERAGE_LIMIT")
+    return value
+
+
+def validate_tiers(tiers, *, whole):
+    check(isinstance(tiers, list) and tiers, "MISSING_TIERS")
+    last, leverage = None, None
+    for tier in tiers:
+        keys(tier, "lowerBound maxLeverage")
+        low = decimal(tier["lowerBound"])
+        high = positive(tier["maxLeverage"])
+        if whole:
+            check(high == int(high), "INVALID_TIERS")
+        check(low == 0 if last is None else low > last and high <= leverage, "INVALID_TIERS")
+        last, leverage = low, high
 
 
 def integer(value, *, minimum=0):
@@ -106,7 +126,7 @@ def validate_manual(payload):
         )
 
 
-def validate_leg(p, batch=False):
+def validate_leg(p, batch=False, *, position_exit=False):
     if batch:
         keys(p, "qty limit_px execution intent_id", "rest_ttl_ms on_expiry")
         identifier(p["intent_id"])
@@ -117,6 +137,9 @@ def validate_leg(p, batch=False):
     check(p["execution"] in ("ALO", "IOC", "GTC"), "INVALID_EXECUTION")
     if p["execution"] == "IOC":
         check("rest_ttl_ms" not in p and "on_expiry" not in p, "INVALID_IOC_EXPIRY")
+        return
+    if position_exit and "rest_ttl_ms" not in p:
+        check("on_expiry" not in p, "INVALID_EXPIRY")
         return
     integer(p.get("rest_ttl_ms"), minimum=1)
     expiry = p.get("on_expiry", {"action": "CANCEL_WAIT"})
@@ -151,7 +174,7 @@ def _nested_keys(path, obj, required, optional=""):
         raise NestedFieldError(path, exc) from None
 
 
-def validate_management(p, *, range_validator=None):
+def validate_management(p, *, range_validator=None, position_targets=False):
     check(any(k in p for k in ("cancel", "replace", "add", "reduce", "stop_mark_px", "trim")), "EMPTY_PLAN")
     if p.get("trim") is not None:
         _nested_keys("trim", p["trim"], "mark_px qty")
@@ -161,10 +184,11 @@ def validate_management(p, *, range_validator=None):
     refs = list(_nonempty(p["cancel"])) if "cancel" in p else []
     if "replace" in p:
         for index, leg in enumerate(_nonempty(p["replace"])):
-            _nested_keys(f"replace.{index}", leg, "order_id execution limit_px rest_ttl_ms")
+            _nested_keys(f"replace.{index}", leg, "order_id execution limit_px", "rest_ttl_ms")
             check(leg["execution"] in ("ALO", "GTC"), "INVALID_REPLACEMENT")
             positive(leg["limit_px"])
-            integer(leg["rest_ttl_ms"], minimum=1)
+            if "rest_ttl_ms" in leg or not position_targets:
+                integer(leg.get("rest_ttl_ms"), minimum=1)
             refs.append(leg["order_id"])
     check(all(isinstance(ref, str) and ref for ref in refs), "INVALID_ORDER")
     check(len(refs) == len(set(refs)), "DUPLICATE_ORDER")
@@ -177,7 +201,7 @@ def validate_management(p, *, range_validator=None):
                 continue
             for index, leg in enumerate(_nonempty(p[group])):
                 _nested_keys(f"{group}.{index}", leg, "qty execution limit_px", "rest_ttl_ms")
-                validate_leg(leg)
+                validate_leg(leg, position_exit=position_targets and group == "reduce")
     for field in ("stop_mark_px", "restore_qty", "min_profit_usd"):
         if field in p:
             positive(p[field])
@@ -207,7 +231,7 @@ def validate_command(p):
     keys(
         p,
         base,
-        "order_id direction plan plan_id batch_id legs qty limit_px execution trigger "
+        "order_id direction plan plan_id batch_id legs qty limit_px execution trigger leverage "
         "rest_ttl_ms on_expiry replaces_order_id intent_id release_reductions complete_entry position_policy " + MANAGEMENT_FIELDS,
     )
     for name in ("command_id", "decision_id", "snapshot_id", "plan_id", "intent_id", "batch_id"):
@@ -220,7 +244,7 @@ def validate_command(p):
         check(supports_policy(p), "INVALID_POSITION_POLICY")
     if action == "MANAGE":
         keys(p, base + " plan_id", MANAGEMENT_FIELDS + " position_policy")
-        validate_management(p)
+        validate_management(p, position_targets=supports_policy(p, 5))
         return
     if action == "PROTECT":
         keys(p, base + " stop_mark_px")
@@ -251,6 +275,9 @@ def validate_command(p):
                 positive(p[name])
     if action == "OPEN":
         opt += " direction plan"
+        if supports_policy(p, 6):
+            opt += " leverage"
+            entry_leverage(p.get("leverage"))
         if "trigger" in p:
             opt += " trigger"
             check(supports_policy(p, 4) and p.get("execution") == "IOC"
@@ -270,27 +297,33 @@ def validate_command(p):
         if "take_profits" in plan:
             check("take_profit" not in plan and "stop_mark_px" in plan, "INVALID_TAKE_PROFIT")
             for tp in _nonempty(plan["take_profits"]):
-                keys(tp, "qty limit_px rest_ttl_ms")
+                keys(tp, "qty limit_px", "rest_ttl_ms")
                 positive(tp["qty"])
                 positive(tp["limit_px"])
-                integer(tp["rest_ttl_ms"], minimum=1)
+                if "rest_ttl_ms" in tp or not supports_policy(p, 5):
+                    integer(tp.get("rest_ttl_ms"), minimum=1)
         if "stop_mark_px" in plan or "risk_usd" in plan:
             positive(plan.get("stop_mark_px"))
-            positive(plan.get("risk_usd"))
+            if supports_policy(p, 5):
+                check("risk_usd" not in plan, "UNEXPECTED_RISK")
+            else:
+                positive(plan.get("risk_usd"))
         check(
             type(plan["allow_adverse_add"]) is bool and decimal(plan["max_added_qty"]) >= 0,
             "INVALID_ADD_PLAN",
         )
         if "take_profit" in plan:
             tp = plan["take_profit"]
-            keys(tp, "limit_px rest_ttl_ms")
+            keys(tp, "limit_px", "rest_ttl_ms")
             positive(tp["limit_px"])
-            integer(tp["rest_ttl_ms"], minimum=1)
+            if "rest_ttl_ms" in tp or not supports_policy(p, 5):
+                integer(tp.get("rest_ttl_ms"), minimum=1)
+    position_exit = action in ("REDUCE", "CLOSE") and supports_policy(p, 5)
     if "legs" in p:
         keys(p, base + " plan_id batch_id legs", opt)
         check(isinstance(p["legs"], list) and p["legs"], "INVALID_LEGS")
         for leg in p["legs"]:
-            validate_leg(leg, True)
+            validate_leg(leg, True, position_exit=position_exit)
         check(len({leg["intent_id"] for leg in p["legs"]}) == len(p["legs"]), "DUPLICATE_INTENT")
     else:
         keys(
@@ -298,7 +331,7 @@ def validate_command(p):
             base + " qty limit_px execution",
             opt + " intent_id rest_ttl_ms on_expiry replaces_order_id",
         )
-        validate_leg(p)
+        validate_leg(p, position_exit=position_exit)
         if "replaces_order_id" in p:
             check(isinstance(p["replaces_order_id"], str) and p["replaces_order_id"], "INVALID_ORDER")
 
@@ -330,6 +363,9 @@ class Event:
                 keys(pos, "qty entry_px")
                 check(decimal(pos["qty"]) != ZERO, "ZERO_POSITION")
                 positive(pos["entry_px"])
+        elif kind == "ConfigChanged" and "contract_tiers" in p:
+            keys(p, "contract_tiers")
+            validate_tiers(p["contract_tiers"], whole=True)
         elif kind == "ConfigChanged" and "risk_profile" in p:
             keys(p, "risk_profile")
             keys(p["risk_profile"], " ".join(RISK_PROFILE_FIELDS))
@@ -497,7 +533,7 @@ class Config:
             check(cfg.first_multiple == 0 and cfg.adverse_limit == 0, "INVALID_STRATEGY")
         else:
             check(cfg.strategy in STRATEGIES, "INVALID_STRATEGY")
-            check(0 < cfg.first_multiple <= cfg.exposure_target <= cfg.leverage, "INVALID_FIRST_LIMIT")
+            check(0 < cfg.first_multiple <= cfg.exposure_target, "INVALID_FIRST_LIMIT")
             check(cfg.stop_distance_usd == 0, "CONFLICTING_PROTECTION")
         check(0 <= cfg.taker_rate < 1 and -1 < cfg.maker_rate < 1, "INVALID_FEE")
         check(
@@ -506,14 +542,7 @@ class Config:
             and cfg.funding_reserve >= 0,
             "INVALID_RESERVE",
         )
-        check(isinstance(cfg.tiers, list) and cfg.tiers, "MISSING_TIERS")
-        last, leverage = None, None
-        for tier in cfg.tiers:
-            keys(tier, "lowerBound maxLeverage")
-            low = decimal(tier["lowerBound"])
-            high = positive(tier["maxLeverage"])
-            check(low == 0 if last is None else low > last and high <= leverage, "INVALID_TIERS")
-            last, leverage = low, high
+        validate_tiers(cfg.tiers, whole=bool(cfg.strategy))
         for obj, mode in [(cfg.risk_target, "equity_fraction"), (cfg.risk_buffer, "target_fraction")]:
             keys(obj, "mode value")
             check(obj["mode"] in ("fixed_usd", mode), "INVALID_RISK_MODE")
@@ -527,6 +556,11 @@ class Config:
                 "INVALID_STRATEGY_RISK",
             )
         return cfg
+
+    @property
+    def contract_leverage(self):
+        """Smallest-notional tier. Config.leverage is only for legacy rounds."""
+        return int(positive(self.tiers[0]["maxLeverage"]))
 
     def changed(self, patch):
         keys(patch, "", " ".join(self.mutable_fields()))

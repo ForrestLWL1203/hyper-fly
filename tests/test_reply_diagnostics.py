@@ -25,7 +25,7 @@ from tests.test_model_gateway import scenario
 MANAGED = dict(HELD, strategy="aggressive", execution_plan=1,
                actions=[*HELD["actions"], "MANAGE", "PROTECT"],
                range_plan={"v": 1, "kinds": ["ADD", "REDUCE"]})
-FLAT = dict(ITEM, strategy="conservative", execution_plan=1)
+FLAT = dict(ITEM, strategy="conservative", execution_plan=1, program_budget=1)
 HELD_WAIT = dict(WAIT, plan_state="valid")
 REDUCE = dict(BASE, action="REDUCE", plan_state="valid", ttl_ms=30000, **LEG)
 MANAGE = dict(BASE, action="MANAGE", plan_state="valid", ttl_ms=30000)
@@ -119,15 +119,14 @@ class ReplyDiagnosticsTests(TestCase):
             ("REPLY_SIZE_PRICE", dict(REDUCE, limit_px=48000)),
             ("REPLY_WATCH", dict(HELD_WAIT, watch=[dict(WATCH, id="bad")])),
             ("REPLY_STOP", dict(MANAGE, action="PROTECT")),
-            ("REPLY_RISK", dict(OPEN, plan=dict(OPEN["plan"], stop_mark_px="47000"))),
+            ("REPLY_RISK", dict(REDUCE, action="ADD", min_profit_usd="-1")),
             ("REPLY_MANAGE", MANAGE),
             ("REPLY_RANGE", dict(MANAGE, add={"mode": "invalid"})),
         )
         self.assertEqual({r[0] for r in rows}, REPLY_DIAGNOSTICS)
         for expected, obj in rows:
             with self.subTest(status=expected):
-                item = FLAT if expected == "REPLY_RISK" else MANAGED
-                status, action = gateway._interpret(item, choice(obj), COUNTS, 10, ())
+                status, action = gateway._interpret(MANAGED, choice(obj), COUNTS, 10, ())
                 self.assertEqual((status, action), (expected, None))
                 self.assertIn(status, _REASON)
                 self.assertNotIn(status, _CALL_ALERTS)

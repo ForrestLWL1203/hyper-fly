@@ -79,6 +79,8 @@ def _allowed(url, body):
             check(params[key].isdigit(), "INVALID_TIME_OR_LIMIT")
         return
     check(url == "https://api.hyperliquid.xyz/info" and isinstance(body, dict), "UNEXPECTED_ENDPOINT")
+    if body == {"type": "meta"}:
+        return
     if body.get("type") == "fundingHistory":
         check(
             {"type", "coin", "startTime"} <= body.keys() <= {"type", "coin", "startTime", "endTime"}

@@ -13,11 +13,11 @@ from tests.test_decision_protocol import raw
 
 
 def target(price):
-    return dict(qty="0.01", limit_px=str(price), rest_ttl_ms=5000)
+    return dict(qty="0.01", limit_px=str(price))
 
 
 def limit(price, qty="0.01"):
-    return dict(target(price), qty=qty, execution="GTC")
+    return dict(target(price), qty=qty, execution="GTC", rest_ttl_ms=5000)
 
 
 class ExecutionViews(TestCase):

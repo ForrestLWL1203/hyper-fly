@@ -53,7 +53,7 @@ class StrategyTests(unittest.TestCase):
                     style_use="APPLIED",
                     why="旧风格入场信号",
                     plan=dict(
-                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="25"
+                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
                     ),
                 )
             else:

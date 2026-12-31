@@ -394,7 +394,9 @@ def freeze(
             "prior": prior,
             "opening": opening,
             "held": bool(state.account.qty),
-            "alo": "Trade" not in state.gaps,
+            "alo": "Trade" not in state.gaps and not (
+                state.plan and state.plan.exit_book_after_ms is not None
+            ),
             "market": market_lines(market, focus=focus),
             "news": news_lines(events),
             # Keep the historical decision.1 fingerprint reproducible. Decision

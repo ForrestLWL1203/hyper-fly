@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from fly.market.__main__ import main
+from fly.market.candles import DAY, HOUR
 from fly.market.collector import collect
 from fly.market.journal import Archive, replay
 from fly.market.model import canonical
@@ -120,6 +121,32 @@ class JournalTests(unittest.TestCase):
             with Archive(self.path) as reader:
                 self.assertEqual(reader.snapshot(), expected)
             self.assertEqual(writer.snapshot(through=1)["through_cursor"], 1)
+
+    def test_replayed_holding_ranges_and_long_bars_follow_seed_receipt(self):
+        end = 2 * DAY
+        rows = [[i * HOUR, "100", "105", "99", "101", "1"] for i in range(48)]
+        repair = rows.pop(-2)
+        with Archive(self.path, create=True) as writer:
+            for offset, batch in enumerate((rows, [repair])):
+                writer.add(
+                    dict(
+                        venue="hl",
+                        kind="seed",
+                        recv_ms=end + offset,
+                        payload={"interval": "1h", "rows": batch},
+                    )
+                )
+            live = writer.snapshot()
+        with Archive(self.path) as reader:
+            before = reader.snapshot(as_of=end)["venues"]["hl"]["candles"]["windows"]
+            self.assertIsNone(before["8h"]["closed"])
+            self.assertEqual(before["1h"]["holding_ranges"]["n"], 0)
+            self.assertEqual(reader.snapshot(), live)
+            candles = reader.snapshot(compact=True)["venues"]["hl"]["candles"]
+            for name in ("8h", "12h", "24h"):
+                self.assertEqual(candles[name]["change_pct"], "1")
+            windows = live["venues"]["hl"]["candles"]["windows"]
+            self.assertEqual(windows["1h"]["holding_ranges"]["median_usd"]["3h"], "6")
 
     def test_stable_reader_commit_and_mutable_producer_buffers(self):
         row = book()

@@ -1,17 +1,27 @@
 """Compare the full review request with its read-only, indexed reconstruction."""
 
 from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from fly.review import history
 from fly.review.brief import window
+from fly.review.prompt import render
 from fly.review.reader import ReviewReader
 from fly.runtime import retention
+from fly.runtime.session import LiveSession
+from fly.runtime.worker import Completion
 from fly.store import Store
+from fly.strategies import payload
 from tests import test_review_window as fixture
-from tests.market.test_paper import T, mark, settlement, stream, trade
+from tests.market.test_paper import T, book, mark, settlement, stream, trade
+from tests.test_decision_protection import PLAN, PROTECT
+from tests.test_decision_protocol import raw
+from tests.test_review_prompt import body
 from tests.test_review_window import NOON
+from tests.test_runtime_session import Controlled
 
 
 class ReviewReaderTests(unittest.TestCase):
@@ -58,6 +68,40 @@ class ReviewReaderTests(unittest.TestCase):
         self.assertFalse(row["cross_window"])
         self.assertEqual(row["entry_why"], "验证执行")
         self.assertEqual(row["style_hash"], approved["style_hash"])
+
+    def test_cut_retains_initial_stop_and_entry_volatility_after_tightening(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "paper.sqlite"
+        volatility = "持有波幅USD 1h/2h/3h/4h高低差中位数=240/360/420/510(30个已收滚动窗口) ATR14 1h/4h=250/530"
+        with Store(path, compact=True) as db:
+            worker = Controlled(db)
+            actor = LiveSession(db, worker, start_ms=NOON - 500, payload=payload("aggressive"))
+            at = NOON - 500 - T
+            with patch("fly.decision.market._holding_ranges", return_value=[volatility]):
+                for tick in stream(mark(at), book(at)):
+                    actor.add(tick)
+                actor.pulse(NOON - 499)
+            worker.answer("OPEN", plan=PLAN, basis_tf="8h", horizon_min=180, next_min=5)
+            actor.pulse(NOON - 490)
+            actor.pulse(NOON - 389)
+            request = worker.requests[-1]
+            worker.ready = Completion(
+                "d-" + request["snapshot_hash"], "CANDIDATE", raw(dict(PROTECT, id=request["id"]))
+            )
+            actor.pulse(NOON - 380)
+            actor.pulse(NOON - 379)
+            self.assertEqual(actor.state.plan.stop, D("47800"))
+            actor.add(next(stream(mark(NOON - T))))
+            actor.close(NOON + 100)
+            expected = window(db, preview=True, start_ms=NOON + 1)
+        with ReviewReader(path) as reader:
+            actual = window(reader, preview=True, start_ms=NOON + 1)
+        self.assertEqual(actual, expected)
+        packet = body(render(actual))
+        card = dict(zip(packet["round_fields"].split(), packet["rounds"][0], strict=True))
+        self.assertEqual(card["entry_context"], dict(
+            first_px="48001", initial_stop="47500", basis_tf="8h", horizon_min=180, volatility=volatility, leverage=5,
+            entry_btc="0.01000", gross_to_stop_usd="5.01000", cap_usd="100.00",
+        ))
 
     def test_resting_queue_and_split_fills_keep_one_entry(self):
         a = self.a

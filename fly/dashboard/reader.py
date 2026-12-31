@@ -10,7 +10,7 @@ from time import time_ns
 from fly.decision.wire import _UNSAFE
 from fly.ledger import Account
 from fly.model import Config, check
-from fly.precision import CONTEXT, positive
+from fly.precision import CONTEXT
 from fly.state import State
 from fly.store import Store, _digest, _json, _unpack
 from fly.strategies import STRATEGIES, payload
@@ -64,16 +64,7 @@ class _View(Store):
         check(next(fills, None) is None, "MISSING_FILL")
 
     def leverages(self):
-        result = {}
-        prior = None
-        for (
-            version,
-            body,
-        ) in self.db.execute("""SELECT c.version,i.payload FROM config_versions c
-                JOIN inputs i USING(event_id) ORDER BY c.version"""):
-            prior = positive(_unpack(body).payload.get("leverage", prior))
-            result[version] = prior
-        return result
+        return dict(decisions._leverages(self.db))
 
 
 def _status(path, session, now):

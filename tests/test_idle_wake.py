@@ -255,6 +255,9 @@ class IdleWakeTests(_EntrySession):
         self.actor.pulse(T + due + 1)
         self.assertEqual(len(self.worker.requests), 2)
         self.assertIn("SCHEDULED", self.actor.log["wake"]["reasons"])
+        message = self.worker.requests[-1]["messages"][-1]["content"]
+        self.assertIn("对照上轮review判断变化", message)
+        self.assertNotIn("价格路径已完成", message)
         self.finish(due + 2)
 
     def calendar_in_20_minutes(self):

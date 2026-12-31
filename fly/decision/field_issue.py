@@ -14,7 +14,7 @@ _NAMES = frozenset("""
     restore_qty mark_px symbol side leverage price size stop_loss stop_px type reduce_only
 """.split())
 _KINDS = dict(extra="多余字段", missing="缺少字段", object="应为对象", text="应为字符串",
-              integer="应为整数", invalid="字段无效", conflict="字段冲突")
+              integer="应为整数", range="超出允许范围", invalid="字段无效", conflict="字段冲突")
 
 
 def field_name(name):
@@ -77,7 +77,7 @@ def describe(issue, *, feedback=False):
     return f"{_KINDS[kind]} {label}"
 
 
-def leg_issue(obj, executions):
+def leg_issue(obj, executions, *, position_exit=False):
     """Shared by the initial shape check and diagnostics for the same reply."""
     legs = obj.get("legs", [obj])
     if not isinstance(legs, list) or not legs:
@@ -92,6 +92,8 @@ def leg_issue(obj, executions):
             if not isinstance(leg.get(key), str):
                 return ("text" if key in leg else "missing"), prefix + key
         if leg["execution"] in ("ALO", "GTC") and type(leg.get("rest_ttl_ms")) is not int:
+            if position_exit and "rest_ttl_ms" not in leg and "on_expiry" not in leg:
+                continue
             return ("integer" if "rest_ttl_ms" in leg else "missing"), prefix + "rest_ttl_ms"
     return None
 

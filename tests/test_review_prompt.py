@@ -112,13 +112,25 @@ class ReviewPromptTests(unittest.TestCase):
         for strategy in (None, "aggressive", "conservative"):
             with self.subTest(strategy=strategy):
                 text = prompt.template(strategy)
-                self.assertIn("1h/4h趋势", text)
+                self.assertIn("1h/4h/8h/12h趋势", text)
+                self.assertIn("日线只作背景", text)
+                self.assertIn("相近时长振幅中位数和ATR14", text)
+                self.assertIn("勿建议放宽已有止损", text)
                 self.assertIn("无需各周期一致", text)
                 self.assertIn("15m结果仅诊断时机", text)
                 self.assertIn("原计划时点plan与1h", text)
                 self.assertIn("原入场依据", text)
                 self.assertIn("无最低持仓时长", text)
                 self.assertIn("风险骤增可立即减仓或全平", text)
+
+    def test_evolved_style_still_gets_structural_protection_and_target_lifecycle(self):
+        for strategy in ("aggressive", "conservative"):
+            texts = Texts.read(trader=strategy, saved_style="分批兑现，评估余仓。")
+            self.assertEqual(texts.style, "分批兑现，评估余仓。")
+            for term in ("1h/4h/8h/12h", "日线只作背景", "先定止损再定仓", "结构价位",
+                         "历史振幅中位数和ATR14", "只能收紧", "无最低持有时间", "随仓有效"):
+                self.assertIn(term, texts.system)
+            self.assertIn("勿将复核时间当到期", prompt.template(strategy))
 
     def test_add_decisions_intents_and_consumed_slots_are_separate_in_review(self):
         data = brief(case(1, add_count=2, add_decisions=1, adverse_adds=2), case(2))

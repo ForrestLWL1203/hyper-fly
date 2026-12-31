@@ -50,6 +50,11 @@ class State:
     execution_version: int = 1
 
     @property
+    def effective_leverage(self):
+        """Flat valuation has zero notional. Pending entries already have an owner."""
+        return self.plan.margin_leverage(self.config) if self.plan else self.config.leverage
+
+    @property
     def manage_paused(self):
         """A paused v2 account may only manage its existing exposure."""
         return self.execution_version == 2 and self.mode == "PAUSED" and bool(self.account.qty)

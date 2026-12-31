@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_CEILING, localcontext
 from struct import Struct
 import zlib
 
-from fly.model import check, integer
+from fly.model import CURRENT_POSITION_POLICY, check, integer
 from fly.orders import Plan, build_orders
 from fly.precision import CONTEXT, lot, quantize_perp_price
 from fly.risk import assess
@@ -114,8 +114,8 @@ def _can_open(state):
                 long = direction == "LONG"
                 bound = min(best, state.mark) if long else max(best, state.mark)
                 probe = bound - step if long else bound + step
+                cmd.update(position_policy=CURRENT_POSITION_POLICY, leverage=cfg.contract_leverage)
                 cmd["plan"].update(
-                    risk_usd=cfg.budget(state.account.cash)[0],
                     stop_mark_px=quantize_perp_price(probe, cfg.sz_decimals, is_buy=long),
                 )
             plan = Plan.open(cmd, cfg, state.account.cash)

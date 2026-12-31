@@ -10,8 +10,8 @@ def _identity(state, order, serial):
             or o.fallback_px is not None or o.order_id in state.receipts
             or o.plan_id != state.plan.plan_id):
         return None
-    if o.status == "RESTING" and o.accepted_ms + o.ttl > state.now:
-        timing = o.accepted_ms
+    if o.status == "RESTING" and (o.position_bound or o.accepted_ms + o.ttl > state.now):
+        timing = o.accepted_ms, o.reason
     elif o.status == "PENDING" and state.plan.position_policy >= 4:
         timing = state.timers["ARRIVE/" + o.order_id][0], o.valid_until_ms
     else:
@@ -76,7 +76,7 @@ def remaining_targets(state, number):
         used = level.get("allocated", ZERO)
         allocated += used
         price = decimal(level["limit_px"])
-        ttl = level["rest_ttl_ms"] - elapsed
+        ttl = level["rest_ttl_ms"] - elapsed if "rest_ttl_ms" in level else None
         if level.get("due"):
             pending.append(((level["due"], ttl, i), price))
         if qty > used:
@@ -93,7 +93,8 @@ def remaining_targets(state, number):
                 amount = (f"{b-a}档各{amount}至{number(items[b-1][1])}"
                           f"步{number(items[a+1][1] - px)}")
             expiry = "首成起" if p.started_ms is None else "余"
-            parts.append(amount + (f"({expiry}{ttl}ms)" if ttl > 0 else "(已过期)"))
+            parts.append(amount + ("(随仓有效)" if ttl is None else
+                                   f"({expiry}{ttl}ms)" if ttl > 0 else "(已过期)"))
         return "/".join(parts)
 
     text = f" 附带止盈累计已分配{number(allocated)}" if allocated else " 附带止盈"

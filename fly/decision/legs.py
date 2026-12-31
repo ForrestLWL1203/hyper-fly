@@ -78,8 +78,9 @@ def validate_trade(
                 target = plan["take_profit"]
                 tp = _price(target["limit_px"], sz_decimals, is_buy=not buy)
                 # TP starts at the first fill and must survive its own submission.
-                tp_ttl = integer(target["rest_ttl_ms"], minimum=1)
-                check(tp_ttl > order_latency_ms, "INVALID_TP_WINDOW")
+                tp_ttl = target.get("rest_ttl_ms")
+                if tp_ttl is not None:
+                    check(integer(tp_ttl, minimum=1) > order_latency_ms, "INVALID_TP_WINDOW")
 
         total = ZERO
         last_fill = arrival
@@ -89,7 +90,8 @@ def validate_trade(
             prices = [leg["limit_px"]]
             if leg["execution"] in ("ALO", "GTC"):
                 check(allow_alo is True, "TRADE_GAP")
-                ttl = integer(leg["rest_ttl_ms"], minimum=1)
+                ttl = (0 if action in ("REDUCE", "CLOSE") and "rest_ttl_ms" not in leg
+                       else integer(leg["rest_ttl_ms"], minimum=1))
                 canceled = integer(arrival + ttl + cancel_latency_ms)
                 last_fill = max(last_fill, canceled)
                 expiry = leg.get("on_expiry", {})
@@ -111,7 +113,7 @@ def validate_trade(
                 if tp is not None:
                     check(tp > px if buy else tp < px, "INVALID_TAKE_PROFIT")
 
-        if tp is not None:
+        if tp is not None and tp_ttl is not None:
             integer(last_fill + tp_ttl + cancel_latency_ms)
         if action == "OPEN" and "take_profits" in plan:
             check(allow_alo is True, "TRADE_GAP")
@@ -119,8 +121,9 @@ def validate_trade(
             for target in plan["take_profits"]:
                 planned += _size(target["qty"], sz_decimals)
                 price = _price(target["limit_px"], sz_decimals, is_buy=not buy)
-                check(target["rest_ttl_ms"] > order_latency_ms, "INVALID_TP_WINDOW")
-                integer(last_fill + target["rest_ttl_ms"] + cancel_latency_ms)
+                if "rest_ttl_ms" in target:
+                    check(target["rest_ttl_ms"] > order_latency_ms, "INVALID_TP_WINDOW")
+                    integer(last_fill + target["rest_ttl_ms"] + cancel_latency_ms)
                 check(price > entry_bound if buy else price < entry_bound, "INVALID_TAKE_PROFIT")
             check(planned <= total, "REDUCE_LIMIT")
         if action == "REDUCE":

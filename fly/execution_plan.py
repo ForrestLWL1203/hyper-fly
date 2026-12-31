@@ -302,8 +302,11 @@ def validate_targets(s, plan, entries):
         check(quantize_perp_price(px, cfg.sz_decimals, is_buy=plan.side < 0) == px, "PRICE_PRECISION")
         check(quantize_size(qty, cfg.sz_decimals) == qty, "SIZE_PRECISION")
         check(plan.side * px > worst, "INVALID_TAKE_PROFIT")
-        check(level["rest_ttl_ms"] > cfg.order_latency_ms, "INVALID_TP_WINDOW")
-        integer(level["rest_ttl_ms"] + latest + cfg.cancel_latency_ms)
+        if "rest_ttl_ms" in level:
+            check(level["rest_ttl_ms"] > cfg.order_latency_ms, "INVALID_TP_WINDOW")
+            integer(level["rest_ttl_ms"] + latest + cfg.cancel_latency_ms)
+        else:
+            check(cfg.strategy, "INVALID_TP_WINDOW")
         total += qty
     check(total <= sum(o.qty for o in entries), "REDUCE_LIMIT")
 
@@ -337,12 +340,14 @@ def attach(r):
     for i, t in enumerate(plan.ladder):
         if not t.get("due"):
             continue
-        until = plan.started_ms + t["rest_ttl_ms"]
-        ttl = until - s.now - s.config.order_latency_ms
+        persistent = "rest_ttl_ms" not in t
+        if persistent and target_block(s):
+            continue
+        until, ttl = target_window(s, t, plan.started_ms)
         qty = min(t.pop("due"), free)
         r.dirty = True
         try:
-            check(ttl > 0, "EXPIRED")
+            check(persistent or ttl > 0, "EXPIRED")
             check(qty > 0, "REDUCE_LIMIT")
             plan.tp_generation += 1
             oid = f"~tp/{plan.plan_id}/{plan.tp_generation}"
@@ -359,10 +364,33 @@ def attach(r):
             r.record("TP_UNAVAILABLE", plan_id=plan.plan_id, reason=str(exc))
 
 
-def defer_target(r, order):
-    """A mismatched receipt cannot authorize a new trade, even a reduction."""
+def target_window(s, target, start_ms):
+    """Arrival authorization and resting lifetime are independent."""
+    arrival = s.now + s.config.order_latency_ms
+    if "rest_ttl_ms" not in target:
+        return arrival + 1, 0
+    until = start_ms + target["rest_ttl_ms"]
+    return until, until - arrival
+
+
+def target_block(s):
+    """Do not reactivate an unaccepted target before checking its stop."""
+    if s.receipts or s.frozen:
+        return "RECONCILING"
+    if "Trade" in s.gaps:
+        return "TRADE_GAP"
+    if not s.fresh("Mark"):
+        return "STALE_MARK"
+    if not s.fresh("Book") or s.plan.exit_book_after_ms is not None:
+        return "STALE_BOOK"
+
+
+def defer_target(r, order, reason="RECONCILING"):
+    """Restore only the unaccepted quantity, never a filled or canceled slice."""
     plan = r.s.plan
     if plan.ladder:
         level = plan.ladder[int(order.batch_id.rsplit(".", 1)[1])]
         level["due"] = level.get("due", ZERO) + order.remaining
-    r.finish(order, "RECONCILING")
+    elif plan.tp and not plan.exit_reason:
+        plan.tp_refresh = True
+    r.finish(order, reason)

@@ -291,7 +291,7 @@ def summary(state: State, records: Iterable[dict]) -> dict:
         valuation = state.mark if a.qty or state.mark else Decimal(1)
         account = {
             **asdict(a),
-            **value_account(a, valuation, cfg.leverage, cfg.tiers, reserved),
+            **value_account(a, valuation, state.effective_leverage, cfg.tiers, reserved),
             "entry_px": a.entry_px,
             "reserved": reserved,
             "mark": state.mark or None,

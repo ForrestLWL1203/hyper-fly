@@ -199,6 +199,8 @@ def owner(root, *, mode, strategy, model, held=None, model_ref=None):
                     db.execute("ALTER TABLE control ADD COLUMN manual TEXT")
                 if "model_ref" not in columns:
                     db.execute("ALTER TABLE control ADD COLUMN model_ref TEXT")
+                if "profile_leverage" not in columns:
+                    db.execute("ALTER TABLE control ADD COLUMN profile_leverage INTEGER")
                 row = db.execute(_SELECT).fetchone()
                 pending = row["pending"] if row and row["pending"] in _ALLOWED[mode] else None
                 error = None
@@ -228,8 +230,8 @@ def owner(root, *, mode, strategy, model, held=None, model_ref=None):
                 rev = (row["revision"] if row else 0) + 1
                 db.execute(
                     """INSERT OR REPLACE INTO control
-                       (id,mode,revision,pending,error,strategy,model,target,origin,manual,model_ref)
-                       VALUES(1,?,?,?,?,?,?,?,?,?,?)""",
+                       (id,mode,revision,pending,error,strategy,model,target,origin,manual,model_ref,profile_leverage)
+                       VALUES(1,?,?,?,?,?,?,?,?,?,?,2)""",
                     (mode, rev, pending, error, strategy, model, target, origin, manual, model_ref),
                 )
             try:

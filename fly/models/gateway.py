@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+import json
 import os
 import re
 from time import monotonic_ns, time_ns
@@ -12,7 +13,7 @@ from fly.decision.protocol import SCHEMA
 from fly.decision.wire import STYLE_USES, _UNSAFE, decode
 from fly.market.model import canonical, digest
 from fly.model import MODEL_REQUEST_BYTES, check, integer
-from fly.replay import load_json
+from fly.replay import _pairs, load_json
 from fly.strategies import STRATEGIES
 
 from . import adapters, transport
@@ -230,7 +231,11 @@ def _isolated_format_error(code, item, choice, secrets):
     )
 
 
-def _diagnose_rejection(error, text, secrets, issues):
+class _FloatToken(str):
+    """Tag rejected number literals for diagnostics without coercing a trade value."""
+
+
+def _diagnose_rejection(error, text, secrets, issues, item):
     """Describe a rejected reply without repairing it, keeping it or allowing a retry."""
     code = str(error)
     if _sensitive(text, secrets) or _UNSAFE.search(text):
@@ -246,6 +251,21 @@ def _diagnose_rejection(error, text, secrets, issues):
         if code != "NOT_JSON" or r"\u00" in text:
             return "INVALID_REPLY"
         if str(error).startswith("DECIMAL_STRING_REQUIRED:"):
+            # The strict loader rejected this reply before wire field checks.
+            # An unquoted decimal leverage is not a size/price mistake.
+            if item.get("max_leverage") is not None:
+                try:
+                    rejected = json.loads(text, object_pairs_hook=_pairs, parse_float=_FloatToken)
+                    decoded = canonical(rejected)
+                except (ValueError, RecursionError):
+                    return "REPLY_JSON"
+                if _sensitive(decoded, secrets) or _UNSAFE.search(decoded):
+                    return "INVALID_REPLY"
+                if (isinstance(rejected, dict) and rejected.get("action") == "OPEN"
+                        and isinstance(rejected.get("leverage"), _FloatToken)):
+                    if issues is not None:
+                        issues.append("OPEN:integer:leverage")
+                    return "REPLY_FIELDS"
             return "REPLY_SIZE_PRICE"
         return "REPLY_JSON"
     if _sensitive(raw, secrets) or _UNSAFE.search(raw) or not isinstance(obj, dict):
@@ -303,7 +323,7 @@ def _interpret(item, choice, usage, latency, secrets, *, issues=None):
             and item.get("strategy") in STRATEGIES
             and item.get("execution_plan") == 1
         ):
-            return _diagnose_rejection(error, choice["message"]["content"], secrets, issues), None
+            return _diagnose_rejection(error, choice["message"]["content"], secrets, issues, item), None
         return (code if code in _ERRORS else "INVALID_REPLY"), None
     # Scan decoded content too, so an escaped credential cannot reach the paper ledger.
     try:

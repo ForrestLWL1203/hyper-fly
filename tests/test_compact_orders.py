@@ -161,7 +161,8 @@ class CompactOrderTests(TestCase):
     def test_review_receives_identical_market_performance_and_adverse_evidence(self):
         case = plans.OrderPlanTests()
         self.addCleanup(case.doCleanups)
-        plan = dict(plans.PLAN, take_profits=targets(10, 49000))
+        plan = dict(plans.PLAN, take_profits=[dict(qty="0.001", limit_px=str(49000 + 10*i))
+                                             for i in range(10)])
         s = case.paper([reply(10, "OPEN", plan=plan), reply(300, held=True)])
         facts = case.cuts[300][0].facts
         evidence = []

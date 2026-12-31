@@ -193,6 +193,21 @@ class RangeReviewTests(TestCase):
         self.assertLessEqual(len(summary["range_cases"]), 3)
         self.assertEqual(summary["omitted"]["range_cases"] + len(summary["range_cases"]), 500)
 
+    def test_position_bound_exit_ranges_do_not_fabricate_a_deadline(self):
+        for kind in ("TP", "REDUCE"):
+            data = brief()
+            data["strategy"] = "aggressive"
+            current = spec(kind)
+            del current["rest_ttl_ms"]
+            for fields in (current, spec(kind)):
+                row = decision("case", fields, style_hash=data["style_hash"])
+                data["range_cases"] = summarize(self.state, [row])
+                card, = body(render(data))["range_cases"]
+                if fields is current:
+                    self.assertNotIn("ttl_ms", card)
+                else:
+                    self.assertEqual(card["ttl_ms"], 60000)
+
     def test_review_replays_committed_ranges_without_changing_trade_totals(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         cases = []
@@ -253,8 +268,7 @@ class RangeReviewTests(TestCase):
                 actor.pulse(T + 1)
                 plan = dict(PLAN, max_added_qty="0.02")
                 if kind == "TP":
-                    plan["take_profits"] = dict(lo="48500", hi="48600", qty="0.01",
-                                                count=3, rest_ttl_ms=60000)
+                    plan["take_profits"] = dict(lo="48500", hi="48600", qty="0.01", count=3)
                 actor.worker.answer("OPEN", plan=plan, style_use="APPLIED")
                 actor.pulse(T + 10)
                 actor.pulse(T + 111)

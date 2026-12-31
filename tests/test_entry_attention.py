@@ -82,7 +82,9 @@ class EntryAttentionTests(_EntrySession):
         opened = self.worker.requests[0]
         self.assertIn("行情急变不会自动唤醒", opened["messages"][0]["content"])
         body = opened["messages"][-1]["content"]
-        self.assertIn("1h/4h/12h/1d", body)
+        self.assertIn("1h/4h/8h/12h，日线仅背景", body)
+        self.assertIn("数小时计划若窄于1h ATR", body)
+        self.assertNotIn("对照短线ATR", body)
         self.assertIn(f'"id":"{opened["id"]}"', body.splitlines()[-1])
         self.assertNotIn("cvd_1m", body)
         self.assertIn("距本轮答复至少3分钟，不能代替止损或撤单", body)

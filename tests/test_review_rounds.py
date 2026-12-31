@@ -177,6 +177,7 @@ class RoundTests(unittest.TestCase):
         state = opened()
         rejected = dict(entry(state.now), outcome="REJECTED")
         (row,) = review(state, [rejected, entry(state.now + 1)])
+        self.assertNotIn("entry_context", row)
         for key in ("model", "style_hash", "entry_why", "invalid_if", "mfe_usd", "mae_usd"):
             self.assertIsNone(row[key])
         seq = events()[:1]

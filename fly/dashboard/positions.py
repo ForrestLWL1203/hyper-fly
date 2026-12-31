@@ -1,6 +1,7 @@
 """Project the committed paper inventory, orders and fills without re-pricing history."""
 
 from collections import defaultdict
+from decimal import Decimal
 import json
 
 from fly.decision.ledger import _REASONS
@@ -226,10 +227,20 @@ def _average(rows):
     return total / qty if qty else None, total, qty
 
 
-def _round(s, orders, fills, funding, events, closed, leverage, mark, equity):
+def _round(s, orders, fills, funding, events, closed, leverages, mark, equity):
     pid = orders[0].plan_id
     entry_id = _entry_decision(s, fills)
     plan = s.plan if s.plan and s.plan.plan_id == pid else None
+    # A cancelled and repriced OPEN can share its plan ID with the actual
+    # entry. Only pre-selection orders inherit the then-fixed config value.
+    if plan:
+        leverage = s.effective_leverage
+    else:
+        entry_order = s.orders[fills[0]["order_id"]] if fills else orders[-1]
+        leverage = (
+            Decimal(entry_order.leverage) if entry_order.leverage is not None
+            else leverages[entry_order.config_version]
+        )
     active = [o for o in orders if o.active]
     entries = [(f["px"], f["qty"]) for f in fills if not s.orders[f["order_id"]].reduce_only]
     exits = [(f["px"], f["qty"]) for f in fills if s.orders[f["order_id"]].reduce_only]
@@ -314,7 +325,7 @@ def valuation(s, active, mark_valid):
         equity = account.cash + unrealized
         if mark is not None:
             reserved = assess(account, cfg, s.plan, mark, active).reserved if s.plan else ZERO
-            available = value_account(account, mark, cfg.leverage, cfg.tiers, reserved)["available"]
+            available = value_account(account, mark, s.effective_leverage, cfg.tiers, reserved)["available"]
         elif not any(not o.reduce_only for o in active):
             available = account.cash
     return mark, equity, available, unrealized
@@ -343,7 +354,7 @@ def project(s, records, leverages, *, mark_valid=True):
             funding[pid],
             by_plan[pid],
             closed.get(pid),
-            leverages[group[0].config_version],
+            leverages,
             mark,
             equity,
         )

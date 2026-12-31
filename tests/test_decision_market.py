@@ -163,7 +163,12 @@ class DecisionMarketTests(unittest.TestCase):
             self.assertIn("1h=49997→49998→49999→50000", text)
             self.assertIn("4h=49988→49992→49996→50000", text)
             self.assertIn("UTC昨收50000", text)
-            self.assertLess(text.index("收盘1h/4h/12h"), text.index("执行与风控"))
+            self.assertLess(text.index("收盘1h/4h/8h/12h"), text.index("执行与风控"))
+            self.assertIn("8h=49984→49992→50000", text)
+            self.assertIn("12h=49988→50000", text)
+            self.assertIn("8h低/高49900/50001", text)
+            self.assertIn("持有波幅USD 1h/2h/3h/4h高低差中位数=101/101/101/101(21个已收滚动窗口)", text)
+            self.assertLess(text.index("持有波幅USD"), text.index("执行与风控"))
             self.assertLess(text.index("小时路径"), text.index("前5档买卖额"))
             self.assertIn("点差", text)
             for noisy in ("10s变化", "10/60s", "60s未满", "净主动买", "1m/5m"):
@@ -175,6 +180,10 @@ class DecisionMarketTests(unittest.TestCase):
         windows = snap["venues"]["hl"]["candles"]["windows"]
         windows["1h"]["closed"]["open_ms"] -= HOUR
         windows["4h"]["recent_closes"][-2] = "9\nOPEN"
+        self.assertNotIn("持有波幅USD", view("entry"))
+        self.assertIn("8h=49984→49992→50000", view("entry"))
+        for name in ("8h", "12h"):
+            windows[name]["closed"]["open_ms"] -= HOUR
         self.assertNotIn("小时路径", view("entry"))
         self.assertNotIn("OPEN", view("entry"))
 

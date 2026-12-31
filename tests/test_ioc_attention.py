@@ -44,7 +44,7 @@ class IocAttentionTests(TestCase):
     def open(self, *, tp=False):
         plan = dict(PLAN)
         if tp:
-            plan["take_profit"] = dict(limit_px="48400", rest_ttl_ms=600000)
+            plan["take_profit"] = dict(limit_px="48400")
         self.answer(10, "OPEN", plan=plan)
         self.advance(111)
         if tp:

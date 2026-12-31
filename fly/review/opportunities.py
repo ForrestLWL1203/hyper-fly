@@ -10,7 +10,7 @@ from fly.precision import CONTEXT
 
 _HORIZONS = {"after_15m_bps": 900_000, "after_1h_bps": 3_600_000}
 _CONTEXT_LINES = (
-    "收盘", "已收背景 ", "小时路径", "滚动1h成交", "OI ", "执行与风控", "前5档", "已收量价 ", "60s", "成交缺",
+    "收盘", "已收背景 ", "小时路径", "持有波幅USD ", "滚动1h成交", "OI ", "执行与风控", "前5档", "已收量价 ", "触价核对 ", "60s", "成交缺",
 )
 
 
@@ -47,6 +47,11 @@ def _examples(rows):
     def keep(row):
         selected[row["command_id"]] = row
 
+    # Reserve the recency slot for a real recheck. A later scheduled WAIT
+    # can carry an entirely different watch and says nothing about this hit.
+    recheck = next((r for r in reversed(rows) if r.get("triggered_by")), None)
+    if recheck:
+        keep(recheck)
     # Select contrasts on one horizon. A short-lived spike must not supply a
     # missing sign or a "quiet" example when hourly evidence is available.
     field = "after_1h_bps" if any(r["after_1h_bps"] is not None for r in rows) else "after_15m_bps"
@@ -61,7 +66,8 @@ def _examples(rows):
         # On short or interrupted runs, contrast the first and last decisions
         # without assigning either a direction.
         keep(rows[0])
-    keep(rows[-1])
+    if not recheck:
+        keep(rows[-1])
     return list(selected.values())
 
 
@@ -203,9 +209,12 @@ class OpportunityProbe:
             observed_1h=0,
             hl_mark=market,
         )
-        minutes, candidates = Counter(), []
+        minutes, candidates, outcomes = Counter(), [], Counter()
         for row in rows:
-            if row["held"] or row["action"] != "WAIT" or row["outcome"] not in ("ACCEPTED", "APPROVED"):
+            accepted = row["outcome"] in ("ACCEPTED", "APPROVED")
+            if "entry_watch" in row:
+                outcomes[row["action"] if accepted else "REJECTED"] += 1
+            if row["held"] or row["action"] != "WAIT" or not accepted:
                 continue
             actions = row.get("actions")
             if not actions:
@@ -244,12 +253,15 @@ class OpportunityProbe:
                     watch_sample=_watch_sample(watch),
                     next_min=delay,
                     fees=row.get("fees"),
+                    **row.get("entry_watch", {}),
                     # Keep the actual dispatch order. Book and flow lines
                     # can follow the trend context or precede it on old frames.
                     market=lines[:1] + [s for s in lines[1:] if s.startswith(_CONTEXT_LINES)],
                 )
             )
         summary["next_min_counts"] = dict(minutes)
+        if outcomes:
+            summary["entry_watch_results"] = dict(outcomes)
         if orders and rested:
             summary.update(self._maker_misses(rows, orders, rested))
         return dict(summary=summary, cases=_examples(candidates))

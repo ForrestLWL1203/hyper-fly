@@ -174,7 +174,7 @@ class ValuationTests(unittest.TestCase):
             stress_net(s, D(99000)), D("34.832") + D(".03") * (D(98901) * D(".99955") - D(100000))
         )
         lines = text(s)
-        for field in ("已平累计28", "回合起始5030", "另计成本9", "即平后累计31.4955", "自选预算80"):
+        for field in ("已平累计28", "回合起始5030", "另计成本9", "即平后累计31.4955", "计划亏损上限80 USD"):
             self.assertIn(field, lines)
         # A maker reduction at the boundary was included in this settlement.
         s.fills[-1]["role"] = "maker"
@@ -261,7 +261,7 @@ class ValuationTests(unittest.TestCase):
         result = text(s)
         self.assertIn("总名义≤35000 待增占5000 理论余22997.75", result)
         self.assertIn("已用1 预占0 可用4", result)
-        self.assertIn("计划亏损上限100 USD 自选预算80", result)
+        self.assertIn("计划亏损上限80 USD", result)
         self.assertIn("待增全成压力回合净", result)
         self.assertIn("压力利润底线8", result)
         s.plan.adverse_intents.clear()

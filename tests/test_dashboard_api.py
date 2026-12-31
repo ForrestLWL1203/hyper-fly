@@ -32,13 +32,14 @@ class PaperDashboard(TestCase):
     def view(self, ms=111):
         return snapshot(self.root, FAST, now_ms=T + ms)
 
-    def open(self, *, plan=None, **params):
+    def open(self, *, plan=None, leverage=3, **params):
         self.left.worker.answer()
         self.right.worker.answer(
             "OPEN",
             qty="0.03",
+            leverage=leverage,
             style_use="APPLIED",
-            plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20")
+            plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500")
             | (plan or {}),
             **params,
         )
@@ -57,6 +58,7 @@ class PaperDashboard(TestCase):
         summary, (p,) = view["summary"], view["positions"]
         self.assertEqual((summary["opens"], summary["longs"], summary["holding"]), (1, 1, 1))
         self.assertEqual((p["status"], D(p["qty"]), D(p["entry"])), ("held", D(".03"), 48001))
+        self.assertEqual(p["leverage"], "3")
         self.assertEqual(D(p["pnl"]), D("-.03"))
         self.assertEqual(D(p["fees"]), D(".6480135"))
         self.assertEqual(D(summary["equity"]), D("4999.3219865"))
@@ -127,7 +129,7 @@ class PaperDashboard(TestCase):
         self.assertEqual(D(o["filled"]), D(p["qty"]))
 
     def test_take_profit_is_an_attached_order_and_does_not_inflate_round_count(self):
-        self.open(plan=dict(take_profit=dict(limit_px="49000", rest_ttl_ms=50000)))
+        self.open(plan=dict(take_profit=dict(limit_px="49000")))
         self.pair.pulse(T + 212)
         view = self.view(212)
         (p,) = view["positions"]

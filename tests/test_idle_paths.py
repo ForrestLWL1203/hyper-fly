@@ -6,6 +6,9 @@ from fly.decision.wire import decode
 from fly.market.reviews import Watch
 from fly.models.gateway import _interpret
 from fly.review.opportunities import _watch_sample
+from fly.review.brief import window
+from fly.review.prompt import render
+from tests.test_review_prompt import body as review_body
 from tests.market.test_paper import T, book, gap, mark, trade
 from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import raw, reply
@@ -79,6 +82,46 @@ class PathTests(_EntrySession):
         self.assertEqual(self.actor.state.plan.stop, Decimal("49300"))
         self.actor.close(T + 162)
         self.assertTrue(self.db.verify())
+        self.assertEqual(window(self.db, preview=True)["opportunities"]["entry_watch_results"], {"OPEN": 1})
+
+    def test_review_links_actual_hit_to_prior_test_not_the_new_watch(self):
+        self.arm(SHORT)
+        self.quote(30, 49100)
+        self.quote(40, 48979)
+        frame = self.worker.requests[-1]
+        message = frame["messages"][-1]["content"]
+        self.assertIn("指定指标实值", message)
+        flow = next(s for s in message.splitlines() if s.startswith("触价核对 "))
+        other = dict(direction="LONG", metric="price", operator="<=", value="48600", check="depth")
+        self.worker.answer("WAIT", why="无法核验主动卖出", review="另看支撑买盘", watch=[other], next_min=30)
+        self.actor.pulse(T + 50)
+        self.actor.pulse(T + 51)
+        self.actor.close(T + 60)
+        self.assertTrue(self.db.verify())
+        # The original request predates this window, but the recheck saw its handoff.
+        data = review_body(render(window(self.db, preview=True, start_ms=T + 20)))
+        self.assertEqual(data["opportunities"]["entry_watch_wakes"], 1)
+        self.assertEqual(data["opportunities"]["entry_watch_results"], {"WAIT": 1})
+        case, = data["entry_cases"]
+        self.assertEqual(case["prior_review"], "上冲后跌破49000评估短空")
+        self.assertIn("49100→49000 原候选做空 待核对主动成交", case["triggered_by"][0])
+        self.assertIn(flow, case["market"])
+        self.assertEqual(case["why"], "无法核验主动卖出")
+        self.assertEqual(case["watch_sample"], ["hl.price<=48600 LONG depth"])
+        self.assertFalse(self.actor.state.orders)
+
+    def test_rejected_hit_is_not_a_decision_to_wait(self):
+        self.arm(SHORT)
+        self.quote(30, 49100)
+        self.quote(40, 48979)
+        self.worker.answer("OPEN", direction="SHORT", limit_px="48970", plan=dict(PLAN, stop_mark_px="48000"))
+        self.actor.pulse(T + 50)
+        self.actor.pulse(T + 51)
+        self.actor.close(T + 60)
+        data = window(self.db, preview=True)
+        self.assertEqual(data["opportunities"]["entry_watch_results"], {"REJECTED": 1})
+        self.assertEqual(data["opportunities"]["wait_entry_allowed"], 1)
+        self.assertNotIn("triggered_by", data["entry_cases"][0])
 
     def test_only_the_hit_check_requests_flow_evidence(self):
         self.arm(dict(SHORT, check="depth"),

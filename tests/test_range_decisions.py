@@ -47,7 +47,7 @@ class RangeDecisions(TestCase):
                         legs = ([price(n, "0.00090") for n in range(48200, 48300, 10)]
                                 if exact else ladder(lo="48200", hi="48290", count=10, qty="0.009"))
                         row = manage(reduce=legs) if managed else reply(300, "REDUCE", held=True, legs=legs)
-                        s = self.paper(row, quotes=(b,))
+                        s = self.paper(row, plan=protection.LEGACY_PLAN, quotes=(b,))
                         limits = [s.orders[x["order_id"]].limit_px for x in s.fills[1:]]
                         if policy == 3:
                             self.assertEqual(limits, [48200, 48290, 48210, 48210])
@@ -69,7 +69,7 @@ class RangeDecisions(TestCase):
                     b = book(190, "48290", "48291", buy_qty="0.002")
                     b[2]["bids"].append(["48210", "0.003"])
                 targets = dict(lo="47000" if short else "48200", hi="47090" if short else "48290",
-                               count=10, qty="0.010", rest_ttl_ms=5000)
+                               count=10, qty="0.010")
                 plan = dict(protection.PLAN, stop_mark_px="48500" if short else "47500", take_profits=targets)
                 case.paper(reply(10, "OPEN", plan=plan, direction="SHORT" if short else "LONG",
                                  limit_px="47995" if short else "48005"), strategy="aggressive", quotes=(b,))
@@ -79,8 +79,8 @@ class RangeDecisions(TestCase):
                 self.assertEqual(s.account.qty, D("-0.008" if short else "0.008"))
 
     def test_capacity_rejects_before_expansion_or_mutation(self):
-        tp = dict(lo="49000", hi="51999", count=3000, qty="0.03", rest_ttl_ms=5000)
-        plan = dict(protection.PLAN, risk_usd="90", take_profits=tp)
+        tp = dict(lo="49000", hi="51999", count=3000, qty="0.03")
+        plan = dict(protection.PLAN, take_profits=tp)
         old = [price(49000), price(49100)]
         group = ladder(count=ORDER_WORKSPACE, hi="49999", qty="0.005")
         with patch("fly.decision.ranges.expand", side_effect=AssertionError("oversized expansion")):
@@ -238,6 +238,8 @@ class RangeDecisions(TestCase):
                         facts = frame.facts
                         facts["protocol"]["position_policy"] = 2
                         del facts["protocol"]["range_plan"]
+                        del facts["protocol"]["max_leverage"]
+                        del obj["leverage"]
                         legacy = render(Frozen(canonical(facts)))
                         self.assertIn("多档OPEN", legacy["messages"][-1]["content"])
                         self.assertEqual(decode(raw(dict(obj, id=legacy["id"])), legacy)["legs"], legs)
@@ -259,7 +261,7 @@ class RangeDecisions(TestCase):
     def test_attached_range_is_exclusively_gtc_and_allocates_from_nearest_target(self):
         for short in (False, True):
             tp = dict(lo="47000" if short else "49000", hi="47090" if short else "49090",
-                      count=4, qty="0.01", rest_ttl_ms=5000)
+                      count=4, qty="0.01")
             row = reply(10, "OPEN", direction="SHORT" if short else "LONG",
                         limit_px="47990" if short else "48005",
                         plan=dict(protection.PLAN, stop_mark_px="48500" if short else "47500",

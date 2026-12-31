@@ -17,7 +17,7 @@ test("settings expose review preferences and risk ceilings without order-count c
 });
 
 test("edits preserve both styles and omit legacy switches from the saved preview", () => {
-  const legacy = {allow_multiple_resting_orders:false, multiple:false, maxOrders:1, cleanup:false};
+  const legacy = {leverage:"25", allow_multiple_resting_orders:false, multiple:false, maxOrders:1, cleanup:false};
   const snapshot = settingsSnapshot({
     general:{...common, ...legacy, review:false, ask:true},
     risk:{
@@ -56,7 +56,7 @@ test("settings accept revision zero without touching inventory or decision versi
 });
 
 test("settings parse only complete wire snapshots without adding preview defaults",()=>{
-  assert.deepEqual(saved,{revision:0,equity:"5000",risk:defaults,general:common});
+  assert.deepEqual(saved,{revision:0,equity:"5000",risk:defaults,general:common,exposureLimits:{conservative:"40",aggressive:"40"}});
   for(const patch of [
     {revision:"0"},{equity:null},{equity:""},{equity:"NaN"},{equity:"0x100"},
     {risk:{aggressive:defaults.aggressive}},
@@ -72,7 +72,7 @@ test("risk decimal validation uses exact bounds, including near-equal percentage
   assert.equal(invalidRisk({...profile,first:"60"}),undefined);
   assert.equal(invalidRisk({...profile,first:"500",exposure:"5",risk:"100"}),undefined);
   for(const patch of [
-    {first:"60.000000000000000000001"},{exposure:"5.0000000000000000000001"},
+    {first:"60.000000000000000000001"},{exposure:"40.000000000000000000001"},
     {risk:"100.00000000000000001"},{risk:"0"},{risk:"0.12345678901234567890123"},
     {risk:"02"},{first:"-2"},{risk:"2e-4"},{exposure:""},{first:20},
   ])assert.ok(invalidRisk({...profile,...patch}));
@@ -83,6 +83,57 @@ test("risk decimal validation uses exact bounds, including near-equal percentage
   const padded={...saved,risk:{...saved.risk,aggressive:{...defaults.aggressive,risk:"2.00"}}};
   assert.equal(settingsChanges(saved,padded).labels.length,0);
   assert.throws(()=>settingsPatch(saved,padded),/没有可保存/);
+});
+
+test("contract limits apply across styles and legacy limits stay outside the editor",()=>{
+  const legacy={...example,maxLeverage:undefined,risk:{...defaults,
+    aggressive:{...defaults.aggressive,leverage:"12"}}};
+  const parsed=parseSettings(legacy);
+  assert.deepEqual(parsed.risk,defaults);
+  assert.deepEqual(parsed.exposureLimits,{aggressive:"12",conservative:"5"});
+  for(const maxLeverage of ["0","5.0","5e0","05","10.5",null,5,""]){
+    assert.equal(parseSettings({...example,maxLeverage}),null);
+  }
+  for(const maxLeverage of ["8","17","40"]){
+    const current=parseSettings({...legacy,maxLeverage});
+    assert.deepEqual(current.exposureLimits,{aggressive:maxLeverage,conservative:maxLeverage});
+    assert.deepEqual(current.risk,defaults);
+  }
+  assert.ok(invalidRisk({...defaults.aggressive,exposure:"8.000000000000000000001"},"8"));
+});
+
+test("8× exposure and 200% first order need no leverage setting or leverage in the POST",()=>{
+  const profile={...defaults.aggressive,first:"200",exposure:"8",leverage:"5"};
+  const draft={...saved,risk:{...saved.risk,aggressive:profile}};
+  assert.equal(invalidRisk(profile,"8"),undefined);
+  assert.deepEqual(settingsChanges(saved,draft).groups,{
+    "激进派风险上限":[
+      {name:"首仓上限",from:"100%",to:"200%"},
+      {name:"最大名义敞口",from:"5×",to:"8×"},
+    ],
+  });
+  assert.deepEqual(settingsPatch(saved,draft),{
+    revision:0,risk:{aggressive:{first:"200",exposure:"8",risk:"2"}}
+  });
+  const stale={...saved,risk:{...saved.risk,conservative:{...defaults.conservative,leverage:"40"}}};
+  assert.equal(settingsChanges(saved,stale).labels.length,0);
+});
+
+test("a newly reduced contract limit only blocks saving the affected style",()=>{
+  const current=parseSettings({...example,maxLeverage:"4"});
+  assert.equal(current.risk.aggressive.exposure,"5");
+  assert.deepEqual(settingsPatch(current,{...current,general:{...common,review:false}}),{
+    revision:0,general:{...example.general,review:false}
+  });
+  const conservative={...defaults.conservative,exposure:"0.8"};
+  assert.deepEqual(settingsPatch(current,{...current,risk:{...current.risk,conservative}}),{
+    revision:0,risk:{conservative:{first:"20",exposure:"0.8",risk:"0.5"}}
+  });
+  assert.throws(()=>settingsPatch(current,riskEdit),/激进派.*最大名义敞口.*4×/);
+  const aggressive={...defaults.aggressive,exposure:"4"};
+  assert.deepEqual(settingsPatch(current,{...current,risk:{...current.risk,aggressive}}),{
+    revision:0,risk:{aggressive:{first:"100",exposure:"4",risk:"2"}}
+  });
 });
 
 test("only changed styles are submitted, without fixed add counts, prompts or archive flags",()=>{
@@ -158,4 +209,21 @@ test("failed settings writes and stale receipts are never retried or presented a
   request.mock.mockImplementationOnce(async()=>Response.json({...example,revision:1}));
   await assert.rejects(sendSettings(status,saved,riskEdit),/核对/);
   assert.equal(request.mock.callCount(),6);
+});
+
+test("the draft cannot override the last known contract limit",async t=>{
+  const fetch=t.mock.method(globalThis,"fetch");
+  const draft={...saved,maxLeverage:"40",risk:{...saved.risk,aggressive:{...defaults.aggressive,exposure:"8",leverage:"40"}}};
+  await assert.rejects(sendSettings(status,parseSettings({...example,maxLeverage:"6"}),draft),/最大名义敞口.*6×/);
+  assert.equal(fetch.mock.callCount(),0);
+});
+
+test("old engine conflicts do not claim the settings changed on another page",async t=>{
+  const request=t.mock.method(globalThis,"fetch");
+  request.mock.mockImplementationOnce(async()=>Response.json({error:"请先升级模拟引擎，再提高最大名义敞口"},{status:409}));
+  await assert.rejects(sendSettings(status,saved,riskEdit),/升级模拟引擎/);
+  request.mock.mockImplementationOnce(async()=>new Response("not JSON",{status:409}));
+  await assert.rejects(sendSettings(status,saved,riskEdit),/已在其他页面更新/);
+  request.mock.mockImplementationOnce(async()=>Response.json({error:"最大名义敞口超过合约上限，请核对最新设置"},{status:400}));
+  await assert.rejects(sendSettings(status,saved,riskEdit),/合约上限/);
 });

@@ -120,6 +120,10 @@ class TradingRun:
         elif mode != row["mode"] and not row["pending"]:
             self.mailbox.publish(row["revision"], mode)
 
+    def set_contract_tiers(self, tiers, recv_ms):
+        if not self.stopped.done():
+            self.session.set_contract_tiers(tiers, recv_ms)
+
     def pulse(self, now):
         self._before(now)
         self.session.pulse(now)

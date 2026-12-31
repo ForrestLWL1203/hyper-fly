@@ -18,7 +18,8 @@ def chase_preview(state: State, order_id: str) -> dict | None:
         not order
         or not order.can_rest
         or order.status not in ("RESTING", "PARTIAL")
-        or order.accepted_ms + order.ttl <= state.now
+        or order.reason == "QUEUE_PAUSED"
+        or (not order.position_bound and order.accepted_ms + order.ttl <= state.now)
         or not state.plan
         or state.plan.plan_id != order.plan_id
         or state.plan.exit_reason

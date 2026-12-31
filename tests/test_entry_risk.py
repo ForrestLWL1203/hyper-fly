@@ -5,9 +5,35 @@ from tests.support import events
 from tests.test_ai_exit import request
 from tests.test_controls import send
 from tests.test_ioc import drive
+from tests.test_managed_protection import flat, market
 
 
 class EntryRiskTests(unittest.TestCase):
+    def test_program_ceiling_leaves_room_for_a_wider_stop_at_the_same_size(self):
+        # Same limit, quantity, fees and stress. Only the source of authority changes.
+        for version, stop, expected, used in (
+            (4, "48500", "RISK_BUDGET", "51.23"),
+            (5, "48500", "OK", "51.23"),
+            (5, "48000", "RISK_BUDGET", "101.16"),
+        ):
+            with self.subTest(version=version, stop=stop):
+                plan = dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px=stop)
+                if version == 4:
+                    plan["risk_usd"] = "50"
+                state, events = request(
+                    market(flat(), 48891), "OPEN", direction="LONG", execution="IOC",
+                    limit_px="48920", qty="0.1", complete_entry=True, position_policy=version, plan=plan,
+                )
+                self.assertEqual(events[0]["reason"], expected)
+                self.assertEqual(round(events[0]["risk"]["used"], 2), D(used))
+                if expected == "OK":
+                    self.assertEqual(state.account.qty, D("0.1"))
+                    self.assertEqual(state.plan.stop, D(stop))
+                    self.assertEqual(state.plan.target, D("100"))
+                else:
+                    self.assertFalse(state.account.qty)
+                    self.assertIsNone(state.plan)
+
     def test_sibling_opening_leg_uses_add_capacity_once(self):
         s, _ = drive(events()[:3])
         plan = dict(allow_adverse_add=True, max_added_qty="0.010")

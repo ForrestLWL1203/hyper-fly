@@ -115,7 +115,7 @@ class Inventory:
                 funding[pid],
                 (),
                 closed.get(pid),
-                leverages[orders[0].config_version],
+                leverages,
                 None,
                 None,
             )

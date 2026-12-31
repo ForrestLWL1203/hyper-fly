@@ -24,7 +24,7 @@ class ReductionAttentionTests(TestCase):
         self.addCleanup(p.doCleanups)
         p.setUp()
         if ladder:
-            targets = [dict(qty="0.001", limit_px=str(49000 + i * 50), rest_ttl_ms=120000)
+            targets = [dict(qty="0.001", limit_px=str(49000 + i * 50))
                        for i in range(10)]
             p.answer(10, "OPEN", plan=dict(PLAN, take_profits=targets))
             p.advance(111)

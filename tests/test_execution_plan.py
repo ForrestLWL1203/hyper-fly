@@ -25,8 +25,8 @@ def price(px, qty="0.002"):
 
 
 def targets():
-    return dict(PLAN, take_profits=[dict(qty="0.004", limit_px="49000", rest_ttl_ms=5000),
-                                   dict(qty="0.006", limit_px="49200", rest_ttl_ms=5000)])
+    return dict(PLAN, take_profits=[dict(qty="0.004", limit_px="49000"),
+                                   dict(qty="0.006", limit_px="49200")])
 
 
 def replace(ref="o2", px=48900):
@@ -48,6 +48,24 @@ def race():
 
 
 class ManagementTests(TestCase):
+    def test_lifetime_exit_replacements_do_not_grant_permanent_adds(self):
+        exit_leg = dict(qty="0.002", limit_px="49000", execution="GTC")
+        ref = dict(order_id="o2", execution="GTC", limit_px="49100")
+        for initial in (reply(300, "REDUCE", held=True, **exit_leg),
+                        manage(reduce=[exit_leg]),
+                        manage(reduce=dict(lo="49000", hi="49200", qty="0.004", count=2, execution="GTC"))):
+            with self.subTest(initial=initial):
+                s = self.run_plan(initial, manage(600, replace=[ref]), reply(950, held=True))
+                self.assertTrue(all(x["outcome"] in ("APPROVED", "ACCEPTED") for x in self.results))
+                self.assertTrue(all(o.position_bound for o in s.live()))
+                self.assertEqual(s.live()[-1].limit_px, 49100)
+                body = self.cuts[-1][1]["messages"][-1]["content"]
+                self.assertIn("随仓有效", body)
+                self.assertNotIn("挂单余-", body)
+        s = self.run_plan(manage(add=[price(47900)]), manage(600, replace=[dict(ref, limit_px="47800")]))
+        self.assertEqual(self.results[-1]["outcome"], "REJECTED")
+        self.assertEqual([(o.ttl, o.limit_px) for o in s.live()], [(5000, 47900)])
+
     def run_plan(self, *rows, plan=PLAN, quotes=()):
         case = protection.ProtectionContractTests()
         self.addCleanup(case.doCleanups)
@@ -93,7 +111,7 @@ class ManagementTests(TestCase):
             with self.subTest(row=row):
                 state = self.run_plan(row, plan=targets())
                 self.assertEqual(self.results[1]["outcome"], "APPROVED")
-                self.assertEqual(state.plan.position_policy, 4)
+                self.assertEqual(state.plan.position_policy, 6)
                 self.assertEqual(state.account.qty, D(size))
                 self.assertEqual(state.plan.stop, stop)
                 self.assertEqual([o.remaining for o in state.live()], [D("0.004")])
@@ -124,8 +142,8 @@ class ManagementTests(TestCase):
         self.assertEqual(s.plan.stop, 47500)
 
     def test_seventeen_gtc_targets_partial_fill_during_reprice_then_taker_exit(self):
-        ladder = [dict(qty="0.0005" if i < 16 else "0.002", limit_px=str(49000 + i * 10),
-                       rest_ttl_ms=5000) for i in range(17)]
+        ladder = [dict(qty="0.0005" if i < 16 else "0.002", limit_px=str(49000 + i * 10))
+                  for i in range(17)]
         quotes = race()
         quotes[1][2].update(px="49000", qty="0.0002")
         reduce = [dict(qty=q, limit_px="48100", execution="IOC") for q in ("0.001", "0.0015")]
@@ -198,7 +216,7 @@ class ManagementTests(TestCase):
         self.assertEqual(restore_room(state), 0)
         self.assertEqual(state.plan.max_added, D("0.003"))
         self.assertGreater(state.plan.paid, 0)
-        self.assertEqual(state.plan.target, 20)
+        self.assertEqual(state.plan.target, 100)
         self.assertTrue(any("restore_qty" in item["messages"][-1]["content"]
                             for _, item in self.cuts))
 

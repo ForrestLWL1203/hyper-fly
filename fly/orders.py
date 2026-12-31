@@ -7,7 +7,7 @@ Remaining quantity follows Hyper-Echo f0fb9c37 mirror/limit_exits.py:28-40,
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from .model import Config, check
+from .model import Config, check, entry_leverage, supports_policy
 from .precision import ZERO, decimal, positive, quantize_perp_price, quantize_size
 
 
@@ -57,6 +57,13 @@ class Plan:
     position_policy: int = 0
     # Pre-exit intents must not regain their original privileges via repricing.
     increase_cut_ms: int | None = None
+    # A delayed pre-gap book cannot establish new queue depth for an exit.
+    exit_book_after_ms: int | None = None
+    # None for historical rounds, which used their fixed configuration.
+    leverage: int | None = None
+
+    def margin_leverage(self, config):
+        return config.leverage if self.leverage is None else Decimal(self.leverage)
 
     @property
     def single_entry(self):
@@ -73,10 +80,22 @@ class Plan:
         p = command["plan"]
         side = 1 if command["direction"] == "LONG" else -1
         target, buffer = config.budget(equity)
+        leverage = None
+        if supports_policy(command, 6):
+            check(config.strategy, "INVALID_ENTRY_POLICY")
+            leverage = entry_leverage(command.get("leverage"), config.contract_leverage)
+        else:
+            check("leverage" not in command, "INVALID_LEVERAGE")
         if config.strategy:
             stop = stop_price(p.get("stop_mark_px"), config)
-            risk = positive(p.get("risk_usd"), "MISSING_RISK")
-            check(risk <= target, "RISK_CAP")
+            if supports_policy(command, 5):
+                # Lock the configured ceiling once, before the first fill.
+                # The same pool covers the entry, additions, and their costs.
+                check("risk_usd" not in p, "UNEXPECTED_RISK")
+                risk = positive(target, "RISK_CAP")
+            else:
+                risk = positive(p.get("risk_usd"), "MISSING_RISK")
+                check(risk <= target, "RISK_CAP")
             return cls(
                 command.get("plan_id", command["command_id"]),
                 side,
@@ -90,6 +109,7 @@ class Plan:
                 p.get("take_profit"),
                 protection_version=1,
                 initial_stop=stop,
+                leverage=leverage,
                 ladder=[dict(t) for t in p.get("take_profits", [])] or None,
             )
         check("stop_mark_px" not in p and "risk_usd" not in p, "LEGACY_PROTECTION")
@@ -172,6 +192,15 @@ class Order:
     trigger: dict | None = None
     trigger_step: int = 0
     triggered_ms: int | None = None
+    # Retain the iteration's authorization even after a cancelled or closed entry.
+    leverage: int | None = None
+
+    # The original config_version remains immutable evidence for review.
+    venue_revision: int | None = None
+
+    @property
+    def execution_revision(self):
+        return self.venue_revision if self.venue_revision is not None else self.config_version
 
     @property
     def awaiting_trigger(self):
@@ -194,6 +223,11 @@ class Order:
     @property
     def can_rest(self):
         return self.execution in ("ALO", "GTC")
+
+    @property
+    def position_bound(self):
+        # Only a resting exit may omit its timer. IOC also stores zero TTL.
+        return self.reduce_only and self.can_rest and self.ttl == 0
 
     @property
     def remaining(self):
@@ -241,6 +275,10 @@ def build_orders(command, cfg, plan, now):
     side = plan.side if action in ("OPEN", "ADD") else -plan.side
     for leg in command.get("legs", [command]):
         check(leg["execution"] != "GTC" or cfg.strategy, "INVALID_EXECUTION")
+        if leg["execution"] != "IOC" and "rest_ttl_ms" not in leg:
+            # In particular, a MANAGE.replace cannot turn an add into a
+            # permanent order. Its side is only known after ID resolution.
+            check(cfg.strategy and action in ("REDUCE", "CLOSE"), "MISSING_FIELD:rest_ttl_ms")
         tid = leg.get("intent_id", cid)
         order_id = cid + "/" + tid if "legs" in command else cid
         qty = quantize_size(leg["qty"], cfg.sz_decimals)
@@ -270,6 +308,7 @@ def build_orders(command, cfg, plan, now):
         if not order.reduce_only:
             if cfg.strategy and action == "OPEN":
                 order.opening = True
+                order.leverage = plan.leverage
                 order.entry_risk, order.entry_stop = plan.target, plan.stop
             for price, _ in order.routes(cfg):
                 check(qty * price >= cfg.min_notional, "MIN_NOTIONAL")

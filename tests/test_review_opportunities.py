@@ -155,7 +155,7 @@ class OpportunityTests(unittest.TestCase):
         for visible in (
             [quote, "前5档买卖额100/200 USD", "60s成交1M USD", "收盘5m/15m/1h=缺", *context],
             [quote, "成交缺", *context],
-            [quote, *trend, context[1], *risk, context[2]],
+            [quote, *trend, "持有波幅USD 1h/2h/3h/4h=10/12/15/19", context[1], *risk, context[2]],
             ["行情仅有旧缓存 HL不可执行 Binance未知"],
         ):
             with self.subTest(lines=visible):
@@ -262,6 +262,10 @@ class OpportunityTests(unittest.TestCase):
         report = tape.probe.finish(decisions)
         self.assertEqual(report["summary"]["observed_15m"], 5)
         self.assertEqual([case["issued_ms"] for case in report["cases"]], [3, 2, 4, 6])
+        decisions[0]["entry_watch"] = dict(triggered_by=["hl 条件命中"], prior_review="核对主动成交")
+        report = tape.probe.finish(decisions)
+        self.assertEqual([case["issued_ms"] for case in report["cases"]], [1, 3, 2, 4])
+        self.assertEqual(report["summary"]["entry_watch_results"], {"WAIT": 1})
 
     def test_hourly_contrasts_outrank_short_spikes_and_keep_timing_evidence(self):
         tape = Tape()

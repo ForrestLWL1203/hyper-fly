@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from fly.execution_plan import increases, pending_change, restore_room, retired
+from fly.margin import max_leverage
 from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, supports_policy, validate_command
 from fly.precision import CONTEXT, ZERO, decimal
 from fly.wake.scheduler import idle_account
@@ -66,6 +67,8 @@ def _check_start(state, market, trigger):
 def permissions(state, refs, records, actions, *, executable, timeout_ms):
     """Bind only visible, confirmed remainders. A new order never inherits them by inference."""
     cfg, pos, plan = state.config, state.account.qty, state.plan
+    tier_block = bool(pos and cfg.strategy and state.fresh("Mark")
+                      and state.effective_leverage > max_leverage(abs(pos) * state.mark, cfg.tiers))
     live = state.live()
     unsettled = cfg.strategy and pending_change(live)
     reserved = sum((o.remaining for o in live if o.reduce_only), ZERO)
@@ -105,7 +108,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
                         o.intent_id == plan.primary_intent
                         or (cfg.strategy and (o.opening or o.intent_id in plan.adverse_intents))
                     )
-                    and executable
+                    and executable and not tier_block
                     and "CLOSE" in actions
                     and not plan.protection_hold
                     and not plan.trim_pending
@@ -137,8 +140,21 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
             )
             if cfg.strategy and "OPEN" in routes:
                 old.update(entry_stop=format(o.entry_stop, "f"), entry_risk=format(o.entry_risk, "f"))
+                if CURRENT_POSITION_POLICY >= 6:
+                    previous = o.leverage or cfg.leverage
+                    if not 1 <= previous <= cfg.contract_leverage or previous != int(previous):
+                        continue  # The old mandate cannot be reissued under this contract limit.
+                    old["leverage"] = int(previous)
             replacements[refs[oid]] = old
     management = {}
+    if cfg.strategy and CURRENT_POSITION_POLICY >= 5 and "OPEN" in actions:
+        # The engine locks the round budget at admission. Keep archived
+        # snapshots on the wire format that required a model-supplied amount.
+        management["program_budget"] = 1
+        if CURRENT_POSITION_POLICY >= 6:
+            management["max_leverage"] = cfg.contract_leverage
+    if cfg.strategy and CURRENT_POSITION_POLICY >= 5 and (not plan or plan.single_entry):
+        management["position_targets"] = 1
     if executable and "OPEN" in actions and _can_arm(state):
         management["entry_trigger"] = 1
     if any(o.awaiting_trigger for o in live):
@@ -146,7 +162,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
     if cfg.strategy and plan and not plan.exit_reason and not plan.adjustment:
         if "CLOSE" in actions or (not pos and len(cancel) > 1):
             actions.append("MANAGE")
-            if (pos and executable and state.mode == "RUNNING" and state.band == "NORMAL"
+            if (pos and executable and not tier_block and state.mode == "RUNNING" and state.band == "NORMAL"
                     and not plan.protection_hold and not plan.trim_pending and not unsettled):
                 management["can_increase"] = True
                 room = restore_room(state)
@@ -223,6 +239,8 @@ def _trade(cmd, source, f, now):
                 source["direction"] == ("LONG" if old["side"] > 0 else "SHORT"),
                 "INVALID_REPLACEMENT",
             )
+            if supports_policy(p, 6):
+                check(source.get("leverage") == old["leverage"], "LEVERAGE_MISMATCH")
             cmd["plan_id"] = old["plan_id"]
         check(decimal(source.get("qty")) <= decimal(old["qty"]), "REPLACEMENT_TOO_LARGE")
         cmd["replaces_order_id"] = old["order_id"]
@@ -285,6 +303,9 @@ def _bind(ticket, choice, state, market):
         review_gate=f.get("review_gate", {}).get("id"),
         strategy=p.get("strategy"),
         execution_plan=p.get("execution_plan"),
+        position_targets=p.get("position_targets"),
+        program_budget=p.get("program_budget"),
+        max_leverage=p.get("max_leverage") if supports_policy(p, 6) else None,
         single_entry=supports_policy(p, 3),
         entry_trigger=p.get("entry_trigger"),
         defensive_trim=p.get("defensive_trim"),
@@ -334,6 +355,8 @@ def _bind(ticket, choice, state, market):
             data["cancel"] = [resolve(ref) for ref in data["cancel"]]
         for leg in data.get("replace", []):
             leg["order_id"] = resolve(leg["order_id"])
+            check(state.orders[leg["order_id"]].reduce_only or "rest_ttl_ms" in leg,
+                  "MISSING_LEG")
         cmd.update(data, plan_id=f["plan_id"])
         if supports_policy(p):
             cmd["position_policy"] = p["position_policy"]

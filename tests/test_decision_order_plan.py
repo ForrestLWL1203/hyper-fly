@@ -18,7 +18,7 @@ from tests.market.test_wake import clock
 from tests.test_decision_protocol import reply
 
 
-PLAN = dict(allow_adverse_add=True, max_added_qty="0.005", stop_mark_px="47500", risk_usd="20")
+PLAN = dict(allow_adverse_add=True, max_added_qty="0.005", stop_mark_px="47500")
 
 
 def maker(px, qty="0.001"):
@@ -80,7 +80,7 @@ class OrderPlanTests(TestCase):
         visible[2]["asks"].append(["48600", "1"])
         state = self.paper(
             [
-                reply(10, "OPEN", plan=dict(PLAN, take_profit=dict(limit_px="48500", rest_ttl_ms=30000))),
+                reply(10, "OPEN", plan=dict(PLAN, take_profit=dict(limit_px="48500"))),
                 reply(300, "CANCEL", held=True, order_id="o2", review_after_cancel=True),
                 reply(480, "CLOSE", held=True, replaces_order_id="o2", **maker(48300, "0.006")),
             ],

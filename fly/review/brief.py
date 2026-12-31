@@ -40,6 +40,28 @@ def _value(state, at):
     return state.account.equity(state.mark)
 
 
+def _watch_evidence(header):
+    """Only the handoff and hit visible in this request, even across review cuts."""
+    data = {}
+    if not header:
+        return data
+    wake = header[0].partition(" 唤醒=")[2]
+    hits = [item for item in wake.split("、") if "条件命中" in item]
+    if hits:
+        data["triggered_by"] = hits[:2]
+    for line in header:
+        if line.startswith("上次已处理 "):
+            try:
+                prior = json.loads(line.removeprefix("上次已处理 "))
+            except ValueError:
+                break  # No structured handoff in this historical frame.
+            if (isinstance(prior, dict) and prior.get("action") == "WAIT"
+                    and isinstance(prior.get("review"), str)):
+                data["prior_review"] = prior["review"][:240]
+            break
+    return data
+
+
 def _trace(log, batch, now, frames, results, state, start):
     dispatched = None
     if "request_id" in log:
@@ -69,10 +91,15 @@ def _trace(log, batch, now, frames, results, state, start):
             issued_ms=now,
             model=log["model"],
         )
+        if (now >= start and not frame["held"] and "OPEN" in dispatched["actions"]
+                and "watch" in log.get("wake", {}).get("reasons", ())):
+            dispatched["entry_watch"] = {}
         # The index refers to the actual dispatched text. Never reconstruct
         # missing flow from the ledger or from a later price observation.
         span = frame.get("market_span")
-        if now >= start and span is not None:
+        # An entry can predate the window. Its dispatch is already pinned in
+        # the review cut. A pre-cut holding, however, has no matching live state.
+        if span is not None and (now >= start or not frame["held"]):
             lines = frame["messages"][2]["content"].split("\n")
             lo, hi = span
             check(0 <= integer(lo) < integer(hi) <= len(lines), "REVIEW_MARKET_SPAN")
@@ -94,6 +121,8 @@ def _trace(log, batch, now, frames, results, state, start):
                         break
             else:
                 dispatched["market"] = lines[lo:hi]
+                if "entry_watch" in dispatched:
+                    dispatched["entry_watch"] = _watch_evidence(lines[:lo])
                 # Only quote fees from the ledger line the model actually saw.
                 dispatched["fees"] = next(
                     (
@@ -285,8 +314,8 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
                     tp_failures[event["plan_id"]][event["reason"]] += 1
                 elif event["kind"] == "EXPIRY_SKIPPED":
                     expiry_failures[event["order_id"]] = event["reason"]
-            if dispatched and not dispatched["held"] and "OPEN" in dispatched["actions"]:
-                watch_wakes += "watch" in log.get("wake", {}).get("reasons", ())
+            if dispatched and "entry_watch" in dispatched:
+                watch_wakes += 1
             if "review_applied" in log:
                 activation = log["review_applied"]
                 check(

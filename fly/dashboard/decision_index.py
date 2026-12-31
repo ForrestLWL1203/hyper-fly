@@ -17,7 +17,7 @@ import sqlite3
 from threading import RLock
 
 from fly.model import check
-from fly.precision import decimal, positive
+from fly.precision import decimal
 from fly.review.history import _path, _tables
 from fly.review.protocol import parse_reply
 from fly.review.retention import _read as review_totals
@@ -26,7 +26,8 @@ from fly.runtime.log_archive import expand
 from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
-    _entry_condition, _month, _projected, _reply_error, _stale_execution, _text, _wake_detail,
+    _config_leverage, _entry_condition, _month, _opening_leverage, _projected, _reply_error,
+    _stale_execution, _text, _wake_detail,
 )
 
 
@@ -144,13 +145,13 @@ def _command(db, batch, cid):
     return {}
 
 
-def _entry(db, batch, cid):
+def _entry(db, batch, cid, legacy_leverage):
     cmd = _command(db, batch, cid)
     if not cmd:
-        return None, None, None
+        return None, None, None, None
     check(cmd["action"] == "OPEN" and cmd["direction"] in ("LONG", "SHORT"), "INVALID_OPEN")
     check(_DECISION_ID.fullmatch(cmd["plan_id"]), "INVALID_PLAN_ID")
-    return cmd["plan_id"], cmd["direction"], cmd.get("trigger")
+    return cmd["plan_id"], cmd["direction"], _opening_leverage(cmd, legacy_leverage), cmd.get("trigger")
 
 
 class DecisionIndex:
@@ -164,12 +165,12 @@ class DecisionIndex:
     def _reset(self):
         self._identity = None
         self._batch, self._chain = 0, ""
-        self._config, self._leverage = 0, None
+        self._config, self._legacy_leverage = 0, None
         self._started = 0
         self._pending = None
         self._deferred = None
         self._adjustments = {}
-        self._plan = (None, None)
+        self._plan = (None, None, None)
         self._rows = {}
         self._links = {}
         self._keys = {name: [] for name in ("all", "trades", "WAIT", "REVIEW", "issues")}
@@ -384,24 +385,23 @@ class DecisionIndex:
                 ):
                     config = _unpack(raw).payload
                     self._config = number
-                    self._leverage = format(positive(config.get("leverage", self._leverage)), "f")
+                    self._legacy_leverage = format(_config_leverage(config, self._legacy_leverage), "f")
                     if number == 1 and "position" in config:
                         qty = decimal(config["position"]["qty"])
-                        self._plan = "seed", "LONG" if qty > 0 else "SHORT"
-                check(version == self._config and self._leverage, "MISSING_DASHBOARD_CONFIG")
-            leverage = self._leverage
+                        self._plan = "seed", "LONG" if qty > 0 else "SHORT", self._legacy_leverage
+                check(version == self._config and self._legacy_leverage, "MISSING_DASHBOARD_CONFIG")
             if action == "OPEN":
-                plan, side, condition = _entry(db, batch, cid)
+                plan, side, leverage, condition = _entry(db, batch, cid, self._legacy_leverage)
                 if success:
                     check(plan, "MISSING_OPEN_COMMAND")
-                    self._plan = plan, side
+                    self._plan = plan, side, leverage
                 else:
                     plan = None
             elif held or action in ("CANCEL", "MANAGE"):
                 # The paper engine permits one plan at a time. A waiting entry
                 # can be cancelled before even its first fill. A flat WAIT,
                 # however, must never inherit the previous round's direction.
-                plan, side = self._plan
+                plan, side, leverage = self._plan
         detail = _RESULTS[action] if success else stale or fail
         if issue := _reply_error(result):
             reason, detail = issue

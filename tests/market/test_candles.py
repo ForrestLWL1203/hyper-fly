@@ -143,12 +143,68 @@ class CandleTests(unittest.TestCase):
         closed = self.windows(midnight + 1)["24h"]["closed"]
         self.assertEqual((closed["open_ms"], closed["close"]), (DAY, "105"))
 
+    def test_eight_hour_bars_use_utc_hours_and_exclude_new_live_trade(self):
+        end = 16 * HOUR
+        self.c.seed(seed([row(i * HOUR, 100 + i) for i in range(15)], "1h"), end - 1)
+        self.assertEqual(self.windows(end - 1)["8h"]["closed"]["open_ms"], 0)
+        self.c.seed(seed([row(15 * HOUR, 115)], "1h"), end)
+        self.c.trade(end, "9999", "7")
+        window = self.windows(end)["8h"]
+        closed = window["closed"]
+        self.assertEqual(closed["open_ms"], 8 * HOUR)
+        self.assertEqual(
+            tuple(closed[field] for field in ("open", "high", "low", "close", "volume")),
+            ("108", "116", "107", "115", "16"),
+        )
+        self.assertEqual(closed["change_pct"], "6.48148148")
+        self.assertEqual(window["recent_closes"], ["107", "115"])
+        self.assertEqual(window["forming"]["high"], "9999")
+        self.assertIsNone(window["atr14"])
+
+    def test_long_window_gap_breaks_atr_until_its_repair_is_visible(self):
+        end = 15 * DAY
+        missing = end - 7 * HOUR
+        self.c.seed(seed([row(t) for t in range(0, end, HOUR) if t != missing], "1h"), end)
+        before = self.windows(end)
+        self.assertEqual(before["4h"]["closed"]["open_ms"], end - 4 * HOUR)
+        self.c.seed(seed([row(missing)], "1h"), end + 1)
+        after = self.windows(end + 1)
+        for period in ("8h", "12h", "24h"):
+            self.assertIsNone(before[period]["closed"])
+            self.assertIsNone(before[period]["atr14"])
+            self.assertEqual(after[period]["closed"]["coverage"], "complete")
+            self.assertEqual(after[period]["atr14"], "2")
+            self.assertEqual(after[period]["atr14_pct"], "2")
+
+    def test_holding_ranges_use_same_closed_end_times_for_each_duration(self):
+        # At 17 closed hours, each duration has 14 shared endpoints.
+        rows = [[i * HOUR, "100", f"{104 + i}.25", "100", "100", "1"] for i in range(17)]
+        self.c.seed(seed(rows, "1h"), 17 * HOUR)
+        self.c.trade(17 * HOUR, "9999", "1")
+        ranges = self.windows(17 * HOUR)["1h"]["holding_ranges"]
+        self.assertEqual(ranges["n"], 14)
+        self.assertEqual(ranges["median_usd"], dict.fromkeys(("1h", "2h", "3h", "4h"), "13.75"))
+
+    def test_holding_ranges_do_not_bridge_a_gap_or_fill_with_old_samples(self):
+        rows = [row(i * HOUR, 100 + i * 10) for i in range(48)]
+        missing = rows.pop(-17)
+        end = 48 * HOUR
+        self.c.seed(seed(rows, "1h"), end)
+        incomplete = self.windows(end)["1h"]["holding_ranges"]
+        self.assertEqual(incomplete["n"], 13)
+        self.assertTrue(all(value is None for value in incomplete["median_usd"].values()))
+        self.c.seed(seed([missing], "1h"), end + 1)
+        repaired = self.windows(end + 1)["1h"]["holding_ranges"]
+        self.assertEqual(repaired["n"], 30)
+        self.assertEqual(repaired["median_usd"], {"1h": "2", "2h": "12", "3h": "22", "4h": "32"})
+        self.assertEqual(self.windows(end + HOUR)["1h"]["holding_ranges"]["n"], 0)
+
     def test_range_history_atr_warmup_and_outlier_isolation(self):
         self.c.seed(seed([row(t * HOUR) for t in range(14)], "1h"), 14 * HOUR)
         self.assertIsNone(self.windows(14 * HOUR)["1h"]["atr14"])
         self.c.seed(seed([row(t * HOUR) for t in range(14, 720)], "1h"), 30 * DAY)
         before = self.windows(30 * DAY)
-        for period in ("1h", "4h", "12h"):
+        for period in ("1h", "4h", "8h", "12h"):
             self.assertEqual(before[period]["atr14"], "2")
             self.assertEqual(before[period]["atr14_pct"], "2")
             self.assertEqual(

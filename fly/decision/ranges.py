@@ -48,7 +48,8 @@ def validate_range(item, kind, spec, *, path="legs"):
             check(isinstance(refs, list) and all(
                 isinstance(ref, str) and ref and ref.isascii() and ref.isprintable()
                 for ref in refs), "INVALID_RANGE_TARGET")
-    validate_spec(fields, attached=kind == "TP", path=path)
+    validate_spec(fields, attached=kind == "TP", path=path,
+                  position_exit=item.get("position_targets") == 1 and kind in ("TP", "REDUCE"))
 
 
 def _targets(spec, kind, f, state, data):
@@ -110,8 +111,10 @@ def bind_ranges(data, f, state):
     notes = []
     for owner, field, kind, mode, targets, buy in pending:
         spec = owner[field]
-        owner[field] = expand(spec, is_buy=buy, sz_decimals=f["protocol"]["sz_decimals"],
-                              attached=kind == "TP")
+        owner[field] = expand(
+            spec, is_buy=buy, sz_decimals=f["protocol"]["sz_decimals"], attached=kind == "TP",
+            position_exit=f["protocol"].get("position_targets") == 1 and kind in ("TP", "REDUCE"),
+        )
         notes.append(dict(spec, v=1, kind=kind, mode=mode, targets=targets,
                           execution=spec.get("execution", "GTC")))
     return notes

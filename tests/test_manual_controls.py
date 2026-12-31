@@ -161,8 +161,7 @@ class ManualControls(TestCase):
                 allow_adverse_add=False,
                 max_added_qty="0",
                 stop_mark_px="47500",
-                risk_usd="12",
-                take_profit=dict(limit_px="48400", rest_ttl_ms=60000),
+                take_profit=dict(limit_px="48400"),
             ),
         )
         self.advance(10)

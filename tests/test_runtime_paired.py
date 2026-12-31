@@ -73,7 +73,7 @@ class PairedTests(TestCase):
                     qty="0.03",
                     style_use="APPLIED",
                     plan=dict(
-                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"
+                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
                     ),
                 )
             pair.pulse(T + 10)
@@ -97,12 +97,12 @@ class PairedTests(TestCase):
         self.assertEqual(a["closed"]["rounds"], 0)
         self.assertEqual(Decimal(a["equity_usd"]), 5000)
         self.assertEqual(b["closed"]["rounds"], 1)
-        self.assertEqual(Decimal(b["closed"]["planned_risk_usd"]), 20)
+        self.assertEqual(Decimal(b["closed"]["planned_risk_usd"]), 100)
         # Gross (48199 - 48001) * 0.03, taker fees 0.045% each way.
         net = Decimal("4.6413")
         self.assertEqual(Decimal(b["account"]["fees_usd"]), Decimal("1.2987"))
         self.assertEqual(Decimal(b["equity_usd"]), 5000 + net)
-        self.assertEqual(Decimal(b["closed"]["net_per_planned_usd"]), net / 20)
+        self.assertEqual(Decimal(b["closed"]["net_per_planned_usd"]), net / 100)
         self.assertEqual(Decimal(b["after_costs"]["net_usd"]), net)
         for name in (SLOW, FAST):
             self.assertIn(name + ":MOCK", results["warnings"])
@@ -129,7 +129,7 @@ class PairedTests(TestCase):
                 qty="0.03",
                 style_use="APPLIED",
                 plan=dict(
-                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="25"
+                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
                 ),
             )
             pair.pulse(T + 10)

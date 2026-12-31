@@ -25,6 +25,8 @@ The user requires explicit server-side field mapping on every API, including nes
 
 On the parameter settings page, use one segmented control for 保守派 and 激进派. Use a warm light gray track with a white selected segment and thin border, as in the user's example. Show and edit the selected style's risk limits and offer one direct download of its latest committed Root Prompt. Keep the prompt body, prompt editor and version history off the page. Fetch the prompt only on download. Changing tabs must preserve both styles' drafts and leave the account and active trading style unchanged.
 
+The exchange contract determines the leverage range. AI selects the actual leverage when opening a round. Use the contract ceiling only to validate 最大名义敞口. Never show a fixed leverage or a leverage setting, include it in the save confirmation, or submit it with a style's risk limits. Show the round's actual leverage in positions, decisions and manual controls.
+
 Do not add a version label to the Root Prompt download row. Default automatic review to on for new model-backed settings. Keep mixed cadence and the separate optional AI pre-check. A mock account must not call a model or override a saved preference.
 
 Treat archive and cleanup as continuous background maintenance. Never expose an operator toggle or submit maintenance preferences from the settings UI. Do not add an order count switch. Size resting reductions against remaining inventory and increases against aggregate risk. One stop follows the actual remaining position independently of resting orders.

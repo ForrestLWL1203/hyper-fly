@@ -111,7 +111,7 @@ def inspect_reply(item, choice, *, expired=False):
         if action == "OPEN" and item.get("strategy"):
             if not isinstance(obj["plan"].get("stop_mark_px"), str):
                 return "MISSING_STOP", None
-            if not isinstance(obj["plan"].get("risk_usd"), str):
+            if item.get("program_budget") != 1 and not isinstance(obj["plan"].get("risk_usd"), str):
                 return "MISSING_RISK", None
         legs = obj.get("legs", [obj])
         if action == "OPEN" and item.get("single_entry") and (
@@ -127,6 +127,8 @@ def inspect_reply(item, choice, *, expired=False):
             if item.get("strategy") and item.get("execution_plan") == 1
             else ("IOC", "ALO")
         )
-        if leg_issue(obj, executions):
+        position_exit = (action in ("REDUCE", "CLOSE") and item.get("position_targets") == 1
+                         and item.get("held") and item.get("strategy"))
+        if leg_issue(obj, executions, position_exit=position_exit):
             return "MISSING_LEG", None
     return "CANDIDATE", obj

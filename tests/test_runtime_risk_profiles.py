@@ -46,7 +46,7 @@ class RiskProfileTests(TestCase):
             style_use="APPLIED",
             why="入场测试",
             plan=dict(
-                allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="25"
+                allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
             ),
             **extra,
         )
@@ -56,7 +56,7 @@ class RiskProfileTests(TestCase):
         for fields in (
             dict(first_multiple=0.1),
             dict(first_multiple="3.01"),
-            dict(exposure_multiple="5.01"),
+            dict(exposure_multiple="0"),
             dict(risk_fraction="0"),
             dict(risk_fraction="1.0001"),
             dict(adverse_limit=7),
@@ -289,7 +289,8 @@ class RiskProfileTests(TestCase):
             actor.set_risk_profiles(PROFILES)
             self.assertEqual(db.state.config.first_multiple, 1)
             self.assertEqual(db.state.plan.stop, 47500)
-            self.assertEqual(db.state.plan.target, 25)
+            self.assertEqual(db.state.plan.target, 100)
+            self.assertEqual(db.state.config.leverage, 5)
             self.feed(actor, 220, 47400)
             actor.pulse(T + 321)
             actor.pulse(T + 322)
@@ -297,6 +298,7 @@ class RiskProfileTests(TestCase):
             self.assertEqual(db.state.rounds[-1]["reason"], "STOP")
             self.assertEqual(db.state.config_version, 2)
             self.assertEqual(db.state.config.first_multiple, D("0.7"))
+            self.assertEqual(db.state.config.contract_leverage, 40)
             self.assertEqual(db.state.config.exposure_hard, D("3.3"))
             self.assertEqual(db.state.config.adverse_limit, 5)
             actor.close(T + 350)
@@ -331,7 +333,7 @@ class RiskProfileTests(TestCase):
             self.assertTrue(db.verify())
 
     def test_switch_back_without_an_edit_keeps_original_custom_limits(self):
-        self.initial = payload("aggressive", **FAST)
+        self.initial = dict(payload("aggressive", **FAST), leverage="13")
         for at, target in ((0, "conservative"), (30, "aggressive")):
             with Store(self.path, compact=True) as db:
                 actor = self.actor(db, at)
@@ -341,5 +343,6 @@ class RiskProfileTests(TestCase):
         with Store(self.path, compact=True) as db:
             self.assertEqual(db.state.config.first_multiple, D("0.7"))
             self.assertEqual(db.state.config.exposure_target, D("3"))
+            self.assertEqual(db.state.config.leverage, 13)
             self.assertEqual(db.state.config.risk_target["value"], "0.012")
             self.assertTrue(db.verify())

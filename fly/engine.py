@@ -157,7 +157,19 @@ class Reducer:
             check(len(s.identities) == 1, "ALREADY_INITIALIZED")
             self.record("INITIALIZED", cash=s.account.cash)
         elif kind == "Command":
+            # Legacy rounds recorded interruption but no gap timestamp. PaperFeed
+            # reopens Trade only with a new print. On first v5 admission require
+            # a book newer than that evidence, including MANAGE's cancel preview.
+            # A successful IOC can upgrade the policy before a resting order.
+            transitioning = (supports_policy(p, 5) and s.plan is not None
+                             and s.plan.position_policy < 5 and s.plan.uncertain
+                             and (s.book_ms <= s.trade_ms or "Trade" in s.gaps))
+            if transitioning:
+                s.plan.exit_book_after_ms = s.now if "Trade" in s.gaps else s.trade_ms
             self.command(p)
+            if transitioning and s.plan and s.plan.position_policy < 5:
+                # Rejection cannot change the legacy checkpoint or its policy.
+                s.plan.exit_book_after_ms = None
         elif kind in ("Mark", "Book", "Trade", "Gap"):
             self.market(event)
         elif kind == "FundingSettled":
@@ -225,6 +237,7 @@ class Reducer:
             conditional.on_book(self)
             if s.queues:
                 matching.refresh_queues(s.queues, book, observed_ms=s.now)
+            self.resume_limits()
         s.gaps.discard(kind)
         self.schedule("STALE", kind, at + s.config.stale_ms + 1)
 
@@ -242,13 +255,33 @@ class Reducer:
             for slots in s.queues.values():
                 for slot in slots:
                     slot["uncertain"] = True
-        self.invalidate_authorizations()
+        self.invalidate_authorizations(preserve_targets=True)
         self.record("GAP", stream=stream)
         if s.plan:
             s.plan.uncertain = True
+            if stream == "Trade" and s.plan.position_policy >= 5:
+                # A quick reconnect must not let a deferred GTC take against
+                # the pre-gap book, even if the first exit is requested later.
+                s.plan.exit_book_after_ms = s.now
         for o in s.live():
             o.fallback_px = None
             if stream == "Trade" and o.can_rest:
+                if o.position_bound:
+                    if o.status in ("RESTING", "PARTIAL"):
+                        # The order remains authorized, but its old FIFO evidence
+                        # cannot survive a print gap. Keep reserving its remainder.
+                        if o.reason != "QUEUE_PAUSED":
+                            matching.remove_order(s.queues, o)
+                            o.reason = "QUEUE_PAUSED"
+                            self.record("QUEUE_PAUSED", order_id=o.order_id)
+                            self.dirty = True
+                        continue
+                    if o.status == "CANCEL_PENDING":
+                        # Never undo the operator's cancellation or a reprice.
+                        continue
+                    if o.origin in ("TP", "TP_LADDER"):
+                        execution_plan.defer_target(self, o, "TRADE_GAP")
+                        continue
                 self.cancel(o, "QUEUE_UNCERTAIN")
                 if o.reason != "QUEUE_UNCERTAIN":
                     # A prior cancel keeps its original deadline.
@@ -257,6 +290,23 @@ class Reducer:
                     self.dirty = True
             elif not o.reduce_only:
                 self.cancel(o, "DATA_GAP")
+
+    def resume_limits(self):
+        """Rebuild from a post-gap book. Only subsequent prints can fill."""
+        s = self.s
+        if (not s.plan or s.plan.exit_book_after_ms is None or s.book_ms <= s.plan.exit_book_after_ms
+                or not s.account.qty or s.plan.exit_reason or "Trade" in s.gaps
+                or s.receipts or s.frozen or not s.fresh("Mark")):
+            return
+        s.plan.exit_book_after_ms = None
+        paused = (o for o in s.live() if o.position_bound and o.status in ("RESTING", "PARTIAL")
+                  and o.reason == "QUEUE_PAUSED")
+        for o in sorted(paused, key=lambda item: item.accepted_seq):
+            o.reason = ""
+            o.accepted_ms, o.accepted_seq = s.now, s.next_serial()
+            note = matching.post_resting(s.queues, s.book, o)
+            self.record("QUEUE_RESUMED", order_id=o.order_id, note=note)
+            self.dirty = True
 
     def fund(self, p):
         s = self.s
@@ -292,6 +342,24 @@ class Reducer:
     def configure(self, p):
         s = self.s
         previous = s.config
+        if "contract_tiers" in p:
+            # Venue rules apply to the existing position too. Keep the chosen
+            # leverage, protection, maker queue and all live exits. guard() and
+            # arrive() re-assess outstanding risk against the new schedule.
+            keys(p, "contract_tiers")
+            check(previous.strategy, "INVALID_STRATEGY")
+            patch = dict(tiers=p["contract_tiers"])
+            s.config = Config.parse(vars(previous) | patch)
+            if s.next_config:
+                s.next_config = Config.parse(vars(s.next_config) | patch)
+            for order in s.live():
+                if order.execution_revision == s.config_version:
+                    order.venue_revision = s.config_version + 1
+            s.config_version += 1
+            self.recheck_protection = True
+            self.record("CONFIG", version=s.config_version)
+            self.dirty = True
+            return
         if "risk_profile" in p:
             keys(p, "risk_profile")
             check(
@@ -453,10 +521,18 @@ class Reducer:
                         self.replace_expired(pending)
         self.dirty = True
 
-    def invalidate_authorizations(self, *, increases_only=False):
+    def invalidate_authorizations(self, *, increases_only=False, preserve_targets=False):
         execution_plan.abort(self, "AUTH_REVOKED", increases_only=increases_only)
         if self.s.plan and not increases_only:
-            self.s.plan.ladder = None
+            ladder = self.s.plan.ladder
+            if preserve_targets and ladder and any("rest_ttl_ms" not in t for t in ladder):
+                # Keep allocation indices for the unaccepted children of a
+                # confirmed entry. Never restore canceled or time-limited lots.
+                for target in ladder:
+                    if "rest_ttl_ms" in target:
+                        target.pop("due", None)
+            else:
+                self.s.plan.ladder = None
         for order in self.s.orders.values():
             if increases_only and order.reduce_only:
                 continue
@@ -614,6 +690,14 @@ class Reducer:
                 check(s.fresh("Mark"), "STALE_MARK")
                 check(s.plan is None and not s.account.qty, "ROUND_ACTIVE")
                 plan = Plan.open(p, s.config, s.account.cash)
+                # Repricing a previously cancelled opening intent cannot
+                # enlarge its authorization, including across an upgrade.
+                if s.config.strategy and supports_policy(p, 5) and "replaces_order_id" in p:
+                    prior = s.orders.get(p["replaces_order_id"])
+                    if prior and prior.opening:
+                        plan.target = min(plan.target, prior.entry_risk)
+                if plan.tp and "rest_ttl_ms" not in plan.tp:
+                    check(s.config.strategy, "INVALID_TP_WINDOW")
                 check(not any(r["plan_id"] == plan.plan_id for r in s.rounds), "REUSED_PLAN")
             else:
                 plan = s.plan
@@ -732,6 +816,11 @@ class Reducer:
             check(o.order_id not in s.orders, "DUPLICATE_ORDER")
             if o.can_rest:
                 check("Trade" not in s.gaps, "TRADE_GAP")
+                # Preflight the entire replacement before canceling a parked
+                # target. IOC and the independent guard remain available.
+                check(plan.exit_book_after_ms is None, "STALE_BOOK")
+                if not o.ttl:
+                    check(s.config.strategy and o.position_bound and not o.fallback_px, "INVALID_EXPIRY")
             active_exit = (policy or plan.position_policy) and execution_plan.exits_now(s, o)
             if not (immediate or trim):
                 check(
@@ -862,6 +951,8 @@ class Reducer:
         if s.config.strategy:
             if o.action == "OPEN":
                 check(prior.opening and o.entry_risk <= prior.entry_risk, "RISK_CAP")
+                if o.leverage is not None or prior.leverage is not None:
+                    check(o.leverage == (prior.leverage or s.config.leverage), "LEVERAGE_MISMATCH")
                 check(o.side * (o.entry_stop - prior.entry_stop) >= 0, "STOP_NOT_TIGHTER")
             else:
                 o.entry_risk, o.entry_stop = prior.entry_risk, prior.entry_stop
@@ -1030,6 +1121,10 @@ class Reducer:
             check(s.now < o.valid_until_ms, "EXPIRED")
             if o.trigger and not conditional.ready(self, o):
                 return
+            if o.position_bound and o.origin in ("TP", "TP_LADDER"):
+                if reason := execution_plan.target_block(s):
+                    execution_plan.defer_target(self, o, reason)
+                    return
             if o.origin == "TP_LADDER" and (s.receipts or s.frozen):
                 execution_plan.defer_target(self, o)
                 return
@@ -1039,7 +1134,7 @@ class Reducer:
                 self.finish(o, "RECONCILING")
                 return
             check(s.fresh("Book"), "STALE_BOOK")
-            check(o.config_version == s.config_version, "STALE_CONFIG")
+            check(o.execution_revision == s.config_version, "STALE_CONFIG")
             check(not s.plan.exit_reason, "EXIT_PENDING")
             if o.origin == "EXPIRY":
                 check(
@@ -1104,7 +1199,8 @@ class Reducer:
         # A GTC sweep may already have settled part of this same order.
         if not o.filled:
             o.status = "RESTING"
-        self.schedule("EXPIRY", o.order_id, o.accepted_ms + o.ttl)
+        if not o.position_bound:
+            self.schedule("EXPIRY", o.order_id, o.accepted_ms + o.ttl)
         self.record("RESTING", order_id=o.order_id, note=note)
         self.dirty = True
         if o.primary_entry(s.plan) and o.enough:
@@ -1251,7 +1347,7 @@ class Reducer:
                     until = min(until, o.fallback_until)
             check(s.now < until, "AUTH_EXPIRED")
             check(s.fresh("Mark") and s.fresh("Book"), "STALE_BOOK")
-            check(o.config_version == s.config_version, "STALE_CONFIG")
+            check(o.execution_revision == s.config_version, "STALE_CONFIG")
             qty = o.canceled
             if o.reduce_only:
                 qty = min(qty, abs(s.account.qty))
@@ -1285,6 +1381,7 @@ class Reducer:
                 opening=o.opening,
                 entry_stop=o.entry_stop,
                 entry_risk=o.entry_risk,
+                leverage=o.leverage,
                 add_kind=o.add_kind,
                 batch_id=o.batch_id,
                 complete_entry=o.complete_entry,
@@ -1324,20 +1421,27 @@ class Reducer:
             return
         if not s.account.qty:
             return
-        if not plan.tp_until:
-            plan.tp_until = s.now + plan.tp["rest_ttl_ms"]
-        ttl = plan.tp_until - s.now - s.config.order_latency_ms
-        if s.execution_version == 2 and s.receipts and ttl > 0:
+        persistent = "rest_ttl_ms" not in plan.tp
+        if persistent and execution_plan.target_block(s):
+            return
+        if plan.tp_until:
+            until = plan.tp_until
+            ttl = until - s.now - s.config.order_latency_ms
+        else:
+            until, ttl = execution_plan.target_window(s, plan.tp, s.now)
+            if not persistent:
+                plan.tp_until = until
+        if s.execution_version == 2 and s.receipts and (persistent or ttl > 0):
             # Keep the refresh request and original expiry until all terminal
             # quantities agree. Hard protection never waits for receipts.
             return
         plan.tp_generation += 1
         oid = f"~tp/{plan.plan_id}/{plan.tp_generation}"
-        if not s.fresh("Book") and ttl > 0:
+        if not s.fresh("Book") and (persistent or ttl > 0):
             self.record("TP_PENDING", reason="STALE_BOOK")
             return
         plan.tp_refresh = False
-        if ttl <= 0:
+        if not persistent and ttl <= 0:
             if s.config.strategy and not self.legacy_guard:
                 # Even a new replacement cannot arrive by the original TTL.
                 plan.tp = None
@@ -1353,8 +1457,8 @@ class Reducer:
             qty=abs(s.account.qty),
             limit_px=plan.tp["limit_px"],
             rest_ttl_ms=ttl,
-            execution="ALO",
-            valid_until_ms=plan.tp_until,
+            execution="GTC" if persistent else "ALO",
+            valid_until_ms=until,
         )
         try:
             (order,) = build_orders(p, s.config, plan, s.now)

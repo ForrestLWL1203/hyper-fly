@@ -289,8 +289,8 @@ class OrderWatch:
                 # The engine owns this deadline and the subsequent cancel.
                 # A near miss or a stall must not race the completion order.
                 continue
-            expires = order.accepted_ms + order.ttl
-            if expires <= now:
+            expires = None if order.position_bound else order.accepted_ms + order.ttl
+            if order.reason == "QUEUE_PAUSED" or (expires is not None and expires <= now):
                 continue
             t = live[oid] = self._tracks.get(oid) or _Track()
             if order.filled and (oid in fills or t.last_fill_ms is None):
@@ -303,7 +303,7 @@ class OrderWatch:
                 if oid in fills and not t.missed:
                     t.near.append([last, format(order.limit_px, "f")])
                 due = last + self.stall_ms
-                t.due_ms = due if not t.stalled and due < expires else None
+                t.due_ms = due if not t.stalled and (expires is None or due < expires) else None
             if interrupted or state.frozen or oid in state.receipts:
                 t.reset_quotes()
             elif not t.missed:

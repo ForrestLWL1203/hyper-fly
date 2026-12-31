@@ -128,11 +128,12 @@ class DecisionFeedTests(TestCase):
             right.worker.answer(
                 "OPEN",
                 direction="SHORT",
+                leverage=3,
                 qty="0.03",
                 style_use="APPLIED",
                 limit_px="47990",
                 plan=dict(
-                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="48500", risk_usd="20"
+                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="48500"
                 ),
             )
             pair.pulse(T + 10)
@@ -159,6 +160,7 @@ class DecisionFeedTests(TestCase):
             self.assertIsNotNone(held[key])
             self.assertEqual(held[key], opened[key])
         self.assertEqual(held["side"], "SHORT")
+        self.assertEqual([r["leverage"] for r in (closed, held, opened)], ["3", "3", "3"])
         self.assertEqual(self.index.detail(held["id"])["positionId"], opened["id"])
 
     def test_late_billing_and_review_failures_without_a_new_paper_commit(self):
@@ -222,11 +224,12 @@ class DecisionFeedTests(TestCase):
                 actor.worker.answer(
                     "OPEN",
                     qty="0.03",
+                    leverage=4,
                     basis_tf="4h",
                     horizon_min=720,
                     style_use="APPLIED",
                     plan=dict(
-                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"
+                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
                     ),
                 )
             pair.pulse(T + 10)
@@ -243,6 +246,8 @@ class DecisionFeedTests(TestCase):
         [failed] = self.index.page("issues")["rows"]
         self.assertFalse(failed["success"])
         self.assertEqual(failed["side"], "LONG")
+        self.assertEqual(failed["leverage"], "4")
+        self.assertEqual(rejected["leverage"], "4")
         self.assertEqual(self.index.detail(failed["id"])["result"], "首仓超限")
         self.assertIsNone(self.index.detail(failed["id"])["positionId"])
         actions = self.refresh()["rows"]
@@ -269,7 +274,7 @@ class DecisionFeedTests(TestCase):
             self.assertEqual(row["execution"], "IOC")
             self.assertEqual(row["qty"], "0.03")
             self.assertEqual(row["stop"], "47500")
-            self.assertIsNotNone(row["leverage"])
+            self.assertEqual(row["leverage"], "4")
         self.assertEqual(data["usage"]["count"], 2)
         self.assertEqual(data["usage"]["tokens"], 0)
 
@@ -281,12 +286,13 @@ class DecisionFeedTests(TestCase):
             right.worker.answer(
                 "OPEN",
                 qty="0.03",
+                leverage=2,
                 execution="ALO",
                 limit_px="47995",
                 rest_ttl_ms=50000,
                 style_use="APPLIED",
                 plan=dict(
-                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"
+                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
                 ),
             )
             pair.pulse(T + 10)
@@ -307,6 +313,7 @@ class DecisionFeedTests(TestCase):
         self.assertEqual(canceled["action"], "CANCEL")
         self.assertEqual(canceled["side"], "LONG")
         self.assertTrue(canceled["success"])
+        self.assertEqual([r["leverage"] for r in (original, cancel, opened, canceled)], ["2"] * 4)
         self.assertEqual(original["id"], order["id"])
         self.assertEqual(cancel["action"], "CANCEL")
         for row in (original, cancel):
@@ -347,8 +354,8 @@ class DecisionFeedTests(TestCase):
             # Older pre-bind rejections can have no admitted action or notes.
             left.worker.answer(error="STALE_EXECUTION")
             right.worker.answer(
-                "OPEN", why="回踩后企稳", qty="0.01",
-                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="20"),
+                "OPEN", why="回踩后企稳", qty="0.01", leverage=3,
+                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"),
             )
             pair.pulse(T + 10)
             # Accepted wire response, but the current quotes aged out before admission.

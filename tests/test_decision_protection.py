@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from fly.decision.__main__ import replay
 from fly.decision.context import Texts
 from fly.decision.prompt import render
+from fly.decision.protocol import permissions
 from fly.decision.recorder import Recorder
 from fly.decision.wire import decode
 from fly.market.journal import Archive
@@ -24,7 +26,8 @@ from tests.test_decision_protocol import reply
 from tests.test_decision_wire import BASE, HELD, ITEM, LEG, OPEN, WAIT, choice
 
 
-PLAN = dict(allow_adverse_add=True, max_added_qty="0.005", stop_mark_px="47500", risk_usd="20")
+PLAN = dict(allow_adverse_add=True, max_added_qty="0.005", stop_mark_px="47500")
+LEGACY_PLAN = dict(PLAN, risk_usd="20")
 PROTECT = dict(BASE, action="PROTECT", ttl_ms=200, stop_mark_px="47800", plan_state="valid")
 ADD = dict(BASE, action="ADD", ttl_ms=3000, plan_state="valid", **LEG)
 
@@ -43,17 +46,27 @@ class WireProtectionTests(TestCase):
         self.assertEqual(decode(choice(trim), self.held), trim)
         self.reject(dict(trim, release_reductions=True), self.held)
 
-    def test_new_plan_requires_two_positive_decimal_strings_and_keeps_legacy_separate(self):
+    def test_original_strategy_plan_requires_two_positive_decimal_strings(self):
         self.assertEqual(decode(choice(OPEN), ITEM), OPEN)
         self.reject(OPEN, self.flat)
-        protected = dict(OPEN, plan=PLAN)
+        protected = dict(OPEN, plan=LEGACY_PLAN)
         self.assertEqual(decode(choice(protected), self.flat), protected)
         self.reject(protected, ITEM)
         self.reject(dict(protected, stop_mark_px="47000"), self.flat)
         for name in ("stop_mark_px", "risk_usd"):
-            self.reject(dict(OPEN, plan={k: v for k, v in PLAN.items() if k != name}), self.flat)
+            self.reject(dict(OPEN, plan={k: v for k, v in LEGACY_PLAN.items() if k != name}), self.flat)
             for malformed in (0, 20, None, True, "", "-1", "0", "2e1", "NaN"):
-                self.reject(dict(OPEN, plan=PLAN | {name: malformed}), self.flat)
+                self.reject(dict(OPEN, plan=LEGACY_PLAN | {name: malformed}), self.flat)
+
+    def test_program_budget_still_requires_explicit_valid_stop_and_rejects_extra_mandates(self):
+        item = dict(self.flat, program_budget=1)
+        protected = dict(OPEN, plan=PLAN)
+        self.assertEqual(decode(choice(protected), item), protected)
+        self.reject(OPEN, item)
+        self.reject(dict(protected, plan=LEGACY_PLAN), item)
+        self.reject(dict(protected, risk_usd="25"), item)
+        for malformed in (0, 20, None, True, "", "-1", "0", "2e1", "NaN"):
+            self.reject(dict(OPEN, plan=dict(PLAN, stop_mark_px=malformed)), item)
 
     def test_protect_has_no_order_legs_and_no_hidden_modifications_to_wait(self):
         self.assertEqual(decode(choice(PROTECT), self.held), PROTECT)
@@ -130,7 +143,13 @@ class ProtectionContractTests(TestCase):
                 self.assertNotIn("硬止损不可改", system)
                 self.assertNotIn("硬止损距首笔", dynamic)
                 self.assertIn("stop_mark_px", dynamic)
-                self.assertIn("risk_usd", dynamic)
+                self.assertNotIn("risk_usd", dynamic)
+                self.assertIn("勿填预算", dynamic)
+                self.assertIn("不预留风险额度", dynamic)
+                self.assertIn("首仓留出相应额度", system)
+                self.assertIn("单纯浮亏不构成加仓依据", system)
+                self.assertEqual("若分歧只影响仓位" in system, strategy == "aggressive")
+                self.assertEqual(item["program_budget"], 1)
                 self.assertNotIn("PROTECT", item["actions"])
                 self.assertIn(Texts.read(trader=strategy).style, style)
                 changed = Texts.read(trader=strategy, saved_style="重新评估买卖压力。")
@@ -166,7 +185,7 @@ class ProtectionContractTests(TestCase):
                 self.assertEqual(self.state.config_version, 1)
 
     def test_loss_trim_with_fully_reserved_tp_uses_one_position_stop(self):
-        plan = dict(PLAN, take_profit=dict(limit_px="48500", rest_ttl_ms=60000))
+        plan = dict(PLAN, take_profit=dict(limit_px="48500"))
         for style in STRATEGIES:
             with self.subTest(style=style):
                 decisions = self.paper(
@@ -194,7 +213,7 @@ class ProtectionContractTests(TestCase):
         )
         self.assertEqual([d["outcome"] for d in decisions], ["APPROVED", "APPROVED", "ACCEPTED"])
         self.assertEqual(self.state.plan.stop, Decimal("47800"))
-        self.assertEqual(self.state.plan.target, 20)
+        self.assertEqual(self.state.plan.target, 25)
         self.assertEqual(len(self.state.fills), 1)
         self.assertEqual(len(self.state.orders), 1)
         by_time = {f.facts["now"] - T: (f, item) for f, item in self.cuts}
@@ -253,18 +272,40 @@ class ProtectionContractTests(TestCase):
         self.assertEqual(self.state.plan.stop, 47500)
 
     def test_replacing_unfilled_entry_exposes_previous_risk_and_cannot_expand_it(self):
-        decisions = self.paper(
-            reply(10, "OPEN", plan=PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
-            reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
-            reply(400, "OPEN", plan=dict(PLAN, risk_usd="21"), replaces_order_id="o1"),
-            reply(500, "OPEN", plan=PLAN, replaces_order_id="o1"),
-        )
+        with patch("fly.decision.protocol.CURRENT_POSITION_POLICY", 4):
+            decisions = self.paper(
+                reply(10, "OPEN", plan=LEGACY_PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
+                reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
+                reply(400, "OPEN", plan=dict(PLAN, risk_usd="21"), replaces_order_id="o1"),
+                reply(500, "OPEN", plan=LEGACY_PLAN, replaces_order_id="o1"),
+            )
         self.assertEqual(decisions[2]["reason"], "RISK_CAP")
         self.assertEqual(decisions[3]["outcome"], "APPROVED")
         self.assertEqual(self.state.plan.target, 20)
         body = next(i for f, i in self.cuts if f.facts["now"] == T + 500)["messages"][-1]["content"]
         self.assertIn("原保护47500", body)
         self.assertIn("risk_usd≤20", body)
+
+    def test_replacement_after_upgrade_keeps_tighter_legacy_authorization(self):
+        def upgrade_after_first_request(state, *args, **kwargs):
+            if state.now == T + 10:
+                with patch("fly.decision.protocol.CURRENT_POSITION_POLICY", 4):
+                    return permissions(state, *args, **kwargs)
+            return permissions(state, *args, **kwargs)
+
+        with patch("fly.decision.protocol.permissions", upgrade_after_first_request):
+            decisions = self.paper(
+                reply(10, "OPEN", plan=LEGACY_PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
+                reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
+                reply(400, "OPEN", plan=dict(PLAN, risk_usd="21"), replaces_order_id="o1"),
+                reply(500, "OPEN", plan=PLAN, replaces_order_id="o1"),
+            )
+        self.assertEqual(decisions[2]["reason"], "INVALID_FIELDS")
+        self.assertEqual(decisions[3]["outcome"], "APPROVED")
+        self.assertEqual(self.state.plan.target, 20)
+        body = next(i for f, i in self.cuts if f.facts["now"] == T + 500)["messages"][-1]["content"]
+        self.assertIn("原保护47500", body)
+        self.assertIn("程序取当前上限与原上限20 USD中较小值", body)
 
     def test_full_adverse_count_allows_only_the_confirmed_same_intent_remainder(self):
         decisions = self.paper(

@@ -17,6 +17,7 @@ from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
 from fly.market.reviews import WATCH_CHECKS, WATCH_SKIP_REASONS
+from fly.model import supports_policy
 from fly.models.budget import Budget, REPLY_DIAGNOSTICS, _usage
 from fly.precision import positive
 from fly.review.history import _path, _tables
@@ -390,16 +391,44 @@ def _reviews(out, cp, applied, styles, costs):
         yield row
 
 
+def _config_leverage(payload, previous):
+    """Read the recorded revision. Older edits and switches inherited leverage."""
+    patch = payload.get("risk_profile", payload.get("preset", payload))
+    return positive(patch.get("leverage", previous))
+
+
+def _leverages(db):
+    previous = None
+    for version, data in db.execute(
+        "SELECT c.version,i.payload FROM config_versions c JOIN inputs i USING(event_id) ORDER BY c.version"
+    ):
+        previous = _config_leverage(_unpack(data).payload, previous)
+        yield version, previous
+
+
+def _opening_leverage(cmd, legacy):
+    # Rejected commands may have no admitted plan. Only expose a numeric
+    # selection from the command, never arbitrary model text.
+    if "leverage" not in cmd and not supports_policy(cmd, 6):
+        return legacy
+    return str(cmd["leverage"]) if type(cmd.get("leverage")) is int else None
+
+
 def _by_plan(state, db):
     """Keep decision-time prices and position direction, including already closed rounds."""
     windows = [(r["opened_ms"], r["closed_ms"], r["plan_id"]) for r in state.rounds]
     if state.plan and state.plan.started_ms is not None:
         windows.append((state.plan.started_ms, state.now + 1, state.plan.plan_id))
     opened = [r[0] for r in windows]
-    held = {}
+    held, leverage_by_plan = {}, {}
     volume = defaultdict(Decimal)
     for fill in state.fills:
-        held.setdefault(fill["plan_id"], "LONG" if fill["side"] > 0 else "SHORT")
+        pid = fill["plan_id"]
+        if pid not in held:
+            held[pid] = "LONG" if fill["side"] > 0 else "SHORT"
+            entry = state.orders[fill["order_id"]]
+            if entry.leverage is not None:
+                leverage_by_plan[pid] = str(entry.leverage)
         volume[fill["order_id"]] += fill["qty"] * fill["px"]
     stops, aborted = defaultdict(list), {}
     for (data,) in db.execute(
@@ -415,13 +444,7 @@ def _by_plan(state, db):
     for order in state.orders.values():
         if order.origin in ("AI", "REPLACE", "EXPIRY") or order.usage == "DEFENSIVE_TRIM":
             by_request[order.decision_id].append(order)
-    configs = {}
-    leverage = None
-    for version, data in db.execute(
-        "SELECT c.version,i.payload FROM config_versions c JOIN inputs i USING(event_id) ORDER BY c.version"
-    ):
-        leverage = _unpack(data).payload.get("leverage", leverage)
-        configs[version] = leverage
+    configs = {version: format(leverage, "f") for version, leverage in _leverages(db)}
 
     def locate(row, cmd, frame):
         cid, at = row["id"], row["time"]
@@ -444,11 +467,19 @@ def _by_plan(state, db):
         stop = cmd.get("stop_mark_px") or cmd.get("plan", {}).get("stop_mark_px")
         if not stop and pid:
             stop = next((p for ts, p in reversed(stops[pid]) if ts <= at), None)
+        leverage = configs.get(frame.get("config_version"))
+        if cmd.get("action") == "OPEN":
+            leverage = _opening_leverage(cmd, leverage)
+        elif cancel and cancel.action == "OPEN":
+            if cancel.leverage is not None:
+                leverage = str(cancel.leverage)
+        else:
+            leverage = leverage_by_plan.get(pid, leverage)
         row.update(
             side=side,
             planId=pid,
             stop=_amount(stop),
-            leverage=configs.get(frame.get("config_version")) if side else None,
+            leverage=leverage if side else None,
         )
         return orders, cancel, sum(volume[o.order_id] for o in orders)
 

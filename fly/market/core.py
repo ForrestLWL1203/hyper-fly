@@ -424,5 +424,5 @@ def compact_venues(venues):
             k: w.get("closed")
             and {key: w["closed"].get(key) for key in ("change_pct", "range_pct", "coverage")}
             for k, w in data["candles"]["windows"].items()
-            if k in ("5m", "1h", "4h", "12h")
+            if k in ("5m", "1h", "4h", "8h", "12h", "24h")
         }

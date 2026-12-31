@@ -31,7 +31,7 @@ function Prompt({styleId,select,download}){
 const cols=[
   ["首仓上限","首笔名义金额占回合起始权益的比例，包含入场挂单预占。"],
   ["最大名义敞口","以当前权益为基数。被动超出后禁止继续加仓。"],
-  ["回合计划亏损上限","按回合起始权益计算，含费用和压力滑点。AI 自定止损价，实际亏损仍可能超出计划。"],
+  ["回合计划亏损上限","程序按回合起始权益计算，首仓和加仓共用，含费用和压力滑点。AI 决定止损价，实际亏损仍可能超出计划。"],
   ["逆势加仓","每回合逆势加仓的次数上限。同一笔委托分次成交只计一次，不限制止盈档数。"],
   ["强制减仓线","敞口因行情变化超过主动上限的 110% 时，程序强制减仓。"]
 ];
@@ -43,7 +43,7 @@ function Risks({styleId,limits,edit,equity,disabled}){
   ];
   return <section className="risk-block">
     <div className="section-head"><h2>风险上限</h2><span className="section-note">按权益 {money(equity)} 试算</span>
-      <span className="push section-note">BTC 永续 · 全仓 5×</span>
+      <span className="push section-note">BTC 永续 · 全仓</span>
     </div>
     <div className="risk-table">
       <div className="risk-head risk-line"><span>交易风格</span>{cols.map(([title,hint])=><span key={title}>{title}<Info text={hint}/></span>)}<span>操作</span></div>
@@ -73,21 +73,22 @@ function Field({label,value,onChange,unit,note}){
   return <label className="value-field"><span>{label}{note&&<small>{note}</small>}</span>
     <span className="number-field"><input aria-label={label} value={value} onChange={e=>onChange(e.target.value)} inputMode="decimal"/><span>{unit}</span></span></label>
 }
-function RiskEdit({styleId,values,close,apply,equity}){
+function RiskEdit({styleId,values,close,apply,equity,exposureLimit}){
   const [draft,set]=useState(values);
-  const error=invalidRisk(draft);
+  const issue=invalidRisk(draft,exposureLimit);
   const update=key=>next=>set({...draft,[key]:next});
-  const hint=key=>error?"":money(equity*draft[key]/(key==="exposure"?1:100));
+  const hint=(key,basis)=>/^\d+(?:\.\d+)?$/.test(draft[key])&&draft[key].length<=24?
+    basis+" · "+money(equity*draft[key]/(key==="exposure"?1:100)):basis;
   return <Dialog title={names[styleId]+" · 风险上限"} close={close} footer={<>
     <button className="quiet" onClick={()=>set({...defaults[styleId],adds:values.adds})}><FiRotateCcw/>恢复预设</button>
     <button className="subtle push" onClick={close}>取消</button>
-    <button className="primary" disabled={!!error} onClick={()=>apply(draft)}>完成</button>
+    <button className="primary" disabled={!!issue} onClick={()=>apply(draft)}>完成</button>
   </>}>
-    <p className="muted">按权益 {money(equity)} 试算。只限定上限，实际仓位和止损价由 AI 决定。</p>
-    <Field label="首仓上限" value={draft.first} unit="%" onChange={update("first")} note={"回合起始权益 · "+hint("first")}/>
-    <Field label="最大名义敞口" value={draft.exposure} unit="×" onChange={update("exposure")} note={"当前权益 · "+hint("exposure")}/>
-    <Field label="回合计划亏损上限" value={draft.risk} unit="%" onChange={update("risk")} note={"回合起始权益 · "+hint("risk")}/>
-    {error?<p role="alert" className="negative">{error}</p>:<p className="fine">逆势加仓最多 {draft.adds} 次，敞口被动超过 {exposureLabel(draft.exposure,true)} 时程序强制减仓。实际成交可能有滑点，亏损可能超过计划。</p>}
+    <p className="muted">按权益 {money(equity)} 试算。首仓和加仓共用回合预算，AI 决定仓位和止损价。</p>
+    <Field label="首仓上限" value={draft.first} unit="%" onChange={update("first")} note={hint("first","回合起始权益")}/>
+    <Field label="最大名义敞口" value={draft.exposure} unit="×" onChange={update("exposure")} note={hint("exposure","当前权益")}/>
+    <Field label="回合计划亏损上限" value={draft.risk} unit="%" onChange={update("risk")} note={hint("risk","回合起始权益")}/>
+    {issue?<p role="alert" className="negative">{issue}</p>:<p className="fine">逆势加仓最多 {draft.adds} 次，敞口被动超过 {exposureLabel(draft.exposure,true)} 时程序强制减仓。实际成交可能有滑点，亏损可能超过计划。</p>}
   </Dialog>
 }
 function ReviewEdit({values,close,apply}){
@@ -120,7 +121,7 @@ function Rules({close}){
       ["经济日历","CPI、非农、利率决议和美联储主席发布会提前 4 小时提示，最后 15 分钟升级。公布后观察 30 分钟，发布会观察 60 分钟。解除提示后由 AI 重新判断。"],
       ["仓位止损","AI 在开仓前设定一个止损价，首笔成交时立即生效。程序按实际余仓保护。标记价触发止损时，程序尝试市价平掉全部余仓。"],
       ["分档止盈与市价退出","AI 可分档挂单止盈，未成交量合计不超过持仓量。即使止盈已挂满，无论盈亏，AI 仍可市价减仓或全平，无需先撤止损。"],
-      ["敞口控制","增仓挂单合并计算风险。敞口超过上限后禁止继续增仓，超过强制减仓线时由程序减仓。"],
+      ["杠杆与敞口","AI 开仓时在合约允许范围内选择杠杆，程序按实际倍数计算保证金。增仓挂单合并计算风险。敞口超过上限后禁止继续增仓，超过强制减仓线时由程序减仓。"],
       ["强平后恢复","仓位、委托与回执全部结清后至少等待 30 分钟，再根据盘口恢复情况决定是否允许开仓。"],
       ["数据维护","系统自动清理超过 72 小时且无需回放的行情，压缩归档超过 30 天且已核对的已平交易和决策。当前持仓、挂单和累计统计始终保留。"]
     ].map(([name,text])=><div key={name}><h3>{name}</h3><p>{text}</p></div>)}</div>
@@ -143,7 +144,7 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
   const [sending,send]=useState(false);
   const [destination,navigate]=useState("");
   const pending=useRef(false);
-  const {risks,changed,labels}=settingsChanges(saved,draft);
+  const {risks,changed,groups,labels}=settingsChanges(saved,draft);
   const dirty=labels.length>0;
   const conflict=!demo&&saved.revision!==data.revision;
   const blocked=locked||sending||readOnly||conflict;
@@ -187,7 +188,7 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
     pending.current=true;
     send(true);fail("");close();
     try{
-      const latest=demo?{...saved,...draft}:await onSave(saved,draft);
+      const latest=demo?{...saved,...draft}:await onSave({...saved,exposureLimits:data.exposureLimits},draft);
       save(latest);update(latest);
       notify(demo?"已保存到本页预览，交易账户未变更":"参数设置已保存");
     }catch(e){
@@ -209,7 +210,7 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
     {modal==="review"&&<ReviewEdit values={draft.general} close={close} apply={general}/>}
     {modal==="rules"&&<Rules close={close}/>}
     {all.includes(modal)&&<RiskEdit styleId={modal} values={draft.risk[modal]} close={close}
-      equity={data.equity} apply={v=>patch({risk:{...draft.risk,[modal]:v}})}/>}
+      equity={data.equity} exposureLimit={data.exposureLimits[modal]} apply={v=>patch({risk:{...draft.risk,[modal]:v}})}/>}
     {modal==="discard"&&<Dialog small title="放弃未保存的更改？" close={close} footer={<>
       <button className="subtle push" onClick={close}>取消</button>
       <button className="danger" onClick={revert}>{destination?"放弃并离开":"放弃更改"}</button></>}>
@@ -218,7 +219,12 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
     {modal==="save"&&<Dialog small title="保存设置" close={close} footer={<>
       <button className="subtle push" onClick={close}>返回</button>
       <button className="primary" disabled={blocked} onClick={commit}>确认保存</button></>}>
-      <ul className="change-list">{labels.map(name=><li key={name}>{name}</li>)}</ul>
+      {labels.map(label=><div className="change-list" key={label}>
+        <b>{label}</b>
+        {groups[label].map(({name,from,to})=><div key={name}>
+          <span>{name}</span><span>{from} → {to}</span>
+        </div>)}
+      </div>)}
       {risks.length>0&&<p>风控设置在对应风格的新回合生效。保存不会切换风格或平仓。</p>}
       {changed.length>0&&<p>复盘设置从下一轮检查开始生效。</p>}
       {changed.includes("review")&&<p className="caution">{draft.general.review?"自动复盘可能产生额外的模型调用费用。":"关闭后保留已生效的准则，未生效的复盘建议将被清除。"}</p>}

@@ -69,7 +69,8 @@ def _events(state, at, close=None):
         seq += 1
         yield Event(f"recovery-gap:{seq}", seq, at, "Gap", dict(stream=stream, active=True))
 
-    # Gaps revoke increases, queue-dependent orders and expiry conversions.
+    # Gaps revoke increases, timed orders and expiry conversions. Resting
+    # position exits lose their queue priority and wait for fresh evidence.
     # An ordinary, pending reduce-only IOC is allowed to survive a transient
     # quote gap. Revoke it too on restart, even if its arrival is still ahead.
     # Program exit protection is a separate latched timer, never canceled here.
@@ -131,7 +132,17 @@ def commit_gap(store, feed, *, start_ms, stage, close=None):
             after.book is None
             and {"Book", "Mark", "Trade"} <= after.gaps
             and len(after.fills) == len(state.fills)
-            and all(order.status == "CANCEL_PENDING" for order in after.live()),
+            and all(
+                order.status == "CANCEL_PENDING" or (
+                    order.position_bound and order.reason == "QUEUE_PAUSED"
+                    and order.status in ("RESTING", "PARTIAL")
+                    and after.plan and order.plan_id == after.plan.plan_id
+                    and after.account.qty * order.side < 0
+                )
+                for order in after.live()
+            )
+            and not any(after.orders[slot["order_id"]].reason == "QUEUE_PAUSED"
+                        for slots in after.queues.values() for slot in slots),
             "UNSAFE_RECOVERY_GAP",
         )
         return stage(after, records)

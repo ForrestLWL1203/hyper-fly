@@ -3,20 +3,46 @@
 from collections import defaultdict
 from decimal import localcontext
 
+from fly.decision.wire import ENTRY_REFERENCES, valid_entry_reference
 from fly.precision import CONTEXT, ZERO
 from fly.state import State
 
 
-def _entry(order, openings):
+def _entry(orders, trades, openings):
+    order = orders[0] if orders else None
     if not order or order.origin not in ("AI", "REPLACE") or order.action != "OPEN":
         order = None
     cid = order.command_id if order else None
     result = openings.get(cid, {})
     notes = result.get("notes") or {}
+    context = {key: notes[key] for key in ENTRY_REFERENCES if valid_entry_reference(key, notes.get(key))}
+    # The actual opening order retains its own protection after repricing,
+    # tightening, closure, and restoration from an indexed review cut.
+    if order and order.leverage is not None:
+        context["leverage"] = order.leverage
+    if order and order.entry_stop > 0:
+        context.update(first_px=trades[0]["px"], initial_stop=order.entry_stop)
+        if order.entry_risk > 0:
+            # One intent can span passive fills and the authorized IOC remainder.
+            # Don't count later additions or infer historical costs from today's config.
+            first = [f for o, f in zip(orders, trades, strict=True)
+                     if o.action == "OPEN" and o.intent_id == order.intent_id]
+            context.update(
+                entry_btc=sum((f["qty"] for f in first), ZERO),
+                gross_to_stop_usd=sum(
+                    (max(ZERO, order.side * (f["px"] - order.entry_stop)) * f["qty"] for f in first), ZERO
+                ),
+                cap_usd=order.entry_risk,
+            )
+    for line in result.get("market", ()):
+        if line.startswith("持有波幅USD "):
+            context["volatility"] = line
+            break
     return dict(
         entry_command_id=cid,
         entry_why=notes.get("why"),
         invalid_if=notes.get("invalid_if"),
+        **({"entry_context": context} if context else {}),
         model=result.get("model"),
         model_name=result.get("model_name"),
         style_hash=result.get("style_hash"),
@@ -137,7 +163,7 @@ def summarize_rounds(state: State, results, *, start_ms, end_ms, excursions) -> 
                     reduce_count=sum(action == "REDUCE" for action, _ in decisions),
                     exit_reason=_exit(item["reason"], orders[-1] if orders else None),
                     uncertain=item["uncertain"] or bool(obs.get("uncertain")),
-                    **_entry(orders[0] if orders and not seeded else None, openings),
+                    **_entry([] if seeded else orders, trades, openings),
                 )
             )
     return rows

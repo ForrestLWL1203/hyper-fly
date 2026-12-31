@@ -271,7 +271,6 @@ class ServiceTest(TestCase):
                     allow_adverse_add=False,
                     max_added_qty="0",
                     stop_mark_px="47500",
-                    risk_usd="20",
                 ),
             )
             tick(source, 10)

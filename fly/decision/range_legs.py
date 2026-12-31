@@ -16,13 +16,16 @@ _FIELDS = {"lo", "hi", "qty", "count", "rest_ttl_ms"}
 _MAX_BYTES = MODEL_REQUEST_BYTES
 
 
-def validate_spec(spec, *, attached=False, path="legs") -> None:
+def validate_spec(spec, *, attached=False, position_exit=False, path="legs") -> None:
     """Validate the wire fields alone, without assuming an instrument or side."""
     check(type(attached) is bool, "INVALID_FIELDS")
     fields = _FIELDS if attached else _FIELDS | {"execution"}
+    if position_exit and (attached or isinstance(spec, dict) and "rest_ttl_ms" not in spec):
+        fields = fields - {"rest_ttl_ms"}
     check_fields(spec, fields, path, exact=True)
     integer(spec["count"], minimum=2)
-    integer(spec["rest_ttl_ms"], minimum=1)
+    if "rest_ttl_ms" in spec:
+        integer(spec["rest_ttl_ms"], minimum=1)
     if not attached:
         check(spec["execution"] in ("GTC", "ALO"), "INVALID_EXECUTION")
     check(isinstance(spec["lo"], str) and isinstance(spec["hi"], str), "INVALID_PRICE")
@@ -33,16 +36,16 @@ def validate_spec(spec, *, attached=False, path="legs") -> None:
     positive(spec["qty"], "INVALID_SIZE")
 
 
-def expand(spec, *, is_buy, sz_decimals, attached=False) -> list[dict]:
+def expand(spec, *, is_buy, sz_decimals, attached=False, position_exit=False) -> list[dict]:
     """Return aggressive price first. is_buy describes the legs, including attached TPs.
 
     No book, account or clock is read here. The caller still validates the entire
     resulting group, including available quantity, timing and admission risk.
     """
     check(type(is_buy) is bool, "INVALID_FIELDS")
-    validate_spec(spec, attached=attached)
+    validate_spec(spec, attached=attached, position_exit=position_exit)
     count = spec["count"]
-    common = dict(rest_ttl_ms=spec["rest_ttl_ms"])
+    common = {"rest_ttl_ms": spec["rest_ttl_ms"]} if "rest_ttl_ms" in spec else {}
     if not attached:
         common["execution"] = spec["execution"]
 

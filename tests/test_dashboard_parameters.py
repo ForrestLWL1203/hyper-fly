@@ -45,7 +45,7 @@ class DashboardParameters(TestCase):
             status = self.request(path=STATUS)
             self.assertEqual(status["versions"], {"settings": 0})
             self.assertEqual(status["control"]["token"], self.server.control_token)
-            original = dict(revision=0, equity="5000", risk=DEFAULTS, general=GENERAL)
+            original = dict(revision=0, equity="5000", maxLeverage="40", risk=DEFAULTS, general=GENERAL)
             self.assertEqual(self.request(path=SETTINGS), original)
 
             # Warmed status cache must be invalidated by a successful save.
@@ -72,7 +72,7 @@ class DashboardParameters(TestCase):
         fast = dict(first="500", exposure="5", risk="3.7")
         saved = self.save(0, risk={FAST: fast, SLOW: LIMIT}, general=update)
         self.assertEqual(saved, dict(
-            revision=1, equity="5000", general=update,
+            revision=1, equity="5000", maxLeverage="40", general=update,
             risk={FAST: dict(fast, adds=5), SLOW: dict(LIMIT, adds=2)},
         ))
         before = preference_path(self.root).read_bytes()
@@ -106,11 +106,12 @@ class DashboardParameters(TestCase):
         self.ctl.submit.assert_not_called()
 
     def test_invalid_sections_never_partially_overwrite_valid_settings(self):
+        self.state.update(profile_leverage=2)
         saved = self.save(0, risk={FAST: LIMIT})
         before = preference_path(self.root).read_bytes()
         bad_risk = (
             {}, dict(first="10"), dict(LIMIT, adds=3), dict(LIMIT, first=30),
-            dict(LIMIT, first="0"), dict(LIMIT, exposure="5.0000000000000000000001"),
+            dict(LIMIT, first="0"), dict(LIMIT, exposure="40.000000000000000000001"),
             dict(LIMIT, first="120.00000000000000000001"), dict(LIMIT, risk="100.01"),
             dict(LIMIT, risk="0." + "1" * 23), dict(LIMIT, risk="1e-2"),
         )
@@ -185,7 +186,7 @@ class DashboardParameters(TestCase):
             actor.pulse(T + 1)
             actor.worker.answer(
                 "OPEN", qty="0.03", style_use="APPLIED", why="入场测试",
-                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500", risk_usd="25"),
+                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"),
             )
             actor.pulse(T + 10)
             actor.pulse(T + 111)
@@ -201,18 +202,71 @@ class DashboardParameters(TestCase):
             self.ctl.submit.assert_not_called()
             actor.close(T + 112)
 
+    def test_contract_limit_is_read_only_and_shared_by_both_styles(self):
+        self.state.update(profile_leverage=2)
+        fields = dict(first="200", exposure="8", risk="2")
+        for extra in ({"leverage": "40"}, {"leverage": 8}, {"maxLeverage": "40"}):
+            with self.subTest(extra=extra):
+                self.request(dict(revision=0, risk={FAST: dict(fields, **extra)}), path=SETTINGS, expected=400)
+        self.request(dict(revision=0, maxLeverage="40", risk={FAST: fields}), path=SETTINGS, expected=400)
+        self.assertFalse(preference_path(self.root).exists())
+        saved = self.save(0, risk={FAST: fields})
+        self.assertEqual(saved["maxLeverage"], "40")
+        self.assertEqual(saved["risk"], {FAST: dict(fields, adds=5), SLOW: DEFAULTS[SLOW]})
+        self.assertEqual(saved, self.request(path=SETTINGS))
+        self.assertNotIn("leverage", read_preferences(self.root).profiles[FAST])
+
+    def test_new_dashboard_never_writes_unsupported_profiles_for_an_older_engine(self):
+        self.save(0, risk={FAST: LIMIT})
+        fields = dict(LIMIT, exposure="5.0000000000000000000001")
+        for capability in ({}, {"profile_leverage": None}, {"profile_leverage": 1}):
+            self.state.update(capability)
+            err = self.request(dict(revision=1, risk={FAST: fields}), path=SETTINGS, expected=409)
+            self.assertIn("升级模拟引擎", err["error"])
+            self.assertEqual(read_preferences(self.root).revision, 1)
+        self.ctl.view.side_effect = control.view
+        with control.owner(self.root, mode="STOPPED", strategy=FAST, model="本地模拟"):
+            saved = self.save(1, risk={FAST: fields})
+            self.assertEqual(saved["risk"][FAST], dict(fields, adds=5))
+
+    def test_reduced_contract_limit_keeps_existing_settings_visible_and_allows_correction(self):
+        self.state.update(profile_leverage=2)
+        fields = dict(LIMIT, exposure="12")
+        self.save(0, risk={FAST: fields})
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(db, Controlled(db), start_ms=T, payload=payload(FAST))
+            actor.pulse(T + 1)
+            self.assertEqual(self.request(path=SETTINGS)["maxLeverage"], "40")
+            actor.set_contract_tiers([dict(lowerBound="0", maxLeverage="8")], T + 2)
+            actor.pulse(T + 2)
+            actor.pulse(T + 3)
+            self.assertEqual(db.state.config.contract_leverage, 8)
+            actor.control("stop", T + 4)
+            actor.close(T + 4)
+        before = self.request(path=SETTINGS)
+        self.assertEqual(before["maxLeverage"], "8")
+        self.assertEqual(before["risk"][FAST], dict(fields, adds=5))
+        self.save(1, risk={SLOW: LIMIT}, general=dict(GENERAL, review=False))
+        err = self.request(dict(revision=2, general=GENERAL, risk={FAST: dict(fields, exposure="8.000000000000000000001")}),
+                           path=SETTINGS, expected=400)
+        self.assertIn("合约上限", err["error"])
+        self.assertEqual(read_preferences(self.root).revision, 2)
+        saved = self.save(2, risk={FAST: dict(fields, exposure="8")})
+        self.assertEqual(saved["risk"][FAST], dict(fields, exposure="8", adds=5))
+        self.assertFalse(saved["general"]["review"])
+
     def test_saved_200_percent_replaces_unadmitted_open_and_sizes_the_next_round(self):
-        self.state.update(mode="RUNNING")
+        self.state.update(mode="RUNNING", profile_leverage=2)
         with Store(self.root / "paper.sqlite", compact=True) as db:
             actor = LiveSession(db, Controlled(db), start_ms=T, payload=payload(FAST))
             actor.settings = SessionSettings(actor, self.root, controlled=True)
             for row in stream(mark(0), book(0)):
                 actor.add(row)
             actor.pulse(T + 1)
-            plan = dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47700", risk_usd="95")
+            plan = dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47700")
             actor.worker.answer("OPEN", qty="0.03", plan=plan)
             actor.pulse(T + 10)  # received, not yet admitted
-            saved = self.save(0, risk={FAST: dict(first="200", exposure="5", risk="2")})
+            saved = self.save(0, risk={FAST: dict(first="200", exposure="8", risk="2")})
             self.assertEqual(saved["risk"][FAST]["first"], "200")
             self.assertEqual(db.state.config_version, 1)
             # No settings watcher tick between the save and either decision.
@@ -228,7 +282,8 @@ class DashboardParameters(TestCase):
             self.assertIn("首仓≤2倍权益", msg)
             self.assertIn("多0.20729BTC@48001 空0.2073BTC@47999", msg)
             self.assertIn("计划亏损上限100 USD", msg)
-            self.assertIn("敞口目标/硬限5/5.5倍", msg)
+            self.assertIn("敞口目标/硬限8/8.8倍 HL全仓杠杆1–40×", msg)
+            self.assertNotIn("risk_usd", msg)
             page = self.request(path="/api/decisions")
             self.assertEqual(page["counts"]["issues"], 0)
             [row] = page["rows"]
@@ -236,11 +291,13 @@ class DashboardParameters(TestCase):
             self.assertIn("风控参数已更新", row["summary"])
 
             # $9,600.20 is over the old cap, below the new one.
-            actor.worker.answer("OPEN", qty="0.2", plan=plan)
+            actor.worker.answer("OPEN", qty="0.2", leverage=3, plan=plan)
             actor.pulse(T + 20)
             actor.pulse(T + 121)
             self.assertEqual(db.state.account.qty, Decimal("0.2"))
             self.assertEqual(db.state.plan.stop, 47700)
+            self.assertEqual(db.state.plan.target, 100)
+            self.assertEqual(db.state.effective_leverage, 3)
             self.assertEqual(db.state.config_version, 2)
             actor.close(T + 122)
             self.assertTrue(db.verify())

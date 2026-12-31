@@ -5,6 +5,7 @@ from decimal import localcontext
 from fly.decision.context import Texts
 from fly.model import check, integer, keys
 from fly.precision import CONTEXT, decimal, positive
+from fly.runtime.compact_state import is_compact, references
 from fly.runtime.options import Options, ReviewOptions, read_options
 from fly.runtime.preferences import read_preferences, save_preferences
 from fly.runtime.risk_settings import risk_preset
@@ -82,11 +83,24 @@ def _has_account(out):
     return path.exists()
 
 
+def _contract_limit(reader=None):
+    # Tiers can change after Init. Read the current cut without rebuilding
+    # orders, fills or any other trade history for the settings page.
+    if reader is None:
+        return int(payload("aggressive")["tiers"][0]["maxLeverage"])
+    row = reader.db.execute("SELECT batch,payload FROM checkpoint WHERE id=1").fetchone()
+    check(row and row[0] == reader.last_batch, "INVALID_CHECKPOINT")
+    raw = row[1]
+    state = references(raw)[0] if is_compact(raw) else _unpack(raw)
+    return state.config.contract_leverage
+
+
 def parameters(out, saved=None):
     saved = saved or read_preferences(out)
     equity, initial, legacy = "5000", None, Options("")
     if _has_account(out):
         with _read(out) as reader:
+            limit = _contract_limit(reader)
             # Both singleton rows and the first Init use existing PK / unique indexes.
             account, mark = reader.db.execute(
                 "SELECT a.payload,m.mark FROM account a,market_state m WHERE a.id=1 AND m.id=1"
@@ -100,10 +114,13 @@ def parameters(out, saved=None):
                 initial = _unpack(first[0]).payload
             if not saved.review and (out / "settings.json").exists():
                 legacy = read_options(out, reader.checkpoint()["recorder"]["session"])
+    else:
+        limit = _contract_limit()
     review = saved.effective(legacy).review
     return dict(
         revision=saved.revision,
         equity=equity,
+        maxLeverage=str(limit),
         risk={style: _risk(style, saved.profiles, initial) for style in STRATEGIES},
         general=dict(
             review=review.enabled, ask=review.ask_ai, mode=review.mode,
@@ -114,6 +131,18 @@ def parameters(out, saved=None):
 
 def update(out, revision, profiles, general):
     with localcontext(CONTEXT):
+        # Only validate edited styles. Existing targets can exceed a newly
+        # reduced contract limit, and must remain readable and editable.
+        if profiles:
+            if _has_account(out):
+                with _read(out) as reader:
+                    limit = _contract_limit(reader)
+            else:
+                limit = _contract_limit()
+            check(
+                all(decimal(p["exposure_multiple"]) <= limit for p in profiles.values()),
+                "EXPOSURE_EXCEEDS_CONTRACT",
+            )
         saved = save_preferences(out, revision, profiles=profiles, review=general)
         return parameters(out, saved)
 

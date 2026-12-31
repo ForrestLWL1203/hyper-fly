@@ -7,6 +7,7 @@ wallet sizing logic or synthetic forward fills. Every interval is [start,end).
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from statistics import median
 
 from fly.precision import ZERO, decimal, positive
 
@@ -20,6 +21,7 @@ WINDOW_MS = {
     "15m": 15 * MINUTE,
     "1h": HOUR,
     "4h": 4 * HOUR,
+    "8h": 8 * HOUR,
     "12h": 12 * HOUR,
     "24h": DAY,
     "7d": 7 * DAY,
@@ -28,6 +30,8 @@ RETENTION = {MINUTE: 2 * DAY, HOUR: 35 * DAY}
 ATR_N = 14
 EMA_N = 20
 REFERENCE_N = 30
+HOLDING_HOURS = (1, 2, 3, 4)
+HOLDING_MIN_N = 14
 
 
 def _boundary(ms, width):
@@ -158,6 +162,26 @@ def _volatility(bars):
         "atr14_pct": _string(atr_pct[-1] if atr_pct else None),
         "atr14_pct_history": _summary(atr_pct[-1] if atr_pct else None, atr_pct[:-1]),
     }
+
+
+def _holding_ranges(hours):
+    """Median high minus low for overlapping, fully closed hourly windows.
+
+    All durations use the same end times. _tail stops at the first missing
+    hour, so no estimate can span a gap. These are two-sided ranges, not
+    expected adverse excursions from an entry price.
+    """
+    n = min(REFERENCE_N, max(0, len(hours) - max(HOLDING_HOURS) + 1))
+    values = {}
+    for duration in HOLDING_HOURS:
+        value = None
+        if n >= HOLDING_MIN_N:
+            windows = (
+                hours[end - duration : end] for end in range(len(hours) - n + 1, len(hours) + 1)
+            )
+            value = median(max(b.high for b in w) - min(b.low for b in w) for w in windows)
+        values[f"{duration}h"] = _string(value)
+    return {"n": n, "median_usd": values}
 
 
 def _ema20(bars):
@@ -366,12 +390,14 @@ class Candles:
                 "ema20": _ema20(bars),
                 "recent_closes": [format(b.close, "f") for b in bars[-6:]],
             }
-            if name in {"1h", "4h", "12h"}:
+            if HOUR <= width <= DAY:
                 fields.update(_volatility(bars))
             elif name in {"1m", "5m", "15m"}:
                 # These values use contiguous closed bars, refreshed once per
                 # minute, not another subscription or a per-tick history.
                 fields["atr14"] = _volatility(bars)["atr14"]
+            if name == "1h":
+                fields["holding_ranges"] = _holding_ranges(bars)
             if name == "15m":
                 # Use the same minute cut as the rolling paths. Neither the
                 # currently forming minute nor a pre-gap substitute is valid.

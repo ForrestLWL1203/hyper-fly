@@ -33,6 +33,9 @@ def reply(at, action="WAIT", *, delay=10, held=False, **fields):
     else:
         data.update(ttl_ms=5000)
     if action == "OPEN":
+        plan = fields.get("plan") or {}
+        if isinstance(plan, dict) and "stop_mark_px" in plan and "risk_usd" not in plan:
+            data["leverage"] = 5
         data.update(
             direction="LONG",
             plan=dict(allow_adverse_add=False, max_added_qty="0"),

@@ -223,11 +223,22 @@ class LiveSession(Session):
         self.call_alert = self.balance_alert = None
         self._warm_until = 0
         self._risk_change = None
+        self._contract_change = None
+        self._contract_checked_ms = None
         self._fenced = False
         self.stopping = False
         self.resumed_ms = self.restarts = self.revision = self.stalls = 0
         if cp:
             continuation.restore_boundary(self, cp, start_ms, recovery_close=recovery_close)
+
+    def set_contract_tiers(self, tiers, recv_ms):
+        """Queue a changed HL schedule, never backdate it into a buffered cut."""
+        cfg = self.state.config if self.state else Config.initial(self.scenario.initial.payload)[0]
+        if not cfg.strategy:
+            return
+        changed = Config.parse(vars(cfg) | dict(tiers=tiers))
+        self._contract_checked_ms = integer(recv_ms)
+        self._contract_change = None if changed.tiers == cfg.tiers else (recv_ms, changed.tiers)
 
     def set_risk_profiles(self, profiles):
         """Stage only the latest persisted profile for this actor's active style."""
@@ -450,7 +461,7 @@ class LiveSession(Session):
                 self.control_pending = None
                 self.deferred = self.state.manage_paused
             elif not self._group and (
-                self._can_retry_control(now) or self._risk_ready()
+                self._can_retry_control(now) or self._risk_ready() or self._contract_change
                 or (self._warm_until and now >= self._warm_until)
             ):
                 # Cancellation can finish on a timer with no packet following it.
@@ -649,6 +660,10 @@ class LiveSession(Session):
             self.control_pending = action = None
         if not action and self._can_retry_control(now):
             action = self.control_pending
+        apply_contract = (
+            self._contract_change is not None and now >= self._contract_change[0]
+            and action not in MANUAL_ACTIONS and not self._fenced and not self.stopping
+        )
         due = self._response_due() == now or bool(
             self.pending and self.pending.book_wait_until is not None and ready
         )
@@ -683,6 +698,7 @@ class LiveSession(Session):
             first
             or can_resume
             or risk_ready
+            or apply_contract
             or group.revoke_increases
             or action
             or facts
@@ -709,6 +725,8 @@ class LiveSession(Session):
         apply_risk = risk_ready and self.pending is None
         if apply_risk:
             facts.insert(0, ("risk", "ConfigChanged", self._risk_change, None))
+        if apply_contract:
+            facts.insert(0, ("hl_tiers", "ConfigChanged", dict(contract_tiers=self._contract_change[1]), None))
         batch = [self.scenario.initial] if first else []
         seq = 0 if first else self.state.seq
         for source, kind, payload, stamp in self._latest.values():
@@ -747,6 +765,8 @@ class LiveSession(Session):
             before, self.state = self.state, state
             if apply_risk:
                 self._risk_change = None
+            if apply_contract:
+                self._contract_change = None
             if state.mode in ("STOPPING", "STOPPED"):
                 if (before and before.account.qty) or state.account.qty:
                     self.stop_flattened = True
@@ -922,7 +942,14 @@ class LiveSession(Session):
                 d.outcome = "SUBMITTED"
 
     def _handoff_note(self):
-        return recovery.handoff_note(self.handoff, self.state)
+        note = recovery.handoff_note(self.handoff, self.state)
+        checked = self._contract_checked_ms
+        if self.state.config.strategy and (
+            checked is None or not 0 <= self.state.now - checked <= 6 * 3600_000
+            or self._contract_change
+        ):
+            return (note + "\n" if note else "") + "HL分档待刷新，沿用账本或BTC模拟预设，强平估值仅供参考"
+        return note
 
     def _dispatch(self, request, *, entry_settings_ok=True):
         now = self.state.now

@@ -71,6 +71,7 @@ def assess(account, cfg, plan, mark, orders, *, ioc_best: tuple[str, Decimal] | 
     increases = [o for o in orders if o.active and not o.reduce_only]
     existing = abs(account.qty)
     side = plan.side
+    leverage = plan.margin_leverage(cfg)
     stop = plan.stop * (1 - side * cfg.stress_bps / 10000)
     opening = plan.opening_notional
     adverse = set(plan.adverse_intents)
@@ -154,17 +155,15 @@ def assess(account, cfg, plan, mark, orders, *, ioc_best: tuple[str, Decimal] | 
         )
         value = account.equity(price) - entry_costs
         nominal = qty * price
-        required = nominal / cfg.leverage
+        required = nominal / leverage
         if price == mark:
-            reserve = (qty - existing) * mark / cfg.leverage + entry_costs
+            reserve = (qty - existing) * mark / leverage + entry_costs
             scenario_mark, notional, equity, margin = mark, nominal, value, required
         if value <= 0 or nominal > cfg.exposure_target * value:
             reason = reason or "EXPOSURE_LIMIT"
-        elif (
-            cfg.leverage > max_leverage(nominal, cfg.tiers)
-            or required > value
-            or value <= maintenance(nominal, cfg.tiers)
-        ):
+        elif leverage > max_leverage(nominal, cfg.tiers):
+            reason = reason or ("LEVERAGE_LIMIT" if plan.leverage is not None else "MARGIN_SHORTFALL")
+        elif required > value or value <= maintenance(nominal, cfg.tiers):
             reason = reason or "MARGIN_SHORTFALL"
         if reason:
             scenario_mark, notional, equity, margin = price, nominal, value, required

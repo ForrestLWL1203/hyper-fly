@@ -15,6 +15,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from fly.model import MANUAL_ACTIONS, integer, keys, validate_manual
+from fly.precision import decimal
 from fly.replay import load_json
 from fly.strategies import STRATEGIES
 from .board import Board
@@ -410,8 +411,13 @@ class _Handler(BaseHTTPRequestHandler):
             if self.server.root.is_symlink():
                 raise OSError
             if self.path == "/api/settings":
-                if not control.view(self.server.root)["online"]:
+                engine = control.view(self.server.root)
+                if not engine["online"]:
                     return self._send(503, {"error": "交易服务离线，请稍后重试"})
+                if engine.get("profile_leverage") != 2 and any(
+                    decimal(p["exposure_multiple"]) > 5 for p in profiles.values()
+                ):
+                    return self._send(409, {"error": "请先升级模拟引擎，再提高最大名义敞口"})
                 result = settings.update(self.server.root, revision, profiles, general)
                 for board in self.server.boards.values():
                     board.invalidate()
@@ -424,6 +430,8 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/api/settings":
                 if str(exc) == "STALE_SETTINGS":
                     return self._send(409, {"error": "参数已在其他页面修改，请重新加载"})
+                if str(exc) == "EXPOSURE_EXCEEDS_CONTRACT":
+                    return self._send(400, {"error": "最大名义敞口超过合约上限，请核对最新设置"})
                 return self._send(503, {"error": "配置暂不可用，请重新加载"})
             message = _text(str(exc))
             if type(exc) is not ValueError or not re.search("[\u4e00-\u9fff]", message):

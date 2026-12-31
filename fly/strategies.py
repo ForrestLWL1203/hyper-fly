@@ -28,6 +28,8 @@ def payload(strategy, *, first_multiple=None, exposure_multiple=None, risk_fract
         min_notional="10",
         maker_rate="0.00015",
         taker_rate="0.00045",
+        # Only historical order policies use this fixed value. New rounds
+        # carry their own leverage. Public meta refreshes the seed tiers.
         leverage="5",
         tiers=[dict(lowerBound="0", maxLeverage="40"), dict(lowerBound="150000000", maxLeverage="20")],
         first_multiple=format(first, "f"),

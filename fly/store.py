@@ -65,8 +65,13 @@ def _encode(value):
         if cls is State and value.execution_version == 1:
             # Existing checkpoints and their per-batch replay hashes must stay byte-identical.
             del data["execution_version"]
+        if cls in (Order, Plan) and value.leverage is None:
+            # Preserve the exact checkpoint bytes and hashes of fixed-leverage journals.
+            del data["leverage"]
         if cls is Order and value.reduce_floor is None:
             del data["reduce_floor"]
+        if cls is Order and value.venue_revision is None:
+            del data["venue_revision"]
         if cls is Order and not value.complete_entry:
             del data["complete_entry"]
         if cls is Order and value.trigger is None and not value.trigger_step and value.triggered_ms is None:
@@ -75,6 +80,8 @@ def _encode(value):
             del data["trigger_mark"]
         if cls is Plan and value.increase_cut_ms is None:
             del data["increase_cut_ms"]
+        if cls is Plan and value.exit_book_after_ms is None:
+            del data["exit_book_after_ms"]
         if cls is Plan:
             for field in ("adjustment", "ladder", "restored", "trim", "position_policy"):
                 if not getattr(value, field):
@@ -113,8 +120,12 @@ def _decode(value):
             cls = JournalConfig
         if cls is State and "execution_version" not in data:
             data = dict(data, execution_version=1)
+        if cls in (Order, Plan) and "leverage" not in data:
+            data = dict(data, leverage=None)
         if cls is Order and "reduce_floor" not in data:
             data = dict(data, reduce_floor=None)
+        if cls is Order and "venue_revision" not in data:
+            data = dict(data, venue_revision=None)
         if cls is Order and "complete_entry" not in data:
             data = dict(data, complete_entry=False)
         if cls is Order and not {"trigger", "trigger_step", "triggered_ms"}.intersection(data):
@@ -123,7 +134,8 @@ def _decode(value):
             data = dict(data, trigger_mark=None)
         if cls is Plan:
             data = {"ladder": None, "adjustment": None, "restored": ["decimal", "0"],
-                    "trim": None, "position_policy": 0, "increase_cut_ms": None, **data}
+                    "trim": None, "position_policy": 0, "increase_cut_ms": None,
+                    "exit_book_after_ms": None, **data}
         names = {f.name for f in fields(cls)}
         extensions = _EXTENSIONS.get(Config if cls is JournalConfig else cls, set())
         if set(data) == names or set(data) == names - extensions:

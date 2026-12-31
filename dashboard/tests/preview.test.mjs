@@ -77,7 +77,9 @@ test("settings preview has a separate version and no paper controls or prompt te
   assert.equal(status.control, undefined);
   assert.equal(status.versions.settings, page.revision);
   assert.equal(page.equity, String(api("/demo-api/positions").summary.equity));
-  assert.deepEqual(Object.keys(page).sort(), ["equity","general","revision","risk"]);
+  assert.deepEqual(Object.keys(page).sort(), ["equity","general","maxLeverage","revision","risk"]);
+  assert.equal(page.maxLeverage, "40");
+  for (const profile of Object.values(page.risk)) assert.equal("leverage" in profile, false);
 });
 
 test("development proxy forwards only local same-origin GETs, including the SSE stream", () => {

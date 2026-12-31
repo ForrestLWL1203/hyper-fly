@@ -13,6 +13,22 @@ def wall_ms():
     return time.time_ns() // 1_000_000
 
 
+async def _contract_updates(receive):
+    """One public request per feed, independently of packets or model calls."""
+    from .sources.contracts import fetch_tiers
+
+    while True:
+        try:
+            tiers = await fetch_tiers("BTC")
+            receive(tiers, wall_ms())
+        except Exception as exc:
+            # Keep the last validated schedule (BTC preset on first startup).
+            diagnostics.failure("HL_CONTRACT_REFRESH_FAILED", exc)
+            await asyncio.sleep(max(300, getattr(exc, "retry_after", 0)))
+        else:
+            await asyncio.sleep(6 * 3600)
+
+
 async def collect(archive, *, duration=None, watch=None, with_history=True):
     from .sources.funding import Funding
 
@@ -75,6 +91,8 @@ async def collect(archive, *, duration=None, watch=None, with_history=True):
             ]
             if with_history:
                 jobs.append(tasks.create_task(history.maintain(emit)))
+            if receive := getattr(archive, "set_contract_tiers", None):
+                jobs.append(tasks.create_task(_contract_updates(receive)))
             try:
                 await asyncio.wait_for(stop.wait(), timeout=duration)
             except TimeoutError:

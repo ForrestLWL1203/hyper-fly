@@ -32,7 +32,7 @@ def prepare(s, command, order, plan):
     check(trigger["ttl_ms"] > latency, "INVALID_TRIGGER_WINDOW")
     order.valid_until_ms = integer(s.now + trigger["ttl_ms"])
     for target in plan.ladder or ([plan.tp] if plan.tp else []):
-        integer(order.valid_until_ms + latency + target["rest_ttl_ms"] + s.config.cancel_latency_ms)
+        integer(order.valid_until_ms + latency + target.get("rest_ttl_ms", 0) + s.config.cancel_latency_ms)
     order.trigger = deepcopy(trigger)
 
 

@@ -16,7 +16,7 @@ from tests.test_decision_order_plan import PLAN
 from tests.test_runtime_session import Controlled
 
 
-TP = dict(lo="49000", hi="49090", qty="0.01", count=4, rest_ttl_ms=90_000)
+TP = dict(lo="49000", hi="49090", qty="0.01", count=4)
 
 
 class RangeEntryFlowTests(TestCase):
@@ -126,7 +126,7 @@ class RangeEntryFlowTests(TestCase):
     def test_complete_alo_waits_for_single_target_resize(self):
         self.feed(mark(0), book(0))
         self.pulse(1)
-        plan = dict(PLAN, take_profit=dict(limit_px="49000", rest_ttl_ms=50000))
+        plan = dict(PLAN, take_profit=dict(limit_px="49000"))
         self.worker.answer("OPEN", plan=plan, execution="ALO", limit_px="48000", rest_ttl_ms=90000)
         self.pulse(10, 111)
         self.feed(trade(200, "first", "0.004", "48000"), trade(320, "last", "0.006", "48000"))
@@ -173,7 +173,8 @@ class RangeEntryFlowTests(TestCase):
         for order in state.live():
             if order.origin == "TP_LADDER":
                 self.assertTrue(order.reduce_only)
-                self.assertEqual(order.valid_until_ms, T + 200 + TP["rest_ttl_ms"])
+                self.assertTrue(order.position_bound)
+                self.assertNotIn("EXPIRY/" + order.order_id, state.timers)
                 working[order.limit_px] = working.get(order.limit_px, 0) + order.remaining
         self.assertEqual(working, {49000 + i * 30: q for i, q in enumerate(expected) if q})
         self.assertLessEqual(sum(working.values()), state.account.qty)

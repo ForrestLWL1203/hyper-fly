@@ -51,7 +51,10 @@
 .rule-list div:last-child{padding-bottom:0;border:none}
 .rule-list h3{margin:0 0 5px}
 .rule-list p{color:var(--sub);font-size:13px}
-.change-list{margin:0 0 12px;padding:0 0 12px 18px;border-bottom:1px solid var(--line);line-height:1.9}
+.change-list{margin:0 0 12px;padding-bottom:12px;border-bottom:1px solid var(--line);line-height:1.9}
+.change-list>div{display:flex;justify-content:space-between;gap:10px;font-size:13px}
+.change-list>div span:first-child{flex:none;color:var(--sub)}
+.change-list>div span:last-child{text-align:right;overflow-wrap:anywhere}
 .settings-page .toast{bottom:25px;max-width:95vw;white-space:normal;text-align:center;width:max-content}
 @media(min-width:1050px) and (max-height:750px){
  .set-content{padding-block:18px}

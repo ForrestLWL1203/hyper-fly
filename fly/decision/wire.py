@@ -13,7 +13,7 @@ from .ranges import validate_range
 
 
 STYLE_USES = ("APPLIED", "SKIPPED", "NA")
-TREND_PERIODS = ("1h", "4h", "12h", "1d")
+TREND_PERIODS = ("1h", "4h", "8h", "12h", "1d")
 # Keep short-horizon evidence readable for existing positions and replays.
 BASIS_PERIODS = ("10s", "1m", "5m", "15m", *TREND_PERIODS)
 ENTRY_REFERENCES = ("basis_tf", "horizon_min")
@@ -49,6 +49,15 @@ def _trade_fields(obj, allowed, item):
     execution_plan = item.get("execution_plan") == 1
     if obj["action"] == "OPEN":
         allowed.update(("direction", "plan", "invalid_if", *ENTRY_REFERENCES))
+        if (limit := item.get("max_leverage")) is not None:
+            check(protected and type(limit) is int and limit > 0, "INVALID_PERMISSIONS")
+            allowed.add("leverage")
+            if "leverage" not in obj:
+                raise FieldError("INVALID_FIELDS", "missing", "leverage")
+            if type(obj["leverage"]) is not int:
+                raise FieldError("INVALID_FIELDS", "integer", "leverage")
+            if not 1 <= obj["leverage"] <= limit:
+                raise FieldError("INVALID_FIELDS", "range", "leverage")
         if "trigger" in obj:
             if obj.get("execution") != "IOC":
                 raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", "execution")
@@ -66,6 +75,11 @@ def _trade_fields(obj, allowed, item):
             if key in obj and not valid_entry_reference(key, obj[key]):
                 obj.pop(key)
         plan = obj["plan"]
+        # Do not silently stretch an explicitly timed authorization. An old
+        # decision cut uses the old fields, a new one accepts lifetime TPs only.
+        target_fields = {"limit_px"}
+        if item.get("position_targets") != 1:
+            target_fields.add("rest_ttl_ms")
         fields = {"allow_adverse_add", "max_added_qty", "take_profit"}
         if protected and execution_plan:
             fields.add("take_profits")
@@ -79,14 +93,17 @@ def _trade_fields(obj, allowed, item):
                     validate_range(item, "TP", targets, path="plan.take_profits")
                 else:
                     for index, t in enumerate(targets):
-                        check_fields(t, {"qty", "limit_px", "rest_ttl_ms"}, f"plan.take_profits.{index}")
+                        check_fields(t, target_fields | {"qty"}, f"plan.take_profits.{index}", exact=True)
         if protected:
-            fields.update(("stop_mark_px", "risk_usd"))
+            fields.add("stop_mark_px")
             positive(plan.get("stop_mark_px"), "INVALID_STOP")
-            positive(plan.get("risk_usd"), "INVALID_RISK")
+            if item.get("program_budget") != 1:
+                # Historical requests explicitly delegated the round budget.
+                fields.add("risk_usd")
+                positive(plan.get("risk_usd"), "INVALID_RISK")
         check_fields(plan, fields, "plan")
         if "take_profit" in plan:
-            check_fields(plan["take_profit"], {"limit_px", "rest_ttl_ms"}, "plan.take_profit")
+            check_fields(plan["take_profit"], target_fields, "plan.take_profit", exact=True)
     elif protected and obj["action"] == "ADD":
         # These apply to the whole round, never one leg of a batch.
         allowed.update(("stop_mark_px", "min_profit_usd"))
@@ -235,9 +252,10 @@ def decode(choice, item) -> dict:
             check(item.get("held") and item.get("defensive_trim") == 1, "NOT_ALLOWED")
         allowed.update(MANAGEMENT_FIELDS.split())
         try:
-            validate_management(obj, range_validator=lambda kind, spec: validate_range(
-                item, kind, spec, path=kind.lower()
-            ))
+            validate_management(
+                obj, position_targets=item.get("position_targets") == 1,
+                range_validator=lambda kind, spec: validate_range(item, kind, spec, path=kind.lower()),
+            )
         except FieldError:
             raise
         except NestedFieldError as exc:
