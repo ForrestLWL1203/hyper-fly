@@ -511,7 +511,8 @@ def freeze(
                     )
                 elif entry_reference and (prior or {}).get("action") == "WAIT":
                     progress = (request or {}).get("watch_progress", {})
-                    view["lines"].append(comparison_line(entry_reference, now, hits, progress))
+                    view["lines"].append(comparison_line(entry_reference, now, hits, progress,
+                                                         plan=(request or {}).get("purpose") == "PLAN"))
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,

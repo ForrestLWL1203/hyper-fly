@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from fly.decision.authorization import deliver
 from fly.decision.planning import Inputs, Planning
+from fly.decision.plan_wait import recent
 from fly.decision.proposal import BASELINES
 from fly.decision.wire import decode
 from fly.market.candles import WINDOW_MS
@@ -110,7 +111,10 @@ class PlanRun:
             wave = self.wave.get("packet") if self.wave and self.wave["mode"] == "ASSIST" else None
             inputs = Inputs(view, market, actor.recorder.texts, actor.model, model_version,
                             baseline=self.clock.baseline, wave=wave)
-            proposal, state = inputs.from_frozen(ticket.frame, live=actor.market)
+            waits = ()
+            if purpose == "PLAN" and "STARTUP" not in request["reasons"]:
+                waits = recent(actor.store, facts, since_ms=(actor.strategy_state or {}).get("since_ms", 0))
+            proposal, state = inputs.from_frozen(ticket.frame, live=actor.market, waits=waits)
             self.cut = Cut(proposal, state, market)
             self.exchange = Planning(self.cut)
             self.high = self.low = state.mark

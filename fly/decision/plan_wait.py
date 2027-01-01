@@ -1,0 +1,99 @@
+"""Recent accepted flat decisions are historical observations, never instructions."""
+
+import json
+from decimal import Decimal
+
+from fly.market.candles import HOUR, MINUTE
+from fly.market.model import canonical
+from fly.runtime.log_archive import expand
+from .history_scope import for_store
+
+# Follow the acknowledged request cursor. Rejected or interrupted calls never
+# advance it. Both lookups are indexed even on pre-upgrade paper journals.
+_REQUEST = "SELECT payload FROM decision_log WHERE batch=?"
+_RESPONSE = """SELECT payload FROM decision_log
+               WHERE json_extract(payload,'$.result.command_id')=? AND batch>=?
+               ORDER BY batch LIMIT 1"""
+
+
+def recent(store, facts, *, since_ms=0):
+    """At most two distinct WAIT decisions. Never follow text or a rejected reply."""
+    previous = facts["previous"]["batch"]
+    if not previous or (facts.get("prior") or {}).get("action") != "WAIT":
+        return []
+    floor, _ = for_store(store, facts["session"])
+    waits = []
+    # Each final answer can be preceded by one internal trial.
+    for _ in range(4):
+        batch = previous
+        if not batch or batch < floor:
+            break
+        row = store.db.execute(_REQUEST, (batch,)).fetchone()
+        if not row:
+            break
+        request = json.loads(expand(row[0]))
+        if "request_id" not in request:
+            break
+        frame = request["frame"]
+        origin = frame.get("attribution", {})
+        if (origin.get("session") != facts["session"] or origin.get("trader") != facts["protocol"]["strategy"]
+                or not frame.get("proposal_id") or origin.get("purpose") not in ("PLAN", "CLOSE", "SUPPLEMENT")):
+            break
+        row = store.db.execute(_RESPONSE, (request["request_id"], batch)).fetchone()
+        if not row:
+            break
+        record = json.loads(expand(row[0]))
+        result = record["result"]
+        planning = record.get("planning", {})
+        if (result["outcome"] != "ACCEPTED" or planning.get("id") != frame["proposal_id"]
+                or planning["received_ms"] > facts["now"]):
+            break
+        previous = frame["previous"]["batch"]
+        if origin["purpose"] == "CLOSE" or "STARTUP" in request["wake"]["reasons"]:
+            previous = 0
+        if planning.get("status") == "SUPPLEMENT":
+            continue
+        if (planning.get("status") != "WAIT" or result["action"] != "WAIT"
+                or not since_ms <= result["snapshot_ms"] < facts["now"]):
+            break
+        proposal = planning["proposal"]
+        why = proposal["why"]
+        if len(why) > 360:
+            why = why[:180] + "…[中间省略]…" + why[-180:]
+        elif waits and waits[0]["why"] == why:
+            why = "与最近一次理由相同"
+        item = dict(at_ms=result["snapshot_ms"], why=why)
+        if "await_close" in proposal:
+            item["await_close"] = proposal["await_close"]
+        if "OPEN" not in frame["actions"]:
+            item["open_allowed"] = False
+        waits.append(item)
+        if len(waits) == 2:
+            break
+    return waits
+
+
+def _range(candles, at, now):
+    # Exclude the partial bars straddling both cuts. Do not turn a missing
+    # interval, or a bar spanning two prices, into an inferred trading path.
+    step = 5 * MINUTE
+    first = (max(at, now - HOUR) + step - 1) // step * step
+    end = now // step * step
+    if first >= end:
+        return ""
+    bars = list(candles.closed_rows("1m", first, end))
+    if len(bars) != (end - first) // MINUTE:
+        return "等待后HL已收5m区间缺测，不能推断是否触价。"
+    low = min(Decimal(bar[3]) for bar in bars)
+    high = max(Decimal(bar[2]) for bar in bars)
+    return (f"等待后HL完整5m区间[{first},{end}) 低/高/末收={low:f}/{high:f}/{bars[-1][4]}，"
+            "不能据此确认先后顺序或成交。")
+
+
+def lines(waits, live, now):
+    if not waits:
+        return []
+    result = ["空仓等待记录（最新在前，仅供核对，无授权）" + canonical(waits)]
+    if live is not None and (summary := _range(live.venues["hl"].candles, waits[0]["at_ms"], now)):
+        result.append(summary)
+    return result

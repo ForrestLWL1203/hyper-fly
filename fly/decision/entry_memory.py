@@ -124,7 +124,7 @@ def validate(reference):
             check(decimal(value) <= 100, "INVALID_ENTRY_REFERENCE")
 
 
-def comparison_line(reference, now, hits, progress=None):
+def comparison_line(reference, now, hits, progress=None, *, plan=False):
     elapsed = integer(now - reference["at_ms"])
     v = reference["values"]
     with localcontext(CONTEXT):
@@ -132,7 +132,7 @@ def comparison_line(reference, now, hits, progress=None):
                  f"HL买卖{_fmt(v.get('bid'))}/{_fmt(v.get('ask'))}"]
         # A current hit carries its own exact direction and path in the
         # wake header. Do not duplicate it or imply another path also hit.
-        if not hits:
+        if not hits and not plan:
             count = reference["count"]
             parts.append(f"当时登记{count}条提醒" + ("，仅列前两条" if count > _SAMPLE else ""))
             for c in reference["paths"]:

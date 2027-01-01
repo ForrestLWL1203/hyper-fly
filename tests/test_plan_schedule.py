@@ -61,7 +61,7 @@ class _PlanSession(TestCase):
         cid = gateway._validate(item)
         content = canonical(dict(id=item["proposal_id"], **proposal))
         choice = dict(finish_reason="stop", message=dict(role="assistant", content=content))
-        status, action = gateway._interpret(item, choice, {}, ms, ())
+        status, action = gateway._interpret(item, choice, {}, T + ms - self.actor.pending.at, ())
         self.assertEqual((status, action), ("CANDIDATE", proposal["action"]))
         self.worker.ready = Completion(cid, status, choice)
         self.actor.pulse(T + ms)
@@ -193,7 +193,9 @@ class PlanSessionTests(_PlanSession):
         self.answer(1900, action="WAIT", why="暂不重入")
         self.tick(2000)
         self.assertEqual(len(self.calls), 3)
-        self.actor.close(T + 2100)
+        self.tick(HOUR + 2000)
+        self.assertIn("暂不重入", self.calls[-1]["messages"][-1]["content"])
+        self.actor.close(T + HOUR + 2100)
         self.assertTrue(self.db.verify())
 
     def test_close_before_first_notification_swallows_entry(self):
@@ -215,7 +217,11 @@ class PlanSessionTests(_PlanSession):
         self.assertEqual(self.calls[-1]["actions"], ["WAIT"])
         self.assertEqual(self.calls[-1]["attribution"]["roles"], [])
         self.assertNotIn("proposal_id", self.calls[-1])
-        self.actor.close(T + 1801)
+        self.worker.answer("WAIT")
+        self.actor.pulse(T + 1900)
+        self.tick(HOUR + 2000)
+        self.assertNotIn("空仓等待记录", self.calls[-1]["messages"][-1]["content"])
+        self.actor.close(T + HOUR + 2100)
 
     def test_cancellation_before_one_structural_question(self):
         self.open(stop_mark_px="48200")

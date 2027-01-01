@@ -16,6 +16,7 @@ from .ledger import _first_size
 from .plan_cost import entry_capacity, quote
 from .plan_evidence import compact, evidence
 from .plan_prompt import messages
+from .plan_wait import lines as wait_lines
 from .proposal import BASELINES, BASIS_TFS, SCHEMA, conditions, validate
 from .wave_evidence import lines as wave_lines, validate_packet
 
@@ -93,7 +94,7 @@ class Inputs:
         frozen = freeze(self.store, self.market, texts=self.texts, **self.options)
         return self.from_frozen(frozen)
 
-    def from_frozen(self, frozen, *, live=None):
+    def from_frozen(self, frozen, *, live=None, waits=()):
         """Use the actor's original gate cut without reading a second market or ledger."""
         state = self.store.state
         check(state.execution_version == 2 and idle_account(state), "ENTRY_UNAVAILABLE")
@@ -107,7 +108,8 @@ class Inputs:
               "LEDGER_MOVED")
         p, ledger = f["protocol"], f["ledger"]
         facts = evidence(self.market, bars=self.bars, live=live)
-        lines = [*f["wake"], *ledger["lines"], *ledger["changes"], *f["market"], compact(facts),
+        lines = [*f["wake"], *ledger["lines"], *ledger["changes"], *wait_lines(waits, live, f["now"]),
+                 *f["market"], compact(facts),
                  *f.get("calendar", {}).get("lines", []), *f["news"]]
         if gate := f.get("review_gate"):
             lines.append(gate["line"].removesuffix("WAIT仍须给review"))
@@ -145,6 +147,8 @@ class Inputs:
             evidence=facts, capacity=capacity, lines=lines,
         )
         # Include the actual planning policy, independent of the live wire version.
+        if waits:
+            frame["follow_up"] = True
         if gate:
             frame["review_gate"] = gate["id"]
         if self.baseline:
