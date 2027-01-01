@@ -1,9 +1,11 @@
 """Provider envelope checks for measurement. Does not validate or authorize orders."""
 
 from decimal import Decimal
+import json
+import re
 
 from fly.model import check, integer
-from fly.replay import load_json
+from fly.replay import _invalid_number, _pairs, load_json
 from .field_issue import leg_issue
 
 
@@ -55,7 +57,57 @@ def direct_exit(item, obj):
     )
 
 
-def inspect_reply(item, choice, *, expired=False, exit_defaults=None):
+def _held_timer(item):
+    return (item.get("held_wait_timer") == 1 and item.get("held") is True
+            and item.get("strategy") and item.get("execution_plan") == 1
+            and "default_minutes" in item)
+
+
+class _TimerLiteral(str):
+    """Tag a JSON decimal without converting it to a price or quantity string."""
+
+
+def reply_json(item, text):
+    """Keep strict replay semantics except for one non-trading timer literal."""
+    if not _held_timer(item):
+        return load_json(text)
+    literals = []
+
+    def number(value):
+        if literals:
+            _invalid_number(value)
+        literals.append(_TimerLiteral(value))
+        return literals[0]
+
+    obj = json.loads(text, object_pairs_hook=_pairs, parse_float=number, parse_constant=_invalid_number)
+    if literals and not (isinstance(obj, dict) and obj.get("action") == "WAIT"
+                         and obj.get("next_min") is literals[0]):
+        _invalid_number(literals[0])
+    return obj
+
+
+def _wait_minutes(item, obj, note):
+    """Repair scheduling metadata only. The rest of the WAIT must still validate."""
+    value = obj.get("next_min")
+    if isinstance(value, (list, dict)):
+        return  # Never hide a nested payload inside a timer.
+    kind = "decimal" if isinstance(value, _TimerLiteral) else type(value).__name__
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(?:\.0+)?", value.strip()):
+        value = int(value.strip().split(".")[0])
+    if type(value) is int and value > 0:
+        minutes = min(item["max_minutes"], max(item["min_minutes"], value))
+        if minutes == value and kind == "int":
+            return
+        reason = "clamped" if minutes != value else "converted"
+    else:
+        minutes = item["default_minutes"]
+        reason = "default" if "next_min" in obj else "missing"
+    obj["next_min"] = minutes
+    if note is not None:
+        note.update(reason=reason, received=kind, minutes=minutes)
+
+
+def inspect_reply(item, choice, *, expired=False, exit_defaults=None, timer_note=None):
     """Reject truncation even if its prefix looks valid. No fallback decision."""
     if expired:
         return "STALE", None
@@ -65,7 +117,7 @@ def inspect_reply(item, choice, *, expired=False, exit_defaults=None):
     if not isinstance(text, str) or not text.strip():
         return "EMPTY", None
     try:
-        obj = load_json(text)
+        obj = reply_json(item, text)
     except (ValueError, RecursionError):
         return "NOT_JSON", None
     if not isinstance(obj, dict) or obj.get("id") != item["id"]:
@@ -87,6 +139,8 @@ def inspect_reply(item, choice, *, expired=False, exit_defaults=None):
         return "MISSING_PLAN_STATE", None
     idle = item.get("idle_wait") if action == "WAIT" and not item.get("held") else None
     timer = idle or item
+    if action == "WAIT" and _held_timer(item):
+        _wait_minutes(item, obj, timer_note)
     if "next_min" not in obj and "default_minutes" in timer:
         obj["next_min"] = timer["default_minutes"]
     delay = obj.get("next_min")

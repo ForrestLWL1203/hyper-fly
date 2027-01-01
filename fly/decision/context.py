@@ -458,7 +458,7 @@ def freeze(
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
-                    price_path=2, field_rules=1, path_rules=1, setup_rules=1,
+                    price_path=2, field_rules=1, path_rules=1, setup_rules=1, cadence_hint=1,
                 )
                 if not stopped:
                     for hit in hits:

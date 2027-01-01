@@ -204,7 +204,7 @@ class Budget:
         else:
             check(type(expected_identity) is str and path.is_file(), "BUDGET_IDENTITY_MISMATCH")
         mode = "ro" if readonly else "rw"
-        self._totals = path.parent if path.name == "costs.sqlite" and not readonly else None
+        self.account_dir = path.parent if path.name == "costs.sqlite" and not readonly else None
         self.db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         try:
@@ -256,9 +256,9 @@ class Budget:
 
     def _sync_totals(self):
         # Never turn a successful settlement into a retry if the projection is busy.
-        if self._totals is not None:
+        if self.account_dir is not None:
             try:
-                token_totals.sync(self._totals, self)
+                token_totals.sync(self.account_dir, self)
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as exc:
                 diagnostics.emit("TOKEN_TOTALS_PENDING", "WARNING", error_type=type(exc).__name__, throttle=True)
 

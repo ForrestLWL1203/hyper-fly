@@ -690,8 +690,13 @@ def _body(f, short_id, mode):
     if idle := f.get("idle_wait"):
         delay = (f"WAIT的next_min={idle['min_minutes']}..{idle['max_minutes']}，"
                  f"其他动作{delay}（分钟）")
+        if idle.get("cadence_hint") == 1:
+            delay += "。空仓无单WAIT通常30分钟，判断不变依次延至45、60分钟。"
         if floor := idle.get("repeat_floor"):
             delay += f" 本轮若仍等待，定时至少{floor}分钟" + ("。" if idle.get("timer_only") else "，已登记路径仍可提前触发。")
+    elif f.get("protocol", {}).get("held_wait_timer") == 1:
+        delay += (f' 整数分钟，例如"next_min":{p["default_minutes"]}。持仓WAIT表示继续持有，'
+                  '只预约下次复核，与预期持仓时长无关。')
     lines = [
         f"id={short_id} {f['utc']} {delay} "
         + "唤醒="
@@ -819,6 +824,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
         **({"position_targets": 1} if f.get("protocol", {}).get("position_targets") == 1 else {}),
         **({"market_close": 1} if f.get("protocol", {}).get("market_close") == 1 else {}),
+        **({"held_wait_timer": 1} if f.get("protocol", {}).get("held_wait_timer") == 1 else {}),
         **({"program_budget": 1} if f.get("protocol", {}).get("program_budget") == 1 else {}),
         **({"dynamic_add": True} if supports_policy(f.get("protocol", {}), 10) else {}),
         **({"max_leverage": f["protocol"]["max_leverage"]}

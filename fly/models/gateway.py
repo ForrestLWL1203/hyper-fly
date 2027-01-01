@@ -10,13 +10,14 @@ from time import monotonic_ns, time_ns
 from fly import diagnostics
 from fly.decision.field_issue import diagnose
 from fly.decision.protocol import SCHEMA
+from fly.decision.response import reply_json
 from fly.decision.wire import STYLE_USES, _UNSAFE, decode
 from fly.market.model import canonical, digest
 from fly.model import MODEL_REQUEST_BYTES, check, integer
-from fly.replay import _pairs, load_json
+from fly.replay import _pairs
 from fly.strategies import STRATEGIES
 
-from . import adapters, transport
+from . import adapters, reply_archive, transport
 from .budget import FORMAT_ERRORS
 from .catalog import KEYS, Profile
 
@@ -206,7 +207,7 @@ def _isolated_format_error(code, item, choice, secrets):
     if code == "NOT_JSON":
         return re.fullmatch(r"[{}\[\],\s]+", text) is not None
     # These errors are raised only after decoding a valid object with a matching id.
-    obj = load_json(text)
+    obj = reply_json(item, text)
     allowed = {"id", "action", "why", "review", "next_min"}
     if obj.get("style_use") in STYLE_USES:
         allowed.add("style_use")
@@ -241,7 +242,7 @@ def _diagnose_rejection(error, text, secrets, issues, item):
     if _sensitive(text, secrets) or _UNSAFE.search(text):
         return "INVALID_REPLY"
     try:
-        obj = load_json(text)
+        obj = reply_json(item, text)
         raw = canonical(obj)
     except (ValueError, RecursionError) as error:
         # The strict loader also rejects unquoted decimals. Its exception
@@ -287,7 +288,7 @@ def _diagnose_rejection(error, text, secrets, issues, item):
     return _REPLY_ERRORS[code]
 
 
-def _interpret(item, choice, usage, latency, secrets, *, issues=None):
+def _interpret(item, choice, usage, latency, secrets, *, issues=None, timer_note=None):
     if choice is None:
         return "INVALID_RESPONSE", None
     try:
@@ -298,7 +299,7 @@ def _interpret(item, choice, usage, latency, secrets, *, issues=None):
             # The provider returned JSON for this HTTP call. Record only the
             # shape of the failure, never guess, strip or replace a reply id.
             try:
-                obj = load_json(choice["message"]["content"])
+                obj = reply_json(item, choice["message"]["content"])
                 raw = canonical(obj)
             except (RecursionError, ValueError):
                 return "INVALID_REPLY", None
@@ -329,12 +330,14 @@ def _interpret(item, choice, usage, latency, secrets, *, issues=None):
     try:
         # decode() may have dropped an invalid optional self-report. Inspect
         # the complete decoded original before passing a choice to the worker.
-        if _sensitive(canonical(load_json(choice["message"]["content"])), secrets):
+        if _sensitive(canonical(reply_json(item, choice["message"]["content"])), secrets):
             return "INVALID_REPLY", None
     except (RecursionError, ValueError):
         return "INVALID_REPLY", None
     if usage is None:
         return "INVALID_USAGE", None
+    if timer_note is not None and "wait_timer" in result:
+        timer_note.update(result["wait_timer"])
     if result["action"] != "WAIT" and result["ttl_ms"] <= latency:
         return "EXPIRED", None
     return "CANDIDATE", result["action"]
@@ -364,6 +367,7 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
     diagnostics.emit("MODEL_RESERVED", **meta, maximum=reservation["maximum"])
     usage = choice = action = None
     issues = []
+    timer_note = {}
     status = "TRANSPORT_ERROR"
     try:
         limit = reservation["limit"] - profile.tolerance
@@ -383,7 +387,8 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
         if status != "NOT_SENT" and latency >= timeout:
             status = "REPLY_TIMEOUT"
         elif status == "OK":
-            status, action = _interpret(item, choice, usage, latency, secrets, issues=issues)
+            status, action = _interpret(item, choice, usage, latency, secrets,
+                                        issues=issues, timer_note=timer_note)
             if status == "EMPTY":
                 meta["code"] = adapters.empty_code(profile.provider, data)
     except BaseException:
@@ -405,6 +410,9 @@ def call(profile: Profile, item, budget, *, daily_limit=None, call_limit=None, c
     if status != "CANDIDATE":
         action = None
     issue = issues[0] if issues else None
+    if item.get("strategy"):
+        reply_archive.record(budget, request_id, now, status, issue, timer_note, choice,
+                             lambda text: _sensitive(text, secrets))
     diagnostics.emit(
         "MODEL_RESULT",
         "INFO" if status == "CANDIDATE" else "WARNING",

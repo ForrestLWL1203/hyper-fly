@@ -154,6 +154,8 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
                     old["leverage"] = int(previous)
             replacements[refs[oid]] = old
     management = {}
+    if cfg.strategy and pos:
+        management["held_wait_timer"] = 1
     if cfg.strategy and CURRENT_POSITION_POLICY >= 8 and (not plan or plan.single_entry):
         management["slippage_pct"] = format(cfg.exit_slippage_bps / 100, "f")
         if not plan or plan.position_policy >= 8:
@@ -342,6 +344,7 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
         execution_plan=p.get("execution_plan"),
         position_targets=p.get("position_targets"),
         market_close=p.get("market_close"),
+        held_wait_timer=p.get("held_wait_timer"),
         program_budget=p.get("program_budget"),
         dynamic_add=supports_policy(p, 10),
         max_leverage=p.get("max_leverage") if supports_policy(p, 6) else None,
@@ -374,6 +377,8 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
     notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
     if requested != minutes:
         notes["requested_minutes"] = requested
+    if "wait_timer" in data:
+        notes["wait_timer"] = data.pop("wait_timer")
     if "exit_defaults" in data:
         notes["exit_defaults"] = data.pop("exit_defaults")
     if "watch_skipped" in data:

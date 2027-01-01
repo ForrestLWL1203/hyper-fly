@@ -128,6 +128,8 @@ def diagnose(error, obj):
         path = {"MISSING_PLAN_STATE": "plan_state", "INVALID_NEXT_MIN": "next_min",
                 "MISSING_TTL": "ttl_ms"}[code]
         kind = "invalid" if path in obj else "missing"
+        if code == "INVALID_NEXT_MIN" and path in obj:
+            kind = "range" if type(obj[path]) is int else "integer"
     elif code == "MISSING_TEXT":
         extra = {"OPEN": ["invalid_if"], "WAIT": ["review"]}.get(obj.get("action"), [])
         path = next((k for k in ["why", *extra] if not isinstance(obj.get(k), str) or not obj[k].strip()), None)

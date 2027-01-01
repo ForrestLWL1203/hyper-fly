@@ -27,7 +27,8 @@ class PriceReviewTests(_EntrySession):
         self.assertIn("突破回测反之", prompt)
         system = item["messages"][0]["content"]
         self.assertNotIn('"next_min":15', system)
-        self.assertIn("45、60分钟", system)
+        self.assertNotIn("45、60分钟", system)
+        self.assertIn("45、60分钟", prompt)
         self.assertIn("10～20分钟短线", system)
         down = level("50950", operator="<=", check="depth")
         path = dict(down, value="50950.0", then=["50980"])

@@ -243,7 +243,8 @@ def decode(choice, item) -> dict:
         check(all(envelope.get(key) is None for key in _NON_TEXT), "INVALID_MESSAGE")
     try:
         exit_defaults = []
-        status, obj = inspect_reply(item, choice, exit_defaults=exit_defaults)
+        timer_note = {}
+        status, obj = inspect_reply(item, choice, exit_defaults=exit_defaults, timer_note=timer_note)
     except (AttributeError, KeyError, TypeError, RecursionError, OverflowError):
         raise ValueError("INVALID_MESSAGE") from None
     check(status == "CANDIDATE", status)
@@ -335,6 +336,8 @@ def decode(choice, item) -> dict:
                 check(len(text) <= 240, "INVALID_TEXT")
     if exit_defaults:
         obj["exit_defaults"] = exit_defaults
+    if timer_note:
+        obj["wait_timer"] = timer_note
     if "watch" in obj:
         policy = (item.get("idle_wait") or {}) if action == "WAIT" and not item.get("held") else {}
         if policy.get("timer_only"):
