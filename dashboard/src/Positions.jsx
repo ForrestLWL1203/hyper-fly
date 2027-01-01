@@ -73,12 +73,12 @@ function Orders({p, orders, ask, locked}) {
         <td className="pos-kind"><Tag action={o.action} resting/></td>
         <td className="pos-value">{price(o.price)}</td>
         <td className="pos-fill-qty">
-          <span className="pos-mobile">已成交 </span>{quantity(o.filled)}
-          <span className="muted"> / {quantity(o.qty)}</span><span className="pos-mobile"> {p.symbol}</span>
+          {quantity(o.filled)}
+          <span className="muted"> / {quantity(o.qty)}</span>
         </td>
         <td className="pos-rate"><Progress filled={o.filled} requested={o.qty}/></td>
         <td className="pos-left">
-          <span className="pos-mobile">剩余 </span>{quantity(o.qty - o.filled)}<span className="pos-mobile"> {p.symbol}</span>
+          {quantity(o.qty - o.filled)}
         </td>
         <td className="pos-execution" title={o.execution === "GTC" ? "限价内立即吃单，余量挂单。按每次实际成交方式计费。" : undefined}>{o.condition ? "触发后 IOC" : orderType(o.execution)}</td>
         <td className="pos-command"><Cancel {...{p,order:o,ask,locked}}/></td>
@@ -106,11 +106,11 @@ function Fills({p, detail, showDecision}) {
       <tbody>{detail.fills.map((f,i) => <tr key={f.at+"-"+i}>
         <td className="pos-when">{stamp(f.at,"full")}</td>
         <td className="pos-kind"><Tag action={f.action}/></td>
-        <td className="pos-value"><span className="pos-mobile">× </span>{price(f.price)}</td>
-        <td className="pos-fill-qty">{quantity(f.qty)}<span className="pos-mobile"> {p.symbol}</span></td>
+        <td className="pos-value">{price(f.price)}</td>
+        <td className="pos-fill-qty">{quantity(f.qty)}</td>
         <td className="pos-rate"><Progress filled={f.qty} requested={f.requested} cancelled={f.cancelled}/></td>
         <td className="pos-execution">{orderType(f.role)}</td>
-        <td className="pos-fee"><span className="pos-mobile">手续费 </span>{money(f.fee)}</td>
+        <td className="pos-fee">{money(f.fee)}</td>
         <td className="pos-net"><Pnl v={f.pnl}/></td>
         <td className="pos-command">
           {f.decisionId ? <button className="link" aria-label="查看关联决策"
@@ -160,27 +160,27 @@ function Position({p, shown, toggle, ...props}) {
       <td className="pos-contract"><Contract symbol={p.symbol}/></td>
       <td className="pos-side"><Side side={p.side} leverage={p.leverage}/></td>
       <td className="pos-status"><Chip color={statusColors[p.status]}>{positionStatus(p)}</Chip></td>
-      <td className="pos-qty" data-label={"数量 (" + p.symbol + ")"}><Amount p={p}/></td>
-      <td className="pos-entry" data-label={pending ? "委托价" : "开仓均价"}>
-        {pending ? <><span className="pos-desktop muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
+      <td className="pos-qty"><Amount p={p}/></td>
+      <td className="pos-entry">
+        {pending ? <><span className="muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
       </td>
-      <td className="pos-price" data-label={closed ? "平仓均价" : "标记价"}><b>{price(p.price)}</b></td>
-      <td className="pos-notional" data-label="名义敞口">{closed ? <span className="muted">—</span> : <b>{money(p.notional)}</b>}</td>
-      <td className="pos-associated" data-label="关联挂单">
+      <td className="pos-price"><b>{price(p.price)}</b></td>
+      <td className="pos-notional">{closed ? <span className="muted">—</span> : <b>{money(p.notional)}</b>}</td>
+      <td className="pos-associated">
         {p.pending > 0 ? <button className="pos-count" aria-label={"查看 " + p.pending + " 笔关联挂单"}
           onClick={showOrders}>{p.pending}</button> : <span className="muted">0</span>}
       </td>
-      <td className={"pos-protect" + (closed ? " pos-desktop" : "")}>
+      <td className="pos-protect">
         {closed ? <span className="muted">—</span> : <span className="stack">
-          <span title={p.tp == null ? undefined : "多档止盈显示下一档，展开可查看活动委托。"}><small className="positive"><span className="pos-mobile">止</span>盈</small>{p.tp == null ? "未设置" : price(p.tp)}</span>
-          <span><small className="negative"><span className="pos-mobile">止</span>损</small>{price(p.stop)}</span>
+          <span title={p.tp == null ? undefined : "多档止盈显示下一档，展开可查看活动委托。"}><small className="positive">盈</small>{p.tp == null ? "未设置" : price(p.tp)}</span>
+          <span><small className="negative">损</small>{price(p.stop)}</span>
         </span>}
       </td>
-      <td className="pos-pnl" data-label={closed ? "已实现盈亏" : "浮动盈亏"}><Pnl v={p.pnl}/></td>
+      <td className="pos-pnl"><Pnl v={p.pnl}/></td>
       <td className="pos-times">
         <span className="stack">
-          <span><small>{p.awaiting ? "登记" : pending ? "挂" : "开"}<span className="pos-mobile">{p.awaiting ? "于" : pending ? "单于" : "仓于"}</span></small>{stamp(p.opened)}</span>
-          {p.closed != null && <span className="muted"><small>平<span className="pos-mobile">仓于</span></small>{stamp(p.closed)}</span>}
+          <span><small>{p.awaiting ? "登记" : pending ? "挂" : "开"}</small>{stamp(p.opened)}</span>
+          {p.closed != null && <span className="muted"><small>平</small>{stamp(p.closed)}</span>}
         </span>
       </td>
       <td className="pos-action"><RowAction {...{p,show,shown,...props}}/></td>

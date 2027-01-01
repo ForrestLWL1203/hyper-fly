@@ -92,7 +92,7 @@
  .prompt-block .set-tabs button{padding-inline:10px}
  .set-content section+section{margin-top:24px}
  .section-note{font-size:12px}
- .risk-table{display:grid;grid-template-columns:minmax(127px,1.2fr) 1fr 1fr;grid-template-rows:37px repeat(3,47px) 34px 34px 39px}
+ .risk-table{display:grid;grid-template-columns:minmax(127px,1fr) minmax(0,1fr);grid-template-rows:37px repeat(3,47px) 34px 34px 39px}
  .risk-line{grid-row:1/-1;grid-template-columns:1fr;grid-template-rows:subgrid;min-width:0;gap:0;align-items:stretch;border-bottom:0}
  .risk-line>*{display:flex;align-items:center;border-bottom:1px solid var(--line)}
  .risk-head{min-height:0;font-size:12px}
@@ -116,7 +116,6 @@
  .set-title .section-note{display:none}
  .set-title .quiet{margin-left:auto}
  .section-head{gap:8px}
- .risk-block .section-head .push{display:none}
  .settings-page .dialog-foot{gap:6px}
  .settings-page .dialog-foot button{padding-inline:9px}
 }

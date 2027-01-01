@@ -5,6 +5,7 @@
   --positive:#24734d;--negative:#a83232;--hover:#f9f9f7;
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei",sans-serif;
   color:var(--ink);font-size:14px;letter-spacing:-.01em;line-height:1.45;background:white;
+  -webkit-text-size-adjust:100%;text-size-adjust:100%;
   -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
   font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1,"cv01" 1;
 }
@@ -65,7 +66,7 @@ nav a[aria-current]::after{content:"";position:absolute;bottom:0;inset-inline:10
 .health strong{font-size:14px;margin-bottom:10px}
 .health-item{justify-content:space-between;padding:5px 0}
 .health .popover small{display:block;font-size:12px;padding-top:10px;border-top:1px solid var(--line);margin-top:8px}
-main{display:flex;flex:1;flex-direction:column;min-height:0;padding:0 clamp(18px,1.7vw,32px)}
+main{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;padding:0 clamp(18px,1.7vw,32px)}
 .stats{display:grid;grid-template-columns:1.03fr 1.22fr .94fr .94fr 1.13fr 1.12fr .94fr 1fr;padding:24px 0 19px;align-items:center;border-bottom:1px solid var(--line);flex:none}
 .stat{display:flex;flex-direction:column;align-items:flex-start;gap:3px;padding:0 clamp(12px,1.3vw,26px);border-left:1px solid var(--line);white-space:nowrap;min-width:0}
 .stat-label{font-size:14px;display:flex;align-items:center;color:var(--sub);gap:6px;line-height:1.5}
@@ -89,7 +90,7 @@ main{display:flex;flex:1;flex-direction:column;min-height:0;padding:0 clamp(18px
 .refresh{margin-left:3px;font-size:15px}
 .warning,.new-records{display:flex;align-items:center;gap:7px;padding:7px 10px;background:#fff7df;color:#866128;margin-top:6px;font-size:13px}
 .new-records{background:#edf3ef;color:var(--deep);margin:0 0 6px}
-.grid-scroll{overflow:auto;min-height:0;flex:1;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#d6d4cf transparent}
+.grid-scroll{overflow:auto;min-width:0;min-height:0;flex:1;position:relative;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#d6d4cf transparent}
 table{width:100%;border-spacing:0;table-layout:fixed}
 th{font-size:12px;font-weight:600;color:var(--sub);background:var(--tint);height:42px;white-space:nowrap}
 .main-grid>thead th{position:sticky;top:0;z-index:3}
@@ -183,8 +184,12 @@ p+p{margin-top:9px}
  .tools .menu-button{gap:5px}
  .table th{font-size:11px}
  .toolbar{min-height:52px}
- .main-grid th{font-size:11px}
- .main-row td,.stack small{font-size:11.5px}
+ /* Keep one native scroller for the header, rows and expanded order tables. */
+ .main-grid th,.main-row td,.stack small{font-size:12px}
+ .main-row td{padding-inline:2px}
+ .main-grid .col-caret .iconbtn{min-width:0;width:100%}
+ .grid-scroll:has(.main-grid)+.pager::before{content:"↔ 左右滑动";order:1;font-size:11px}
+ .pager .pcontrols{order:2}
  .contract{font-size:12px}
  .contract svg{width:16px}
  .main-row .chip{font-size:11px;padding:2px 5px}
@@ -201,12 +206,6 @@ p+p{margin-top:9px}
  .menu-button,.iconbtn{min-height:34px}
  .iconbtn{min-width:34px}
  .link{min-height:34px}
- .main-grid,.main-grid>tbody,.detail-row,.detail-row>td{display:block}
- .main-grid>thead{display:none}
- .main-row{display:grid;align-items:center;gap:8px 2px;border-bottom:1px solid var(--line);padding:12px 0}
- .main-grid>tbody:first-of-type{border-top:1px solid var(--line)}
- .main-row td,.main-row.expanded td{display:block;border:none;height:auto;text-align:left;padding:0;font-size:13px;min-width:0}
- .main-row.expanded{background:white}
  .main-row .chip{font-size:12px;padding:2px 6px}
  .contract{font-size:14px}.contract svg{width:18px}
 }
@@ -234,7 +233,6 @@ p+p{margin-top:9px}
  .tools>.menu:first-child .menu-button{padding-left:0}
  .pager .desktop,.pcontrols form{display:none}
  .pcontrols{gap:7px}
- .pager{padding-bottom:max(8px,env(safe-area-inset-bottom))}
  .dialog-head,.dialog-foot{padding:10px 14px}
  .dialog-body{padding:14px}
  .dialog-meta{gap:9px}
@@ -266,16 +264,15 @@ p+p{margin-top:9px}
  main,.topbar{padding-inline:9px}
  .brand{font-size:17px;gap:4px}
  .brand img{width:22px;height:22px}
- .stat .hint{display:none}
  .stat-main{font-size:17.5cqw}
- .stat-label{font-size:10.5px}
+ .stat-label{font-size:10.5px;gap:1px}
  .stat-note{font-size:10px}
  .main-row .chip{padding:1px 4px}
  .filters{justify-content:flex-start}
 }
 @media(max-height:560px){
  .app{height:auto;min-height:100dvh}
- .grid-scroll{min-height:260px;max-height:80dvh;overscroll-behavior:auto}
+ .grid-scroll{min-height:260px;max-height:80dvh;overscroll-behavior-y:auto}
 }
 
 /* One active paper account. Only the service status enables trading controls. */
@@ -364,7 +361,7 @@ p+p{margin-top:9px}
 .toolbar{min-height:52px}
 .filters{margin:0}
 .decisions-page .toolbar{min-height:46px}
-.pager{padding-block:10px;min-height:52px}
+.pager{padding-block:10px max(10px,env(safe-area-inset-bottom));min-height:52px}
 .chip.hold{color:#4c6055;background:#eaf0ec}
 .chip.sand{color:#725839;background:#f5ede0}
 .logbook th{height:34px}
@@ -391,27 +388,20 @@ dialog:has(.log-info){width:min(540px,94vw)}
 dialog:has(.log-info) .dialog-body{padding-block:16px}
 dialog:has(.log-info) .dialog-foot,dialog:has(.log-info) .dialog-head{padding-block:12px}
 .costs>div:first-child{max-width:155px}
-@media(min-width:900px) and (max-width:1200px){
+@media(min-width:1041px) and (max-width:1200px){
   .logbook th:first-child{width:164px}
   .logbook .main-row td,.logbook td b{font-size:12px}
   .logbook .basis{padding-inline:5px}
   .logbook .side{gap:5px}
 }
+@media(max-width:1040px){
+  .logbook{min-width:1050px}
+  .logbook th:first-child{width:156px}
+  .logbook .main-row td{height:42px;font-size:12px;padding:5px 3px}
+  .logbook .main-row .basis,.logbook .log-trigger{white-space:normal;overflow-wrap:anywhere}
+  .logbook .main-row .basis{padding-inline:8px}
+}
 @media(max-width:899px){
-  .logbook .main-row{grid-template-columns:45px 73px minmax(0,1fr) 54px 28px;
-    grid-template-areas:"act time time result result" "symbol side trigger trigger trigger" "basis basis basis basis go";
-    gap:3px;padding:9px 0;cursor:pointer}
-  .logbook .main-row td{height:auto;font-size:12px;line-height:17px;padding:0}
-  .logbook .main-row .log-result{grid-area:result;text-align:right}
-  .logbook .log-time{grid-area:time}
-  .logbook .log-symbol{grid-area:symbol}
-  .logbook .log-trigger{grid-area:trigger;padding-left:12px!important;border-left:1px solid var(--line)}
-  .logbook .main-row .basis{grid-area:basis;font-size:13px}
-  .logbook .log-action{grid-area:act}
-  .logbook .log-side{grid-area:side}
-  .logbook .main-row .log-cost{display:none}
-  .logbook .log-go{grid-area:go}
-  .logbook .log-go .iconbtn{min-width:0;height:18px;width:27px;display:flex}
   .toolbar,.decisions-page .toolbar{flex-wrap:nowrap;padding:4px 0;min-height:46px}
   .toolbar .filters{display:none}
   .toolbar .tools{width:100%;justify-content:flex-end;gap:8px}
@@ -426,4 +416,5 @@ dialog:has(.log-info) .dialog-foot,dialog:has(.log-info) .dialog-head{padding-bl
 }
 @media(max-width:360px){
   .toolbar .menu-button .chev{display:none}
+  .grid-scroll:has(.main-grid)+.pager::before{content:'↔'}
 }
