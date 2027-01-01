@@ -51,7 +51,7 @@ class ReviewModelTests(unittest.TestCase):
 
     def test_max_review_honors_explicit_mode_and_output_ceiling(self):
         base = self.profiles["deepseek"]
-        self.assertEqual((base.thinking, base.timeout_ms), ("low", 45_000))
+        self.assertEqual((base.thinking, base.timeout_ms), ("low", 120_000))
         self.assertEqual(review_profile(replace(base, output_tokens=5000)).output_tokens, 5000)
         self.assertEqual(review_profile(replace(base, review_thinking="high")).thinking, "high")
         restricted = replace(base, supported_thinking=("low", "high"))

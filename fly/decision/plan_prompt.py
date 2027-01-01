@@ -81,7 +81,8 @@ def _orders(frame):
     )
     return (
         f"首仓qty用BTC，leverage为合约允许的整数，回合内锁定。limit_px为限价，execution选{execution}，"
-        f"ttl_ms为提案受理期限，须超过下单延迟，最多{frame['max_ttl_ms']}。首仓挂单另填rest_ttl_ms，部分成交补差不越原限价。"
+        f"顶层ttl_ms通常照填{frame['max_ttl_ms']}（上限），从首次快照起算，含推理、补充和下单延迟。"
+        "仅为主动提前作废才缩短。首仓挂单另填rest_ttl_ms，部分成交补差不越原限价。"
         + (_TRIGGER if frame["trigger"] else "本轮不可填trigger。")
         + "\ntargets非空数组，按盈利方向由近到远，每项{limit_px,execution,share_bps}，"
         f"execution选{execution}，正整数份额合计10000，分配首仓和共享目标的实成量。\n"

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from fly.market.candles import HOUR, MINUTE, WINDOW_MS
 from fly.market.model import canonical, digest
 from fly.models import gateway
+from fly.models.catalog import load
 from fly.review.brief import window
 from fly.runtime.session import LiveSession
 from fly.runtime.worker import Completion
@@ -18,7 +19,9 @@ from tests.test_planning import pullback, breakout
 from tests.test_runtime_session import Controlled
 
 
-class PlanSessionTests(TestCase):
+class _PlanSession(TestCase):
+    options = {}
+
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.db = self.enterContext(Store(root / "paper.sqlite", compact=True))
@@ -28,7 +31,7 @@ class PlanSessionTests(TestCase):
     def start(self, ms):
         self.worker = Controlled(self.db)
         self.actor = LiveSession(self.db, self.worker, start_ms=T + ms, resume=bool(ms),
-                                 payload=payload("aggressive"), plan_mode=True)
+                                 payload=payload("aggressive"), plan_mode=True, **self.options)
         original = self.actor.market.snapshot
 
         def snapshot(now):
@@ -64,6 +67,39 @@ class PlanSessionTests(TestCase):
         self.actor.pulse(T + ms)
         self.actor.pulse(T + ms + 1)
 
+
+class OnlineDeadlineTests(_PlanSession):
+    options = dict(timeout_ms=load()[1]["deepseek"].timeout_ms)
+
+    def test_slow_plan_and_supplement_share_the_original_deadline(self):
+        item = self.calls[0]
+        self.assertEqual(item["timeout_ms"], 120_000)
+        ttl = item["default_ttl_ms"]
+        self.assertIn(f"顶层ttl_ms通常照填{ttl}", item["messages"][0]["content"])
+        for ms in range(2000, 70_001, 2000):
+            self.tick(ms)
+        self.answer(70_010, **pullback(action="PREVIEW", ttl_ms=ttl))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.actor.pending.deadline, T + 120_000)
+        for ms in range(72_000, 120_000, 2000):
+            self.tick(ms)
+        self.answer(119_999, **pullback(ttl_ms=ttl))
+        self.assertTrue(self.actor.state.plan.mandate)
+        self.actor.close(T + 120_200)
+        self.assertTrue(self.db.verify())
+
+    def test_late_plan_cannot_open_at_the_deadline(self):
+        for ms in range(2000, 120_000, 2000):
+            self.tick(ms)
+        self.answer(120_000, **pullback(ttl_ms=self.calls[0]["default_ttl_ms"]))
+        self.assertFalse(self.actor.state.plan)
+        self.assertFalse(self.actor.state.orders)
+        self.assertIn("REPLY_TIMEOUT", [log["result"].get("reason")
+                                       for _, log in self.db.decision_log() if "result" in log])
+        self.actor.close(T + 120_100)
+
+
+class PlanSessionTests(_PlanSession):
     def test_hourly_wait_and_restart_do_not_replan(self):
         self.answer(10, action="WAIT", why="无新增依据")
         self.actor.close(T + 20)
