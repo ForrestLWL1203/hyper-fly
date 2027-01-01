@@ -72,7 +72,7 @@ class DashboardContracts(TestCase):
             command_id=cid, snapshot_id=cid[2:], model="deepseek", snapshot_ms=t + 100,
             reason="EMPTY", outcome="REJECTED", billing_status="NO_RECEIPT",
         ))
-        self.assertEqual(self.index.usage(t)["missingUsage"], 1)
+        self.assertEqual(self.index.usage(t)["monthTokens"], 0)
         self.index._review(rid, t + 101, status="EMPTY")
         usage = dict(input_tokens=4481, output_tokens=198, cache_hit_tokens=1408, reasoning_tokens=198)
         for key in (rid, cid, cid):
@@ -94,10 +94,10 @@ class DashboardContracts(TestCase):
         page = dict(rows=[], counts={}, page=1, summary={})
         self.assertEqual(
             mapper.positions(page, tagged(**usage), 0, "i")["usage"],
-            dict(count=2, reviews=0, confirmedTokens=469814, missingUsage=1),
+            dict(count=2, reviews=0, monthTokens=469814, projected=usage["projected"]),
         )
         self.index._put(replace(known, tokens_in=300500))
-        self.assertEqual(self.index.usage(t + day)["confirmedTokens"], 470314)
+        self.assertEqual(self.index.usage(t + day)["monthTokens"], 470314)
         self.index._put(replace(timeout, tokens_in=1000, tokens_out=250))
         settled = self.index.usage(t + day)
         self.assertNotIn("missingUsage", settled)

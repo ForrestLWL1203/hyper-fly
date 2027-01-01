@@ -17,6 +17,7 @@ from fly import diagnostics
 from fly.decision.limits import REPLY_ID_ERRORS, _amount, _cost, _day
 from fly.decision.response import output_limit
 from fly.model import check, integer
+from fly.models import token_totals
 from fly.precision import ZERO
 from fly.sqlite_tx import configure_connection, immediate
 
@@ -203,6 +204,7 @@ class Budget:
         else:
             check(type(expected_identity) is str and path.is_file(), "BUDGET_IDENTITY_MISMATCH")
         mode = "ro" if readonly else "rw"
+        self._totals = path.parent if path.name == "costs.sqlite" and not readonly else None
         self.db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         try:
@@ -247,9 +249,18 @@ class Budget:
                             "INSERT INTO model_budget_identity_v1 VALUES(1,?)", (uuid4().hex,)
                         )
                     self.identity = _identity(self.db, None)
+            self._sync_totals()
         except BaseException:
             self.close()
             raise
+
+    def _sync_totals(self):
+        # Never turn a successful settlement into a retry if the projection is busy.
+        if self._totals is not None:
+            try:
+                token_totals.sync(self._totals, self)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as exc:
+                diagnostics.emit("TOKEN_TOTALS_PENDING", "WARNING", error_type=type(exc).__name__, throttle=True)
 
     def close(self):
         self.db.close()
@@ -391,7 +402,9 @@ class Budget:
                 (latency_ms, request_id),
             )
             check(changed.rowcount == 1, "NOT_RESERVED")
-            return self.receipt(request_id)
+            receipt = self.receipt(request_id)
+        self._sync_totals()
+        return receipt
 
     def settle(self, request_id, *, usage, status, latency_ms):
         """Book received usage even on invalid replies. Count a missing bill at maximum."""
@@ -425,7 +438,9 @@ class Budget:
                     request_id,
                 ),
             )
-            return self.receipt(request_id)
+            receipt = self.receipt(request_id)
+        self._sync_totals()
+        return receipt
 
     def summary(self):
         """One consistent read. Unknown charges are included in spent, outstanding in reserved."""

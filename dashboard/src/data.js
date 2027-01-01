@@ -15,16 +15,11 @@ export const direction = v => v === "LONG" ? "多" : v === "SHORT" ? "空" : "�
 export const tone = v => v > 0 ? "positive" : v < 0 ? "negative" : "";
 export const orderType = v => ({ ALO: "Maker", IOC: "Taker" }[v] || v || "—");
 export const compact = v => v == null ? "—" : v < 10000 ? number(v) : number(v / 10000, 2, 1) + " 万";
-export function monthlyUsage({monthTokens, projected, confirmedTokens, missingUsage}) {
-  if (missingUsage > 0) return {
-    main: confirmedTokens > 0 ? "≥ " + number(confirmedTokens) : "待确认",
-    sub: number(missingUsage) + " 笔用量未知",
-    info: "本月累计只包含已确认的 Token。用量不全时暂停整月预估，收到迟到的回执后自动补计。",
-  };
+export function monthlyUsage({monthTokens, projected, confirmedTokens}) {
   return {
-    main: number(monthTokens),
+    main: number(monthTokens ?? confirmedTokens),
     sub: "整月预估 " + compact(projected),
-    info: "按北京时间统计本月决策和复盘用量。用量完整且观测满 24 小时后，按已观测时段估算整月用量。",
+    info: "按北京时间累计已知的决策和复盘 Token，未返回用量的调用不计入。观测满 24 小时后按已知用量估算整月消耗。",
   };
 }
 export const strategyName = s => s === "aggressive" ? "激进派" : s === "conservative" ? "保守派" : "—";

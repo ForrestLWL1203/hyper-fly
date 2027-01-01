@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 
+from fly.decision import history_scope
 from fly.decision.context import TRIGGERS
 from fly.decision.field_issue import describe
 from fly.decision.ledger import _ACTION, _REASONS, trigger_path
@@ -18,6 +19,7 @@ from fly.decision.wire import _UNSAFE, valid_entry_reference
 from fly.market.model import digest
 from fly.market.reviews import WATCH_CHECKS, WATCH_SKIP_REASONS
 from fly.model import supports_policy
+from fly.models import token_totals
 from fly.models.budget import Budget, REPLY_DIAGNOSTICS, _usage
 from fly.precision import positive
 from fly.review.evidence import activity_summary, insufficient_evidence
@@ -641,11 +643,8 @@ def _month(now):
     return int(month.timestamp()) * 1000, int(next_month.timestamp()) * 1000
 
 
-def _month_usage(tokens, missing, start, now):
-    # One timeout must not erase known usage. Keep the exact total absent for
-    # older clients, and never extrapolate from incomplete billing evidence.
-    if missing:
-        return dict(monthTokens=None, projected=None, confirmedTokens=tokens, missingUsage=missing)
+def _month_usage(tokens, start, now):
+    # Count confirmed input + output only, including subsequently settled calls.
     first, through = _month(now)
     elapsed = now - max(first, start)
     projected = tokens + round(tokens * (through - now) / elapsed) if elapsed >= _DAY else None
@@ -659,8 +658,7 @@ def _usage_totals(rows, start, now):
     delayed = [r["latency"] for r in complete if r["action"] != "REVIEW" and r["latency"] is not None]
 
     def total(key):
-        values = [r[key] for r in complete]
-        return sum(values) if None not in values else None
+        return sum(r[key] for r in complete if r[key] is not None)
 
     monthly = [r["tokens"] for r in complete if first <= r["time"] < through]
     return dict(
@@ -669,7 +667,7 @@ def _usage_totals(rows, start, now):
         tokens=total("tokens"),
         inputTokens=total("inputTokens"),
         outputTokens=total("outputTokens"),
-        **_month_usage(sum(v for v in monthly if v is not None), monthly.count(None), start, now),
+        **_month_usage(sum(v for v in monthly if v is not None), start, now),
         avgLatency=round(sum(delayed) / len(delayed)) if delayed else None,
     )
 
@@ -802,7 +800,15 @@ def collect(store, cp, out, *, state=None):
             row = _decision(cid, frame, state, locate, result, late.get(cid, {}), costs)
             rows.append(row)
         rows.extend(_reviews(out, cp, applied, styles, costs, empty))
+        try:
+            totals = token_totals.read(out, costs) if costs is not None else None
+        except (sqlite3.Error, ValueError, KeyError, TypeError, OSError, OverflowError):
+            totals = None
+    _, since = history_scope.boundary(store.db, out, cp["recorder"]["session"])
+    rows = [r for r in rows if r["time"] >= since]
     rows.sort(key=lambda item: item["time"], reverse=True)
     first = store.db.execute("SELECT recv_ms FROM batches ORDER BY id LIMIT 1").fetchone()[0]
     usage = _usage_totals(rows, first, cp["now"])
+    if totals is not None:
+        usage.update(_month_usage(totals.get(_month(cp["now"])[0], 0), first, cp["now"]))
     return dict(decisions=[r for r in rows if r["id"] not in empty], usage=usage)

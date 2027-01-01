@@ -68,10 +68,17 @@ def expand(payload):
 
 
 def _boundary(db, session, now):
+    from fly.decision import history_scope
     from .retention import confirmed_state
 
     _, cp = confirmed_state(db, session)
-    return cp["recorder"]["previous"]["batch"], min(now, integer(cp["now"])) - AGE_MS
+    committed = min(now, integer(cp["now"]))
+    root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    # An explicit analysis reset can retire older frames early. It cannot
+    # bypass the recorder's acknowledgement or the committed clock.
+    _, retained = history_scope.boundary(db, root, session)
+    cutoff = max(committed - AGE_MS, min(committed, retained))
+    return cp["recorder"]["previous"]["batch"], cutoff
 
 
 @lru_cache(maxsize=32)

@@ -9,6 +9,7 @@ import stat
 from uuid import uuid4
 
 from fly import diagnostics
+from fly.decision import history_scope
 from fly.market.model import digest
 from fly.model import check
 from fly.replay import load_json
@@ -26,12 +27,13 @@ _READ_CAP = 2_000_000
 def recent_log(store, now):
     """Seek from the latest recorded decision. A resume row can fence an earlier gap."""
     threshold = max(0, now - DAYS * 86_400_000)
+    batch_floor, since = history_scope.for_store(store)
     first = store.db.execute("SELECT id,recv_ms FROM batches ORDER BY id LIMIT 1").fetchone()
     # Keep decision_log as the outer loop. There may be millions of market-only batches.
     cursor = store.db.execute(
         "SELECT d.batch,b.recv_ms,d.payload FROM decision_log AS d CROSS JOIN batches AS b "
-        "ON b.id=d.batch ORDER BY d.batch DESC LIMIT ?",
-        (MAX_ROWS + 1,),
+        "ON b.id=d.batch WHERE d.batch>=? ORDER BY d.batch DESC LIMIT ?",
+        (batch_floor, MAX_ROWS + 1),
     )
     rows = []
     frames = 0
@@ -53,6 +55,8 @@ def recent_log(store, now):
         rows.append((batch, at, row))
     if not reason and (first[0] != 1 or first[1] < threshold):
         reason = "HISTORY_LIMIT" if first[0] != 1 else "AGE_LIMIT"
+    if batch_floor and not reason:
+        reason = "HISTORY_LIMIT"
     rows.reverse()
     scope = dict(
         truncated=bool(reason),
@@ -62,7 +66,7 @@ def recent_log(store, now):
         max_rows=MAX_ROWS,
         since_ms=rows[0][1]
         if rows and reason in ("FRAME_LIMIT", "ROW_LIMIT")
-        else max(threshold, first[1]),
+        else max(threshold, first[1], since),
         first_log_ms=rows[0][1] if rows else None,
         first_log_batch=rows[0][0] if rows else None,
         through_ms=now,

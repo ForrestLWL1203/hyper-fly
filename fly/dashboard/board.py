@@ -72,7 +72,7 @@ class _Read(_View):
 
 def _files(out):
     result = []
-    for name in ("paper.sqlite", "review/history.sqlite", "costs.sqlite"):
+    for name in ("paper.sqlite", "review/history.sqlite", "costs.sqlite", "token-usage.sqlite", "decision-history.json"):
         for suffix in ("", "-wal"):
             try:
                 stat = (out / (name + suffix)).stat(follow_symlinks=False)

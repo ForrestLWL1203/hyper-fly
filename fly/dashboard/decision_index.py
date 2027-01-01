@@ -16,7 +16,9 @@ import re
 import sqlite3
 from threading import RLock
 
+from fly.decision import history_scope
 from fly.model import check
+from fly.models import token_totals
 from fly.precision import decimal
 from fly.review.history import _path, _tables
 from fly.review.protocol import parse_reply
@@ -189,7 +191,9 @@ class DecisionIndex:
         self._rows = {}
         self._links = {}
         self._keys = {name: [] for name in ("all", "trades", "WAIT", "REVIEW", "issues")}
-        self._months = defaultdict(lambda: [0, 0])
+        self._months = defaultdict(int)
+        self._totals = self._totals_stamp = None
+        self._first_batch = self._first_ms = 0
         self._empty_reviews = 0
         self._history_stamp = self._cost_stamp = None
         self._attempt_end = self._reply_end = self._bill_cursor = self._archived = -1
@@ -202,9 +206,7 @@ class DecisionIndex:
         self._lookup = set()
 
     def _account(self, row, sign):
-        total = self._months[_month(row.at)[0]]
-        total[0] += sign * (row.tokens or 0)
-        total[1] += sign * (row.tokens is None)
+        self._months[_month(row.at)[0]] += sign * (row.tokens or 0)
 
     def _put(self, row):
         old = self._rows.get(row.id)
@@ -288,12 +290,13 @@ class DecisionIndex:
 
     def usage(self, now):
         with self._lock:
-            tokens, missing = self._months.get(_month(now)[0], (0, 0))
+            months = self._totals if self._totals is not None else self._months
+            tokens = months.get(_month(now)[0], 0)
             reviews = len(self._keys["REVIEW"]) + self._empty_reviews
             return dict(
                 count=len(self._rows) - reviews,
                 reviews=reviews,
-                **_month_usage(tokens, missing, self._started or now, now),
+                **_month_usage(tokens, self._started or now, now),
             )
 
     def refresh(self, db, cp, out):
@@ -308,11 +311,14 @@ class DecisionIndex:
 
     def _sync(self, db, cp, out):
         session = cp["recorder"]["session"]
-        identity = (out, session, cp["runtime"]["binding"].get("budget_id"))
+        budget_id = cp["runtime"]["binding"].get("budget_id")
+        identity = (out, session, budget_id, _signature(out / history_scope.FILE))
         previous = db.execute("SELECT chain FROM decision_log WHERE batch=?", (self._batch,)).fetchone()
         if self._identity != identity or self._batch and (not previous or previous[0] != self._chain):
             self._reset()
             self._identity = identity
+            self._first_batch, self._first_ms = history_scope.boundary(db, out, session)
+            self._attempt_end = self._reply_end = self._first_ms - 1
             self._started = db.execute("SELECT recv_ms FROM batches ORDER BY id LIMIT 1").fetchone()[0]
             self.version += 1
         records = db.execute(
@@ -321,14 +327,18 @@ class DecisionIndex:
         for batch, payload, chain in records:
             raw = expand(payload)
             check(_digest(_json([self._chain, batch, raw])) == chain, "CORRUPT_DECISION_LOG")
+            if batch < self._first_batch:
+                self._batch, self._chain = batch, chain
+                continue
             item = json.loads(raw)
             # A result, activation and a new request can share a single batch.
-            if result := item.get("result"):
+            if (result := item.get("result")) and (batch != self._first_batch or self._pending):
                 self._finish(db, batch, _display_result(db, batch, result))
             if late := item.get("late_receipt"):
                 cid = late["command_id"]
-                self._bill(self._rows[cid], late)
-            if change := item.get("review_applied"):
+                if not self._first_batch or cid in self._rows:
+                    self._bill(self._rows[cid], late)
+            if (change := item.get("review_applied")) and change["end_ms"] >= self._first_ms:
                 rid = "review-" + change["id"]
                 check(_REVIEW_ID.fullmatch(rid), "INVALID_REVIEW_ID")
                 self._applied[rid] = change["action"], change["at_ms"]
@@ -364,6 +374,22 @@ class DecisionIndex:
             self._settle_adjustments(db)
         self._history(out, session)
         self._receipts(out, cp)
+        if budget_id:
+            self._monthly(out, cp)
+
+    def _monthly(self, out, cp):
+        try:
+            stamp = _signature(out / token_totals.FILE), _signature(out / "costs.sqlite")
+            if self._totals_stamp == stamp:
+                return
+            with ExitStack() as stack:
+                costs = _costs(stack, cp, out)
+                if costs is not None:
+                    self._totals = token_totals.read(out, costs)
+                    self._totals_stamp = stamp
+        except (sqlite3.Error, ValueError, KeyError, TypeError, OSError, OverflowError):
+            # Keep the last good total. An auxiliary database cannot hide a position.
+            return
 
     def _settle_adjustments(self, db):
         # A cancellation ACK can arrive in a later batch with no model reply.

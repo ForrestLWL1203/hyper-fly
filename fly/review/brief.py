@@ -6,6 +6,7 @@ from decimal import localcontext
 import json
 
 from fly import diagnostics
+from fly.decision import history_scope
 from fly.decision.prompt import LEGACY_STYLE_HEADER, ROOT_PROMPT_HEADER
 from fly.strategies import STRATEGIES
 from fly.market.model import canonical, digest
@@ -306,6 +307,8 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
     # A switch retains the paper account and its sequence numbers. It cannot
     # let a fixed clock window or a restored review cut mix two traders.
     since = cp.get("runtime", {}).get("strategy_state", {}).get("since_ms", 0)
+    _, retained = history_scope.for_store(store, session)
+    since = max(since, retained)
     if since:
         start = max(start, since)
         check(start < end, "EMPTY_REVIEW_WINDOW")
