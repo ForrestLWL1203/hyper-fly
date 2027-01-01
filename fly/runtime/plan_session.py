@@ -14,6 +14,7 @@ from fly.model import MODEL_REQUEST_BYTES, check
 from fly.precision import decimal
 from fly.wake.plans import PlanClock
 from fly.wake.scheduler import idle_account
+from .preferences import WAVE_MODES
 from .wave_input import WaveInput
 
 
@@ -49,7 +50,7 @@ class PlanRun:
 
     def set_wave_mode(self, mode):
         """Opt in on the actor thread. Never retarget an outstanding draft or a hold."""
-        check(mode in ("OFF", "RECORD", "ASSIST"), "INVALID_WAVE_MODE")
+        check(mode in WAVE_MODES, "INVALID_WAVE_MODE")
         if group := self.clock.baseline:
             check(mode == ("ASSIST" if group in ("C", "D") else "OFF"), "BASELINE_LOCKED")
         self.clock.wave_mode = mode
@@ -255,7 +256,9 @@ class PlanRun:
         if actor.deferred and (actor.protection_only or actor.worker.busy or actor._warming(now)
                                or not actor._ready(now)):
             return
-        if before and before.plan and idle_account(state):
+        if before and before.plan:
+            # A held position skips the flat-account settings check. Pick up a
+            # wave edit on this natural request even if the watcher hasn't run.
             current = actor._sync_entry_settings()
         if request["management"] == "HORIZON":
             request["continuation_end"] = self.clock.continuation_end

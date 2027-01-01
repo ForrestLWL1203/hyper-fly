@@ -394,14 +394,14 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/api/account":
                 request = accounts.parse(load_json(body.decode("utf-8")))
             elif self.path == "/api/settings":
-                revision, profiles, general = settings.parse_patch(load_json(body.decode("utf-8")))
+                revision, profiles, general, wave_mode = settings.parse_patch(load_json(body.decode("utf-8")))
             else:
                 action, revision, params = _command(body)
         except (ValueError, RecursionError, TimeoutError):
             if self.path == "/api/account":
                 return self._send(400, {"error": "请检查账户设置和凭证格式"})
             if self.path == "/api/settings":
-                return self._send(400, {"error": "请检查风险上限和复盘条件"})
+                return self._send(400, {"error": "请检查风险上限、复盘条件和波浪辅助设置"})
             return self._send(400, {"ok": False, "error": "操作、风格、状态版本或确认信息无效"})
         if self.path == "/api/account":
             return self._account(request)
@@ -414,11 +414,13 @@ class _Handler(BaseHTTPRequestHandler):
                 engine = control.view(self.server.root)
                 if not engine["online"]:
                     return self._send(503, {"error": "交易服务离线，请稍后重试"})
+                if wave_mode is not None and engine.get("wave_settings") != 1:
+                    return self._send(409, {"error": "请先升级模拟引擎，再调整波浪辅助"})
                 if engine.get("profile_leverage") != 2 and any(
                     decimal(p["exposure_multiple"]) > 5 for p in profiles.values()
                 ):
                     return self._send(409, {"error": "请先升级模拟引擎，再提高最大名义敞口"})
-                result = settings.update(self.server.root, revision, profiles, general)
+                result = settings.update(self.server.root, revision, profiles, general, wave_mode)
                 for board in self.server.boards.values():
                     board.invalidate()
                 return self._send(200, result)
@@ -432,6 +434,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._send(409, {"error": "参数已在其他页面修改，请重新加载"})
                 if str(exc) == "EXPOSURE_EXCEEDS_CONTRACT":
                     return self._send(400, {"error": "最大名义敞口超过合约上限，请核对最新设置"})
+                if str(exc) == "WAVE_REQUIRES_PLAN_MODE":
+                    return self._send(400, {"error": "仅计划模式支持波浪辅助设置"})
                 return self._send(503, {"error": "配置暂不可用，请重新加载"})
             message = _text(str(exc))
             if type(exc) is not ValueError or not re.search("[\u4e00-\u9fff]", message):

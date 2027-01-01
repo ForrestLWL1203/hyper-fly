@@ -11,13 +11,13 @@ test("settings expose review preferences and risk ceilings without order-count c
   assert.deepEqual(common, {review:true, ask:false, mode:"hybrid", rounds:"5", hours:"12", min:"4"});
   assert.deepEqual(Object.keys(defaults).sort(), ["aggressive", "conservative"]);
   for (const profile of Object.values(defaults)) {
-    assert.deepEqual(Object.keys(profile).sort(), ["adds", "exposure", "first", "risk"]);
+    assert.deepEqual(Object.keys(profile).sort(), ["exposure", "first", "risk"]);
   }
   assert.deepEqual(settingsSnapshot({general:common, risk:defaults}), {general:common, risk:defaults});
 });
 
 test("edits preserve both styles and omit legacy switches from the saved preview", () => {
-  const legacy = {leverage:"25", allow_multiple_resting_orders:false, multiple:false, maxOrders:1, cleanup:false};
+  const legacy = {adds:5,leverage:"25", allow_multiple_resting_orders:false, multiple:false, maxOrders:1, cleanup:false};
   const snapshot = settingsSnapshot({
     general:{...common, ...legacy, review:false, ask:true},
     risk:{
@@ -56,11 +56,11 @@ test("settings accept revision zero without touching inventory or decision versi
 });
 
 test("settings parse only complete wire snapshots without adding preview defaults",()=>{
-  assert.deepEqual(saved,{revision:0,equity:"5000",risk:defaults,general:common,exposureLimits:{conservative:"40",aggressive:"40"}});
+  assert.deepEqual(saved,{revision:0,waveMode:"ASSIST",equity:"5000",risk:defaults,general:common,exposureLimits:{conservative:"40",aggressive:"40"}});
   for(const patch of [
     {revision:"0"},{equity:null},{equity:""},{equity:"NaN"},{equity:"0x100"},
     {risk:{aggressive:defaults.aggressive}},
-    {risk:{...defaults,aggressive:{...defaults.aggressive,adds:-1}}},
+    {waveMode:null},{waveMode:"BAD"},{waveMode:"__proto__"},{waveMode:["OFF"]},
     {general:{...example.general,ask:"false"}},{general:{...example.general,min:"4"}},
     {general:{...example.general,mode:"test"}},{general:{...example.general,hours:25}},
   ])assert.equal(parseSettings({...example,...patch}),null);
@@ -77,9 +77,8 @@ test("risk decimal validation uses exact bounds, including near-equal percentage
     {risk:"02"},{first:"-2"},{risk:"2e-4"},{exposure:""},{first:20},
   ])assert.ok(invalidRisk({...profile,...patch}));
   assert.equal(exposureLabel("0.6"),"0.60×");
-  assert.equal(exposureLabel("0.6",true),"0.66×");
-  assert.equal(exposureLabel("5",true),"5.50×");
-  assert.equal(exposureLabel("0.0035",true),"0.00385×");
+  assert.equal(exposureLabel("5"),"5.00×");
+  assert.equal(exposureLabel("0.0035"),"0.0035×");
   const padded={...saved,risk:{...saved.risk,aggressive:{...defaults.aggressive,risk:"2.00"}}};
   assert.equal(settingsChanges(saved,padded).labels.length,0);
   assert.throws(()=>settingsPatch(saved,padded),/没有可保存/);
@@ -146,7 +145,7 @@ test("only changed styles are submitted, without fixed add counts, prompts or ar
   assert.deepEqual(settingsPatch(saved,{...saved,general:{...common,review:false,cleanup:true}}),{
     revision:0,general:{...example.general,review:false}
   });
-  const both={general:{...common,ask:true},risk:{...riskEdit.risk,conservative:{...defaults.conservative,first:"10"}}};
+  const both={...saved,general:{...common,ask:true},risk:{...riskEdit.risk,conservative:{...defaults.conservative,first:"10"}}};
   const patch=settingsPatch(saved,both);
   assert.deepEqual(Object.keys(patch.risk),["conservative","aggressive"]);
   assert.deepEqual(patch.general,{...example.general,ask:true});
@@ -226,4 +225,40 @@ test("old engine conflicts do not claim the settings changed on another page",as
   await assert.rejects(sendSettings(status,saved,riskEdit),/已在其他页面更新/);
   request.mock.mockImplementationOnce(async()=>Response.json({error:"最大名义敞口超过合约上限，请核对最新设置"},{status:400}));
   await assert.rejects(sendSettings(status,saved,riskEdit),/合约上限/);
+});
+
+test("only plan accounts can edit wave evidence, separately from risk and review",()=>{
+  const {waveMode,...oldWire}=example;
+  const old=parseSettings(oldWire);
+  assert.ok(!("waveMode" in old));
+  assert.throws(()=>settingsPatch(old,{...old,waveMode:"ASSIST"}),/波浪辅助/);
+  assert.deepEqual(settingsPatch(old,{...old,risk:riskEdit.risk}),settingsPatch(saved,riskEdit));
+  const off=settingsSnapshot({...saved,waveMode:"OFF"});
+  assert.deepEqual(settingsChanges(saved,off).groups,{"通用设置":[{name:"波浪辅助",from:"开启",to:"关闭"}]});
+  assert.deepEqual(settingsPatch(saved,off),{revision:0,waveMode:"OFF"});
+  const record=parseSettings({...example,waveMode:"RECORD"});
+  assert.equal(settingsPatch(record,saved).waveMode,"ASSIST");
+  const draft={...record,risk:riskEdit.risk,general:{...record.general,review:false}};
+  assert.ok(!("waveMode" in settingsPatch(record,draft)));
+  assert.deepEqual(settingsPatch(saved,{...draft,waveMode:"OFF"}),{...settingsPatch(record,draft),waveMode:"OFF"});
+  assert.throws(()=>settingsPatch(saved,{...off,waveMode:"bad"}),/波浪辅助/);
+});
+
+test("wave toggle requires the acknowledged mode on the same settings revision",async t=>{
+  const off={...saved,waveMode:"OFF"};
+  const reply=t.mock.method(globalThis,"fetch",async()=>Response.json({...example,revision:1}));
+  await assert.rejects(sendSettings(status,saved,off),/核对/);
+  reply.mock.mockImplementation(async()=>Response.json({error:"请先升级模拟引擎，再调整波浪辅助"},{status:409}));
+  await assert.rejects(sendSettings(status,saved,off),/升级模拟引擎/);
+  reply.mock.mockImplementation(async()=>Response.json({...example,revision:1,waveMode:"OFF"}));
+  assert.equal((await sendSettings(status,saved,off)).waveMode,"OFF");
+});
+
+test("plan loss ceiling remains an editable style limit, not an order budget",()=>{
+  const aggressive={...saved.risk.aggressive,risk:"5"};
+  const draft={...saved,risk:{...saved.risk,aggressive}};
+  assert.deepEqual(settingsChanges(saved,draft).groups["激进派风险上限"],[
+    {name:"计划亏损上限",from:"2%",to:"5%"}
+  ]);
+  assert.deepEqual(settingsPatch(saved,draft),{revision:0,risk:{aggressive}});
 });

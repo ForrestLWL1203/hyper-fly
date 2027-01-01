@@ -28,6 +28,7 @@ from fly.precision import CONTEXT, positive
 from fly.replay import load_json
 from fly.store import Store, _COMPACT_ID
 from .accounting import verify_receipts
+from .preferences import WAVE_MODES
 from .session import LiveSession
 from . import status
 from .settings import SessionSettings
@@ -54,7 +55,7 @@ def _args(argv):
     cli.add_argument("--resume", action="store_true", help="recover this live paper ledger in place")
     cli.add_argument("--plan-mode", action="store_true",
                      help="use proposal.1 for a new strategy ledger (use fly.runtime.mode to migrate)")
-    cli.add_argument("--wave-mode", choices=("OFF", "RECORD", "ASSIST"),
+    cli.add_argument("--wave-mode", choices=WAVE_MODES,
                      help="optional BTC wave evidence in plan mode (default OFF or resume saved mode)")
     run = cli.add_mutually_exclusive_group(required=True)
     run.add_argument("--duration", type=int, help="collection time in whole seconds")

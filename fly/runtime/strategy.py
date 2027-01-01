@@ -41,8 +41,9 @@ def _checkpoint(cp, event, batch):
     rt.pop("handoff", None)
     rt.pop("paused_since", None)
     if "plan_clock" in rt:
-        # A completed strategy's evidence and close notice cannot authorize another style.
-        rt["plan_clock"] = {}
+        # Only the shared evidence mode survives. No old questions or trade receipts.
+        clock = rt["plan_clock"]
+        rt["plan_clock"] = {"wave_mode": clock["wave_mode"]} if "wave_mode" in clock else {}
     # The last acknowledged batch is the one immediately *before* the
     # StrategyChanged event. Its notice persists until a fresh decision
     # acknowledges it, even across a crash or an unanswered prompt.

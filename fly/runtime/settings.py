@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from fly import diagnostics
@@ -43,9 +43,9 @@ class SessionSettings:
             try:
                 self._file_stamp = self._stamp()
                 saved = read_preferences(self.out)
-                actor.set_risk_profiles(saved.profiles)
+                self._apply_engine_preferences(saved)
                 if self.error and not saved.review:
-                    saved = Preferences(saved.revision, saved.profiles, ReviewOptions(enabled=False))
+                    saved = replace(saved, review=ReviewOptions(enabled=False))
                 self._options = saved.effective(self._base)
                 self._saved = saved
             except (ValueError, OSError, RecursionError, TypeError) as exc:
@@ -53,6 +53,18 @@ class SessionSettings:
                 diagnostics.failure("SETTINGS_REJECTED", exc)
                 self._options = Preferences(review=ReviewOptions(enabled=False)).effective(self._base)
         self.reviewer = self._reviewer(self._options.review)
+
+    def _apply_engine_preferences(self, saved):
+        self.actor.set_risk_profiles(saved.profiles)
+        run = getattr(self.actor, "plan_run", None)
+        if not self.controlled or not run or run.clock.baseline or saved.wave_mode is None:
+            return
+        if self.actor.model == "mock" and not getattr(self.actor, "supervised_model", False):
+            return
+        # The actor owns this projection. Only future captures use the new
+        # mode. A draft, its supplement and an admitted plan keep their packets.
+        if run.clock.wave_mode != saved.wave_mode:
+            run.set_wave_mode(saved.wave_mode)
 
     def _stamp(self):
         try:
@@ -99,7 +111,7 @@ class SessionSettings:
         if saved == self._saved:
             # Replacement between stat and read can expose the same revision twice.
             if self.error:
-                self.actor.set_risk_profiles(saved.profiles)
+                self._apply_engine_preferences(saved)
             self._file_stamp = stamp
             self.error = None
             return
@@ -107,7 +119,7 @@ class SessionSettings:
         options = saved.effective(self._base)
         changed = options.review != self._options.review or options.review_epoch != self.review_epoch
         reviewer = self._reviewer(options.review) if changed else self.reviewer
-        self.actor.set_risk_profiles(saved.profiles)
+        self._apply_engine_preferences(saved)
         self._publish(options, changed, reviewer)
         self._saved = saved
         self._file_stamp = stamp

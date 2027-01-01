@@ -5,9 +5,11 @@ import {strategyName} from "./data.js";
 // Reset values and form units match the two paper presets. Live reads never
 // substitute these defaults for a missing or invalid response.
 export const defaults={
-  conservative:{first:"20",exposure:"0.6",risk:"0.5",adds:2},
-  aggressive:{first:"100",exposure:"5",risk:"2",adds:5}
+  conservative:{first:"20",exposure:"0.6",risk:"0.5"},
+  aggressive:{first:"100",exposure:"5",risk:"2"}
 };
+const waveLabels={OFF:"关闭",RECORD:"仅记录",ASSIST:"开启"};
+const validWave=value=>typeof value==="string"&&Object.hasOwn(waveLabels,value);
 const btcExposureFallback="40";
 export const common={review:true,ask:false,mode:"hybrid",rounds:"5",hours:"12",min:"4"};
 export const names=Object.fromEntries(strategies.map(id=>[id,strategyName(id)]));
@@ -16,15 +18,16 @@ export const money=n=>"$"+Number(n).toLocaleString("en-US",{maximumFractionDigit
 
 // The editing model contains only visible fields. Keep percentages and
 // multiples as decimal strings all the way to the server.
-export function settingsSnapshot({risk,general}){
+export function settingsSnapshot({risk,general,waveMode}){
   const {review,ask,mode,rounds,hours,min}=general;
   const profile=style=>{
-    const {first,exposure,risk:loss,adds}=risk[style];
-    return {first,exposure,risk:loss,adds};
+    const {first,exposure,risk:loss}=risk[style];
+    return {first,exposure,risk:loss};
   };
   return {
     risk:{conservative:profile("conservative"),aggressive:profile("aggressive")},
-    general:{review,ask,mode,rounds:String(rounds),hours:String(hours),min:String(min)}
+    general:{review,ask,mode,rounds:String(rounds),hours:String(hours),min:String(min)},
+    ...(waveMode===undefined?{}:{waveMode})
   };
 }
 const positiveInt=n=>/^[1-9]\d*$/.test(n)&&Number.isSafeInteger(Number(n));
@@ -35,11 +38,9 @@ function units(raw){
   const [whole,fraction=""]=raw.split(".");
   return BigInt(whole+fraction.padEnd(24,"0"));
 }
-export function exposureLabel(value,hard=false){
-  // 110% may require one more significant digit than the submitted limit.
-  const fixed=String(units(value)*(hard?11n:10n)).padStart(26,"0");
-  const decimals=fixed.slice(-25).replace(/0+$/,"").padEnd(2,"0");
-  return fixed.slice(0,-25)+"."+decimals+"×";
+export function exposureLabel(value){
+  const [whole,fraction=""]=value.split(".");
+  return whole+"."+fraction.replace(/0+$/,"").padEnd(2,"0")+"×";
 }
 function invalidProfile({first,exposure,risk}){
   if(![first,exposure,risk].every(positiveDecimal))return "各项上限都需要填写大于零的数值。";
@@ -70,7 +71,7 @@ export function changeMode(v,mode){
 export function parseSettings(raw){
   const g=raw?.general;
   if(!Number.isSafeInteger(raw?.revision)||raw.revision<0||
-    !decimal(raw.equity)||!g||
+    !decimal(raw.equity)||!g||(raw.waveMode!==undefined&&!validWave(raw.waveMode))||
     ![g.hours,g.rounds,g.min].every(Number.isSafeInteger)||invalidReview(g))return null;
   // A reduced contract limit must not hide saved settings or block edits
   // to unrelated sections. Legacy servers used a per-profile limit or
@@ -78,7 +79,7 @@ export function parseSettings(raw){
   const exposureLimits={};
   for(const id of strategies){
     const profile=raw.risk?.[id];
-    if(!Number.isSafeInteger(profile?.adds)||profile.adds<0||invalidProfile(profile))return null;
+    if(!profile||invalidProfile(profile))return null;
     const limit=raw.maxLeverage===undefined?profile.leverage??"5":raw.maxLeverage;
     if(typeof limit!=="string"||!positiveInt(limit))return null;
     exposureLimits[id]=limit;
@@ -88,7 +89,7 @@ export function parseSettings(raw){
 
 const riskKeys=["first","exposure","risk"];
 const fields={
-  first:["首仓上限","%"],exposure:["最大名义敞口","×"],risk:["回合计划亏损上限","%"],
+  first:["首仓上限","%"],exposure:["最大名义敞口","×"],risk:["计划亏损上限","%"],
   review:["自动复盘"],ask:["AI 预判复盘"],mode:["复盘模式"],rounds:["已平仓回合数"," 个"],
   hours:["观察时长"," 小时"],min:["最短间隔"," 小时"]
 };
@@ -107,15 +108,22 @@ export function settingsChanges(saved,draft){
     groups[names[id]+"风险上限"]=keys.map(k=>changeRow(k,before,after));
   }
   const changed=Object.keys(common).filter(k=>saved.general[k]!==draft.general[k]);
-  if(changed.length)groups["通用设置"]=changed.map(k=>changeRow(k,saved.general,draft.general));
-  return {risks,changed,groups,labels:Object.keys(groups)};
+  const waveChanged=saved.waveMode!==draft.waveMode;
+  const shared=changed.map(k=>changeRow(k,saved.general,draft.general));
+  if(waveChanged)shared.unshift({name:"波浪辅助",from:waveLabels[saved.waveMode],to:waveLabels[draft.waveMode]});
+  if(shared.length)groups["通用设置"]=shared;
+  return {risks,changed,waveChanged,groups,labels:Object.keys(groups)};
 }
 export function settingsPatch(saved,draft){
   const error=invalidReview(draft.general)||strategies.map(id=>invalidProfile(draft.risk[id])).find(Boolean);
   if(error)throw new Error(error);
-  const {risks,changed,labels}=settingsChanges(saved,draft);
+  const {risks,changed,waveChanged,labels}=settingsChanges(saved,draft);
   if(!labels.length)throw new Error("没有可保存的更改。");
   const patch={revision:saved.revision};
+  if(waveChanged){
+    if(!validWave(saved.waveMode)||!validWave(draft.waveMode))throw new Error("请刷新页面核对波浪辅助设置。");
+    patch.waveMode=draft.waveMode;
+  }
   if(risks.length)patch.risk=Object.fromEntries(risks.map(id=>{
     const issue=invalidRisk(draft.risk[id],saved.exposureLimits?.[id]);
     if(issue)throw new Error(names[id]+" · "+issue);
@@ -147,6 +155,8 @@ export async function sendSettings(status,saved,draft,signal){
   });
   if(response.status===409){
     const conflict=await response.json().catch(()=>null);
+    if(conflict?.error==="请先升级模拟引擎，再调整波浪辅助")
+      throw new Error("请先升级模拟引擎，再调整波浪辅助。");
     if(conflict?.error==="请先升级模拟引擎，再提高最大名义敞口")
       throw new Error("请先升级模拟引擎，再提高最大名义敞口。");
     throw new Error("设置已在其他页面更新，请核对最新设置。");

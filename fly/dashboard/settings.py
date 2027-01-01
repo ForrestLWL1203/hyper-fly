@@ -1,5 +1,6 @@
 """Small parameter DTOs. No history, order index, model response or prompt in JSON."""
 
+from contextlib import nullcontext
 from decimal import localcontext
 
 from fly.decision.context import Texts
@@ -7,7 +8,7 @@ from fly.model import check, integer, keys
 from fly.precision import CONTEXT, decimal, positive
 from fly.runtime.compact_state import is_compact, references
 from fly.runtime.options import Options, ReviewOptions, read_options
-from fly.runtime.preferences import read_preferences, save_preferences
+from fly.runtime.preferences import WAVE_MODES, read_preferences, save_preferences
 from fly.runtime.risk_settings import risk_preset
 from fly.store import _unpack
 from fly.strategies import STRATEGIES, payload
@@ -26,8 +27,11 @@ def _input(raw, divisor=1):
 
 
 def parse_patch(data):
-    keys(data, "revision", "general risk")
+    keys(data, "revision", "general risk waveMode")
     revision = integer(data["revision"])
+    wave_mode = data.get("waveMode")
+    if "waveMode" in data:
+        check(wave_mode in WAVE_MODES, "INVALID_WAVE_MODE")
     general = None
     if "general" in data:
         v = data["general"]
@@ -51,8 +55,8 @@ def parse_patch(data):
                 )
                 risk_preset(name, profile)
                 profiles[name] = profile
-    check(profiles or general is not None, "EMPTY_SETTINGS")
-    return revision, profiles, general
+    check(profiles or general is not None or wave_mode is not None, "EMPTY_SETTINGS")
+    return revision, profiles, general, wave_mode
 
 
 def _risk(style, profiles, initial):
@@ -98,9 +102,14 @@ def _contract_limit(reader=None):
 def parameters(out, saved=None):
     saved = saved or read_preferences(out)
     equity, initial, legacy = "5000", None, Options("")
+    wave_mode = None
     if _has_account(out):
         with _read(out) as reader:
             limit = _contract_limit(reader)
+            cp = reader.checkpoint()
+            if "plan_clock" in cp["runtime"]:
+                wave_mode = saved.wave_mode or cp["runtime"]["plan_clock"].get("wave_mode", "OFF")
+                check(wave_mode in WAVE_MODES, "INVALID_WAVE_MODE")
             # Both singleton rows and the first Init use existing PK / unique indexes.
             account, mark = reader.db.execute(
                 "SELECT a.payload,m.mark FROM account a,market_state m WHERE a.id=1 AND m.id=1"
@@ -113,11 +122,11 @@ def parameters(out, saved=None):
                 check(first, "MISSING_INIT")
                 initial = _unpack(first[0]).payload
             if not saved.review and (out / "settings.json").exists():
-                legacy = read_options(out, reader.checkpoint()["recorder"]["session"])
+                legacy = read_options(out, cp["recorder"]["session"])
     else:
         limit = _contract_limit()
     review = saved.effective(legacy).review
-    return dict(
+    result = dict(
         revision=saved.revision,
         equity=equity,
         maxLeverage=str(limit),
@@ -127,23 +136,27 @@ def parameters(out, saved=None):
             rounds=review.rounds, hours=review.hours, min=review.min_hours,
         ),
     )
+    if wave_mode is not None:
+        result["waveMode"] = wave_mode
+    return result
 
 
-def update(out, revision, profiles, general):
+def update(out, revision, profiles, general, wave_mode=None):
     with localcontext(CONTEXT):
         # Only validate edited styles. Existing targets can exceed a newly
         # reduced contract limit, and must remain readable and editable.
-        if profiles:
-            if _has_account(out):
-                with _read(out) as reader:
+        if profiles or wave_mode is not None:
+            with (_read(out) if _has_account(out) else nullcontext()) as reader:
+                if wave_mode is not None:
+                    check(reader is not None and "plan_clock" in reader.checkpoint()["runtime"],
+                          "WAVE_REQUIRES_PLAN_MODE")
+                if profiles:
                     limit = _contract_limit(reader)
-            else:
-                limit = _contract_limit()
-            check(
-                all(decimal(p["exposure_multiple"]) <= limit for p in profiles.values()),
-                "EXPOSURE_EXCEEDS_CONTRACT",
-            )
-        saved = save_preferences(out, revision, profiles=profiles, review=general)
+                    check(
+                        all(decimal(p["exposure_multiple"]) <= limit for p in profiles.values()),
+                        "EXPOSURE_EXCEEDS_CONTRACT",
+                    )
+        saved = save_preferences(out, revision, profiles=profiles, review=general, wave_mode=wave_mode)
         return parameters(out, saved)
 
 

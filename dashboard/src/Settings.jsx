@@ -1,5 +1,5 @@
 import React,{useEffect,useMemo,useRef,useState} from "react";
-import {FiAlertCircle,FiChevronRight,FiDownload,FiEdit,FiRotateCcw,FiSliders} from "react-icons/fi";
+import {FiAlertCircle,FiDownload,FiEdit,FiRotateCcw,FiSliders} from "react-icons/fi";
 import {Dialog,Empty,Info} from "./shared";
 import {preview,useResource} from "./useBoard";
 import {
@@ -29,43 +29,44 @@ function Prompt({styleId,select,download}){
   </section>
 }
 const cols=[
-  ["首仓上限","首笔名义金额占回合起始权益的比例，包含入场挂单预占。"],
-  ["最大名义敞口","以当前权益为基数。被动超出后禁止继续加仓。"],
-  ["回合计划亏损上限","程序按回合起始权益计算，首仓和加仓共用，含费用和压力滑点。AI 决定止损价，实际亏损仍可能超出计划。"],
-  ["逆势加仓","每回合逆势加仓的次数上限。同一笔委托分次成交只计一次，不限制止盈档数。"],
-  ["强制减仓线","敞口因行情变化超过主动上限的 110% 时，程序强制减仓。"]
+  ["首仓上限","首笔委托占回合起始权益的比例，包含尚未成交的部分。"],
+  ["最大名义敞口","持仓与增仓挂单的名义金额合计，以当前权益为基数。"],
+  ["计划亏损上限","按回合起始权益计算。程序合计首仓和计划内加仓在止损时的压力损失，含费用和预估滑点。实际损失可能超出预估。"]
 ];
 function Risks({styleId,limits,edit,equity,disabled}){
-  const {first,exposure,risk,adds}=limits;
+  const {first,exposure,risk}=limits;
   const values=[
     [first+"%",money(equity*first/100)],[exposureLabel(exposure),money(equity*exposure)],
-    [risk+"%",money(equity*risk/100)],[adds+" 次"],[exposureLabel(exposure,true)]
+    [risk+"%",money(equity*risk/100)]
   ];
   return <section className="risk-block">
-    <div className="section-head"><h2>风险上限</h2><span className="section-note">按权益 {money(equity)} 试算</span>
-      <span className="push section-note">BTC 永续 · 全仓</span>
+    <div className="section-head"><h2>{names[styleId]}风险上限</h2><span className="section-note">按权益 {money(equity)} 试算</span>
+      <button className="link push" disabled={disabled} onClick={()=>edit(styleId)} aria-label={"调整"+names[styleId]+"风险上限"}><FiEdit/>调整</button>
     </div>
-    <div className="risk-table">
-      <div className="risk-head risk-line"><span>交易风格</span>{cols.map(([title,hint])=><span key={title}>{title}<Info text={hint}/></span>)}<span>操作</span></div>
-      <div className="risk-line risk-item">
-        <strong>{names[styleId]}</strong>
-        {values.map(([main,extra],i)=><span className="risk-value" key={cols[i][0]}>
-          <b>{main}</b>{extra&&<small>{extra}</small>}
-        </span>)}
-        <button className="link" disabled={disabled} onClick={()=>edit(styleId)} aria-label={"调整"+names[styleId]+"风险上限"}><FiEdit/>调整</button>
-      </div>
-    </div>
+    <dl className="risk-limits">
+      {cols.map(([title,hint],i)=><div key={title}>
+        <dt>{title}<Info text={hint}/></dt>
+        <dd><b>{values[i][0]}</b><small>{values[i][1]}</small></dd>
+      </div>)}
+    </dl>
   </section>
 }
-function General({v,patch,open,disabled}){
+function General({v,patch,open,disabled,waveMode,onWave}){
   const mode=v.mode==="fixed"?"每 "+v.hours+" 小时":"混合模式 · "+v.rounds+" 个已平回合 · 观察 "+v.hours+" 小时 · 最短间隔 "+v.min+" 小时";
+  const assist=waveMode==="ASSIST";
   return <section>
-    <div className="section-head"><h2>通用设置</h2><span className="section-note">两种风格共用</span>
-      <button className="link push" onClick={()=>open("rules")}>查看运行规则<FiChevronRight/></button></div>
+    <div className="section-head"><h2>通用设置</h2><span className="section-note">两种风格共用</span></div>
+    {waveMode!==undefined&&<div className="common-row">
+      <label>波浪辅助<Switch label="波浪辅助" disabled={disabled} on={assist} toggle={onWave}/></label>
+      <span className="explain">{assist?"在已有决策中提供波浪结构供 AI 参考，不单独唤醒 AI。":
+        waveMode==="RECORD"?"仅记录波浪结构，AI 决策不使用。":"AI 决策不使用波浪结构。"}</span>
+    </div>}
     <div className="common-row">
-      <label><span>自动复盘</span><Switch label="自动复盘" disabled={disabled} on={v.review} toggle={()=>patch({review:!v.review})}/></label>
-      <span className="explain">{mode}{v.ask?" · AI 先判断是否需要复盘":""}</span>
-      <button className="link" disabled={disabled} onClick={()=>open("review")}><FiSliders/>复盘条件</button>
+      <label>自动复盘<Switch label="自动复盘" disabled={disabled} on={v.review} toggle={()=>patch({review:!v.review})}/></label>
+      {v.review&&<>
+        <span className="explain">{mode}{v.ask?" · AI 先判断是否需要复盘":""}</span>
+        <button className="link" disabled={disabled} onClick={()=>open("review")}><FiSliders/>复盘条件</button>
+      </>}
     </div>
   </section>
 }
@@ -80,15 +81,15 @@ function RiskEdit({styleId,values,close,apply,equity,exposureLimit}){
   const hint=(key,basis)=>/^\d+(?:\.\d+)?$/.test(draft[key])&&draft[key].length<=24?
     basis+" · "+money(equity*draft[key]/(key==="exposure"?1:100)):basis;
   return <Dialog title={names[styleId]+" · 风险上限"} close={close} footer={<>
-    <button className="quiet" onClick={()=>set({...defaults[styleId],adds:values.adds})}><FiRotateCcw/>恢复预设</button>
+    <button className="quiet" onClick={()=>set(defaults[styleId])}><FiRotateCcw/>恢复预设</button>
     <button className="subtle push" onClick={close}>取消</button>
     <button className="primary" disabled={!!issue} onClick={()=>apply(draft)}>完成</button>
   </>}>
-    <p className="muted">按权益 {money(equity)} 试算。首仓和加仓共用回合预算，AI 决定仓位和止损价。</p>
+    <p className="muted">AI 按交易计划选择仓位和止损价。程序校验首仓与全部加仓的合计风险。</p>
     <Field label="首仓上限" value={draft.first} unit="%" onChange={update("first")} note={hint("first","回合起始权益")}/>
     <Field label="最大名义敞口" value={draft.exposure} unit="×" onChange={update("exposure")} note={hint("exposure","当前权益")}/>
-    <Field label="回合计划亏损上限" value={draft.risk} unit="%" onChange={update("risk")} note={hint("risk","回合起始权益")}/>
-    {issue?<p role="alert" className="negative">{issue}</p>:<p className="fine">逆势加仓最多 {draft.adds} 次，敞口被动超过 {exposureLabel(draft.exposure,true)} 时程序强制减仓。实际成交可能有滑点，亏损可能超过计划。</p>}
+    <Field label="计划亏损上限" value={draft.risk} unit="%" onChange={update("risk")} note={hint("risk","回合起始权益")}/>
+    {issue?<p role="alert" className="negative">{issue}</p>:<p className="fine">计划亏损上限用于下单前试算。跳价或滑点可能使实际亏损超出上限。</p>}
   </Dialog>
 }
 function ReviewEdit({values,close,apply}){
@@ -113,22 +114,6 @@ function ReviewEdit({values,close,apply}){
     {!v.review&&<p className="fine">自动复盘当前关闭。可先保存条件，开启后使用。</p>}
   </Dialog>
 }
-function Rules({close}){
-  return <Dialog title="运行规则" close={close} footer={<button className="subtle push" onClick={close}>关闭</button>}>
-    <div className="rule-list">{[
-      ["决策唤醒","空仓无挂单时预约 15 至 60 分钟。首次满足指定价格或完整的触价顺序可提前复核，若仍等待，15 分钟内不再因价格唤醒。持仓或有挂单时每 3 至 15 分钟复核。重要日历、成交或挂单错失可提前唤醒。"],
-      ["首仓成交","首个成交的开仓档位达到 90% 就撤余，不再补单。否则从首笔成交起等 30 秒，撤妥后按实际差额尝试一次市价补单。原挂单更早到期则按原约定处理。成交结果确认后立即请求 AI 复核。"],
-      ["经济日历","CPI、非农、利率决议和美联储主席发布会提前 4 小时提示，最后 15 分钟升级。公布后观察 30 分钟，发布会观察 60 分钟。解除提示后由 AI 重新判断。"],
-      ["仓位止损","AI 在开仓前设定一个止损价，首笔成交时立即生效。程序按实际余仓保护。标记价触发止损时，程序尝试市价平掉全部余仓。"],
-      ["分档止盈与市价退出","AI 可分档挂单止盈，未成交量合计不超过持仓量。即使止盈已挂满，无论盈亏，AI 仍可市价减仓或全平，无需先撤止损。"],
-      ["杠杆与敞口","AI 开仓时在合约允许范围内选择杠杆，程序按实际倍数计算保证金。增仓挂单合并计算风险。敞口超过上限后禁止继续增仓，超过强制减仓线时由程序减仓。"],
-      ["强平后恢复","仓位、委托与回执全部结清后至少等待 30 分钟，再根据盘口恢复情况决定是否允许开仓。"],
-      ["数据维护","系统自动清理超过 72 小时且无需回放的行情，压缩归档超过 30 天且已核对的已平交易和决策。当前持仓、挂单和累计统计始终保留。"]
-    ].map(([name,text])=><div key={name}><h3>{name}</h3><p>{text}</p></div>)}</div>
-  </Dialog>
-}
-
-
 function Warning({children,action,label="重试"}){
   return <div className="warning" role="alert"><FiAlertCircle/>{children}
     {action&&<button className="link" onClick={action}>{label}</button>}</div>
@@ -144,8 +129,9 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
   const [sending,send]=useState(false);
   const [destination,navigate]=useState("");
   const pending=useRef(false);
-  const {risks,changed,groups,labels}=settingsChanges(saved,draft);
-  const dirty=labels.length>0;
+  const {risks,changed,waveChanged,groups,labels}=settingsChanges(saved,draft);
+  const changes=labels.reduce((n,label)=>n+groups[label].length,0);
+  const dirty=changes>0;
   const conflict=!demo&&saved.revision!==data.revision;
   const blocked=locked||sending||readOnly||conflict;
   const close=()=>{open("");navigate("")};
@@ -197,7 +183,7 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
   }
   return <div className="set-content">
     <div className="set-title"><h1>参数设置</h1>
-      <span className="push section-note">{dirty?"有 "+labels.length+" 项更改未保存":demo?"设计预览 · 仅本页有效":readOnly?"只读":""}</span>
+      <span className="push section-note">{dirty?"有 "+changes+" 项更改未保存":demo?"设计预览 · 仅本页有效":readOnly?"只读":""}</span>
       {dirty&&<button className="quiet" disabled={sending} onClick={()=>open("discard")}>放弃更改</button>}
       <button className="primary" disabled={!dirty||blocked} onClick={()=>open("save")}>{sending?"保存中…":"保存设置"}</button>
     </div>
@@ -206,9 +192,9 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
     </Warning>:failure&&<Warning>{failure}</Warning>}
     <Prompt styleId={tab} select={select} download={download}/>
     <Risks styleId={tab} limits={draft.risk[tab]} edit={open} equity={data.equity} disabled={blocked}/>
-    <General v={draft.general} patch={general} open={open} disabled={blocked}/>
+    <General v={draft.general} patch={general} open={open} disabled={blocked} waveMode={draft.waveMode}
+      onWave={()=>patch({waveMode:draft.waveMode==="ASSIST"?(saved.waveMode==="RECORD"?"RECORD":"OFF"):"ASSIST"})}/>
     {modal==="review"&&<ReviewEdit values={draft.general} close={close} apply={general}/>}
-    {modal==="rules"&&<Rules close={close}/>}
     {all.includes(modal)&&<RiskEdit styleId={modal} values={draft.risk[modal]} close={close}
       equity={data.equity} exposureLimit={data.exposureLimits[modal]} apply={v=>patch({risk:{...draft.risk,[modal]:v}})}/>}
     {modal==="discard"&&<Dialog small title="放弃未保存的更改？" close={close} footer={<>
@@ -226,6 +212,7 @@ export function SettingsForm({data,active,download,demo=false,readOnly=false,loc
         </div>)}
       </div>)}
       {risks.length>0&&<p>风控设置在对应风格的新回合生效。保存不会切换风格或平仓。</p>}
+      {waveChanged&&<p>波浪辅助从后续决策生效，已授权的交易计划保持不变。</p>}
       {changed.length>0&&<p>复盘设置从下一轮检查开始生效。</p>}
       {changed.includes("review")&&<p className="caution">{draft.general.review?"自动复盘可能产生额外的模型调用费用。":"关闭后保留已生效的准则，未生效的复盘建议将被清除。"}</p>}
       {demo&&<p className="fine">仅演示保存流程，刷新页面后还原样例。</p>}

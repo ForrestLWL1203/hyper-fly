@@ -1,5 +1,6 @@
 """Settings HTTP contract, cold reads and portable style downloads on a paper ledger."""
 
+from contextlib import closing
 from decimal import Decimal
 import json
 import sqlite3
@@ -37,6 +38,89 @@ class DashboardParameters(TestCase):
 
     def save(self, revision, **fields):
         return self.request(dict(revision=revision, **fields), path=SETTINGS)
+
+    def test_wave_mode_uses_checkpoint_until_saved_and_never_writes_the_ledger(self):
+        self.state.update(wave_settings=1)
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(db, deployed.IdleWorker(), start_ms=T, payload=payload(FAST),
+                                plan_mode=True, wave_mode="ASSIST")
+            actor.control("stop", T)
+            actor.close(T)
+            batch, before = db.last_batch, db.decision_checkpoint()
+            page = self.request(path=SETTINGS)
+            self.assertEqual(page, dict(revision=0, equity="5000", maxLeverage="40", risk=DEFAULTS,
+                                        general=GENERAL, waveMode="ASSIST"))
+            saved = self.save(0, waveMode="OFF")
+            self.assertEqual(saved, dict(page, revision=1, waveMode="OFF"))
+            self.assertEqual(self.save(1, waveMode="OFF"), saved)
+            self.assertEqual(self.request(path=SETTINGS), saved)
+            self.assertEqual(self.request(path=STATUS)["versions"], {"settings": 1})
+            self.request(dict(revision=0, waveMode="ASSIST"), path=SETTINGS, expected=409)
+            self.assertEqual(read_preferences(self.root).wave_mode, "OFF")
+
+            update = dict(GENERAL, review=False)
+            combined = self.save(1, waveMode="RECORD", risk={FAST: LIMIT}, general=update)
+            self.assertEqual(combined, dict(page, revision=2, waveMode="RECORD", general=update,
+                                            risk=DEFAULTS | {FAST: dict(LIMIT, adds=5)}))
+            self.assertEqual(self.save(2, general=GENERAL), dict(combined, revision=3, general=GENERAL))
+            self.assertEqual(self.save(3, waveMode="ASSIST")["revision"], 4)
+            self.assertEqual(read_preferences(self.root).wave_mode, "ASSIST")
+            self.assertEqual((db.last_batch, db.decision_checkpoint()), (batch, before))
+            self.ctl.submit.assert_not_called()
+
+    def test_wave_mode_defaults_off_and_rejects_invalid_patches_atomically(self):
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(db, deployed.IdleWorker(), start_ms=T, payload=payload(FAST), plan_mode=True)
+            actor.control("stop", T)
+            actor.close(T)
+        with patch.object(_Read, "inventory", side_effect=AssertionError("inventory rebuild")):
+            self.assertEqual(self.request(path=SETTINGS)["waveMode"], "OFF")
+        for value in (None, False, 1, "", "assist", "TRADE", ["ASSIST"], {"mode": "RECORD"}):
+            with self.subTest(value=value):
+                body = dict(revision=0, risk={FAST: LIMIT}, general=GENERAL, waveMode=value)
+                self.request(body, path=SETTINGS, expected=400)
+        self.ctl.view.assert_not_called()
+        self.assertFalse(preference_path(self.root).exists())
+
+    def test_wave_mode_unavailable_before_plan_initialization_and_on_legacy_accounts(self):
+        self.state.update(wave_settings=1)
+        for legacy in (False, True):
+            if legacy:
+                deployed._initialize(self.root, FAST)
+            self.assertNotIn("waveMode", self.request(path=SETTINGS))
+            body = dict(revision=0, waveMode="ASSIST", risk={FAST: LIMIT})
+            error = self.request(body, path=SETTINGS, expected=400)
+            self.assertIn("计划模式", error["error"])
+            self.assertFalse(preference_path(self.root).exists())
+
+    def test_wave_settings_wait_for_engine_upgrade_without_blocking_legacy_saves(self):
+        with Store(self.root / "paper.sqlite", compact=True) as db:
+            actor = LiveSession(db, deployed.IdleWorker(), start_ms=T, payload=payload(FAST), plan_mode=True)
+            actor.control("stop", T)
+            actor.close(T)
+        self.save(0, risk={FAST: LIMIT})
+        before = preference_path(self.root).read_bytes()
+        self.assertNotIn("wave_mode", json.loads(before))
+        for capability in ({}, {"wave_settings": None}):
+            self.state.update(capability)
+            body = dict(revision=1, waveMode="ASSIST", general=GENERAL)
+            err = self.request(body, path=SETTINGS, expected=409)
+            self.assertEqual(err["error"], "请先升级模拟引擎，再调整波浪辅助")
+            self.assertEqual(preference_path(self.root).read_bytes(), before)
+        self.ctl.view.side_effect = control.view
+        path, _ = control._paths(self.root)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("""CREATE TABLE control(
+                id INTEGER PRIMARY KEY, mode TEXT, revision INTEGER, pending TEXT, error TEXT,
+                strategy TEXT, model TEXT, target TEXT, origin TEXT, manual TEXT, model_ref TEXT,
+                profile_leverage INTEGER)""")
+            db.execute("INSERT INTO control (id,mode,revision,strategy) VALUES (1,'STOPPED',7,?)", (FAST,))
+            db.commit()
+        with control.owner(self.root, mode="STOPPED", strategy=FAST, model="本地模拟"):
+            state = control.view(self.root)
+            self.assertEqual((state["wave_settings"], state["revision"]), (1, 8))
+            self.assertNotIn("wave_settings", self.request(path=STATUS)["control"])
+            self.assertEqual(self.save(1, waveMode="ASSIST")["waveMode"], "ASSIST")
 
     def test_stopped_before_first_start_saves_only_requested_sections(self):
         self.ctl.view.side_effect = control.view

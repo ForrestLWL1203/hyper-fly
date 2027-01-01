@@ -19,12 +19,20 @@ from .options import RetentionOptions, ReviewOptions, read_private_json
 from .risk_settings import risk_preset
 
 
+WAVE_MODES = ("OFF", "RECORD", "ASSIST")
+
+
 @dataclass(frozen=True)
 class Preferences:
     revision: int = 0
     profiles: dict = field(default_factory=dict)
     review: ReviewOptions | None = None
     epoch: str | None = None
+    # Unspecified keeps a ledger's explicit mode, including after an upgrade.
+    wave_mode: str | None = None
+
+    def __post_init__(self):
+        check(self.wave_mode is None or self.wave_mode in WAVE_MODES, "INVALID_WAVE_MODE")
 
     def effective(self, legacy):
         # Existing explicit review preferences take precedence over the default.
@@ -51,7 +59,7 @@ def read_preferences(root):
     row = read_private_json(preference_path(root))
     if row is None:
         return Preferences()
-    keys(row, "revision profiles review epoch")
+    keys(row, "revision profiles review epoch", "wave_mode")
     keys(row["profiles"], "", " ".join(STRATEGIES))
     for style, values in row["profiles"].items():
         risk_preset(style, values)
@@ -67,11 +75,14 @@ def read_preferences(root):
         )
     else:
         check(epoch is None, "INVALID_REVIEW_EPOCH")
-    return Preferences(integer(row["revision"], minimum=1), row["profiles"], review, epoch)
+    return Preferences(integer(row["revision"], minimum=1), row["profiles"], review, epoch, row.get("wave_mode"))
 
 
 def _write(path, data):
-    raw = json.dumps(asdict(data), separators=(",", ":"), allow_nan=False).encode()
+    row = asdict(data)
+    if data.wave_mode is None:
+        del row["wave_mode"]
+    raw = json.dumps(row, separators=(",", ":"), allow_nan=False).encode()
     check(len(raw) <= 2048, "INVALID_SETTINGS")
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         try:
@@ -83,7 +94,7 @@ def _write(path, data):
             Path(temp.name).unlink(missing_ok=True)
 
 
-def save_preferences(root, revision, *, profiles, review):
+def save_preferences(root, revision, *, profiles, review, wave_mode=None):
     """Compare and swap across Dashboard restarts, independent of trading control revisions."""
     path = preference_path(root)
     lock = path.with_suffix(".lock")
@@ -104,9 +115,11 @@ def save_preferences(root, revision, *, profiles, review):
         updated = current.profiles | profiles
         review = review or current.review
         check(review is None or isinstance(review, ReviewOptions), "INVALID_REVIEW")
-        if updated == current.profiles and review == current.review:
+        if wave_mode is None:
+            wave_mode = current.wave_mode
+        if updated == current.profiles and review == current.review and wave_mode == current.wave_mode:
             return current
         epoch = (current.epoch or uuid4().hex) if review and review.enabled else None
-        new = Preferences(integer(revision + 1), updated, review, epoch)
+        new = Preferences(integer(revision + 1), updated, review, epoch, wave_mode)
         _write(path, new)
         return new
