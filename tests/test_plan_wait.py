@@ -152,6 +152,19 @@ class WaitContextTests(_PlanSession):
         self.assertIn("缺测", _range(candles, T + MINUTE, now + 5 * MINUTE))
         self.assertEqual(_range(candles, T + 10 * MINUTE, now), "")
 
+    def test_delayed_hourly_scan_includes_first_fully_observed_bar(self):
+        candles = self.actor.market.venues["hl"].candles
+        bars = [[T + i * MINUTE, "100", "104", "97", "101", "2"] for i in range(65)]
+        bars[1][2] = "140"
+        bars[60][3] = "45"
+        candles.seed(dict(interval="1m", rows=bars), T + 66 * MINUTE)
+        # No future or partial candles, even if the cache already contains them.
+        due = T + HOUR
+        self.assertIn("97/140/101", _range(candles, T, due + 440))
+        self.assertEqual(_range(candles, T, due), _range(candles, T, due + 440))
+        self.assertIn("97/104/101", _range(candles, T + 440, due + 440))
+        self.assertIn("45/104/101", _range(candles, T, due + 5 * MINUTE))
+
     def test_prompt_respects_open_and_execution_permissions(self):
         frame = self.actor.plan_run.cut.frame
         prompt = messages(frame)[0]["content"]

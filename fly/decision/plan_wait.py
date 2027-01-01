@@ -77,8 +77,10 @@ def _range(candles, at, now):
     # Exclude the partial bars straddling both cuts. Do not turn a missing
     # interval, or a bar spanning two prices, into an inferred trading path.
     step = 5 * MINUTE
-    first = (max(at, now - HOUR) + step - 1) // step * step
     end = now // step * step
+    # Count back from the last completed bar. A late scheduler tick must
+    # not discard the oldest complete bar of an otherwise aligned hour.
+    first = max((at + step - 1) // step * step, end - HOUR)
     if first >= end:
         return ""
     bars = list(candles.closed_rows("1m", first, end))
