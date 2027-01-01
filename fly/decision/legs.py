@@ -72,7 +72,8 @@ def validate_trade(
         if action == "OPEN":
             plan = command["plan"]
             stop = plan.get("stop_mark_px")
-            _size(plan["max_added_qty"], sz_decimals, allow_zero=True)
+            if not supports_policy(command, 10):
+                _size(plan["max_added_qty"], sz_decimals, allow_zero=True)
             if "take_profit" in plan:
                 check(allow_alo is True, "TRADE_GAP")
                 target = plan["take_profit"]

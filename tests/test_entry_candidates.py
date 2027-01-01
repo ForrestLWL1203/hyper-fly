@@ -12,7 +12,7 @@ from fly.review.brief import window
 from fly.review.prompt import render
 from tests.market.test_paper import T, book, gap, mark, trade
 from tests.test_conditional_session import tick
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import PLAN, V9_PLAN
 from tests.test_decision_protocol import raw, reply
 from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_idle_wake import level
@@ -143,7 +143,7 @@ class EntryCandidateTests(_EntrySession):
             with self.assertRaisesRegex(ValueError, "INVALID_FIELDS"):
                 decode(raw(data), item)
         self.assertFalse(self.actor.state.orders)
-        result = self.answer(60, "OPEN", direction="SHORT", plan=dict(PLAN, stop_mark_px="50800"),
+        result = self.answer(60, "OPEN", direction="SHORT", plan=dict(V9_PLAN, stop_mark_px="50800"),
                              limit_px="50450", next_min=15)
         self.assertEqual(result["outcome"], "APPROVED")
         self.assertEqual(result["notes"]["candidates"][0]["status"], "OPEN")

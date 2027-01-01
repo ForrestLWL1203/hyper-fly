@@ -11,7 +11,7 @@ from fly.store import Store
 from fly.strategies import payload
 from tests.market.test_binance_signal import quote
 from tests.market.test_paper import T, book, mark, stream, trade
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import PLAN, V9_PLAN
 from tests.test_runtime_session import Controlled
 
 
@@ -34,7 +34,8 @@ class _EntrySession(TestCase):
     def submit(self, **params):
         self.feed(mark(0), book(0))
         self.actor.pulse(T + 1)
-        self.worker.answer("OPEN", plan=PLAN, next_min=15, **params)
+        plan = PLAN if self.worker.requests[-1].get("dynamic_add") else V9_PLAN
+        self.worker.answer("OPEN", plan=plan, next_min=15, **params)
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 111)
 

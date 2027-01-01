@@ -181,6 +181,10 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
                 room = restore_room(state)
                 if room:
                     management["restore_room"] = format(room, "f")
+    # Preserve the initial mandate and restore protocol for existing rounds.
+    policy = CURRENT_POSITION_POLICY
+    if plan and not plan.dynamic_add:
+        policy = min(policy, 9 if plan.single_entry else 2)
     return dict(
         **management,
         # Version the decision input, leaving archived v2 frames reproducible.
@@ -194,7 +198,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
              ),
              "entry_completion": 1, "execution_plan": 1,
              # Keep existing rounds on their original entry/completion semantics.
-             "position_policy": CURRENT_POSITION_POLICY if not plan or plan.single_entry else 2,
+             "position_policy": policy,
              "order_workspace": ORDER_WORKSPACE,
              **({"defensive_trim": 1} if "MANAGE" in actions and pos and not plan.trim_pending else {})}
             if cfg.strategy else {}
@@ -339,6 +343,7 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
         position_targets=p.get("position_targets"),
         market_close=p.get("market_close"),
         program_budget=p.get("program_budget"),
+        dynamic_add=supports_policy(p, 10),
         max_leverage=p.get("max_leverage") if supports_policy(p, 6) else None,
         single_entry=supports_policy(p, 3),
         entry_trigger=p.get("entry_trigger"),

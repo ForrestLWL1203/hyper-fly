@@ -12,7 +12,7 @@ from fly.market.model import canonical
 from fly.models.gateway import _interpret, _validate
 from fly.orders import Order
 from tests.market.test_paper import T, book, mark, trade
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import PLAN, V9_PLAN
 from tests.test_decision_protocol import raw, reply
 from tests.test_decision_wire import BASE, CANCEL, HELD, LEG, WAIT
 from tests.test_entry_attention import _EntrySession
@@ -128,7 +128,8 @@ class ConditionalWireTests(_EntrySession):
         self.assertIn("risk_usd", render(old)["messages"][-1]["content"])
         with self.assertRaisesRegex(ValueError, "MISSING_RISK"):
             self.bind(frame=old, id=old.fingerprint[:12])
-        result = self.bind(frame=old, id=old.fingerprint[:12], plan=dict(PLAN, risk_usd="12"))
+        legacy = dict(V9_PLAN, risk_usd="12")
+        result = self.bind(frame=old, id=old.fingerprint[:12], plan=legacy)
         self.assertEqual(result.command["plan"]["risk_usd"], "12")
 
     def test_leverage_is_selected_at_open_within_the_frozen_contract_limit(self):
@@ -213,6 +214,7 @@ class ConditionalWireTests(_EntrySession):
         self.assertNotIn("max_leverage", archived)
         self.assertNotIn("leverage", archived["messages"][-1]["content"])
         del self.data["leverage"]
+        self.data["plan"] = V9_PLAN
         for conditional in (True, False):
             if not conditional:
                 del self.data["trigger"]

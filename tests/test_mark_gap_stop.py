@@ -12,7 +12,7 @@ from fly.store import Store, _pack, _unpack
 from fly.strategies import payload
 from tests.market.test_paper import T, book as depth, line
 from tests.test_conditional_engine import book, tick
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import V9_PLAN as PLAN
 from tests.test_entry_attention import _EntrySession
 
 

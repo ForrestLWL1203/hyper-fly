@@ -92,8 +92,7 @@ class ExecutionViews(TestCase):
         self.assertNotIn("unfilled_alo_plans", evidence)
 
     def test_multiple_targets_and_adjustment_are_one_decision_with_separate_orders(self):
-        self.open(plan=dict(allow_adverse_add=True, max_added_qty="0.004",
-                            take_profits=[target(48500), target(48600)]))
+        self.open(plan=dict(take_profits=[target(48500), target(48600)]))
         cid = self.manage(add=[limit(47900, "0.001"), limit(47850, "0.001")],
                           reduce=[limit(48900)], stop_mark_px="47700")
         self.pair.pulse(T + 331)
@@ -126,14 +125,14 @@ class ExecutionViews(TestCase):
         self.assertEqual(brief["stats"]["adoption"]["applied_unfilled"], 0)
 
     def test_one_rejected_adjustment_preserves_the_risk_reason_per_order(self):
-        self.open(plan=dict(allow_adverse_add=True, max_added_qty="0.004"))
-        cid = self.manage(add=[limit(47900, "0.003"), limit(47850, "0.003")])
+        self.open()
+        cid = self.manage(add=[limit(47900, "0.008"), limit(47850, "0.008")])
         self.refresh()
         self.assertFalse(self.index.detail(cid)["success"])
         report = self.report()
         self.assertEqual(report["decisions"]["add_rejected"], 1)
-        self.assertEqual(report["orders"]["by_execution"]["GTC"]["rejected"], {"ADD_LIMIT": 2})
-        self.assertEqual(window(self.right.store, preview=True)["stats"]["rejected"], {"ADD_LIMIT": 1})
+        self.assertEqual(report["orders"]["by_execution"]["GTC"]["rejected"], {"ADVERSE_PACE": 2})
+        self.assertEqual(window(self.right.store, preview=True)["stats"]["rejected"], {"ADVERSE_PACE": 1})
 
     def test_later_abort_amends_index_and_review_without_waiting_for_another_reply(self):
         self.open(plan=dict(take_profits=[target(48500), target(48600)]))

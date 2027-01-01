@@ -18,7 +18,8 @@ from tests.market.test_wake import clock
 from tests.test_decision_protocol import reply
 
 
-PLAN = dict(allow_adverse_add=True, max_added_qty="0.005", stop_mark_px="47500")
+PLAN = dict(stop_mark_px="47500")
+V9_PLAN = dict(PLAN, allow_adverse_add=True, max_added_qty="0.005")
 
 
 def maker(px, qty="0.001"):

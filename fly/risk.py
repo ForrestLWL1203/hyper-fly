@@ -139,7 +139,7 @@ def assess(account, cfg, plan, mark, orders, *, ioc_best: tuple[str, Decimal] | 
         cash_at_stop = account.cash - (used - plan.losses - plan.paid - plan.funding_paid)
         if cash_at_stop <= maintenance(qty * stop, cfg.tiers):
             reason = reason or "STOP_MARGIN"
-    if added > plan.max_added:
+    if not plan.dynamic_add and added > plan.max_added:
         reason = reason or "ADD_LIMIT"
     # The mark and the two outside entry prices bound all intermediate
     # scenarios. The margin shortfall is convex between these endpoints.

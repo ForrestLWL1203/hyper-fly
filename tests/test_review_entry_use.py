@@ -80,9 +80,7 @@ class ReviewEntryUseTests(_EntrySession):
     def test_short_stress_exit_pays_higher_buyback_price(self):
         self.feed(mark(0), book(0))
         self.actor.pulse(T + 1)
-        self.worker.answer("OPEN", direction="SHORT", limit_px="47995", plan=dict(
-            stop_mark_px="48500", allow_adverse_add=False, max_added_qty="0"
-        ))
+        self.worker.answer("OPEN", direction="SHORT", limit_px="47995", plan=dict(stop_mark_px="48500"))
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 111)
         self.actor.close(T + 112)

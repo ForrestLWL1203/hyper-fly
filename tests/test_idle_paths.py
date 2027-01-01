@@ -10,7 +10,7 @@ from fly.review.brief import window
 from fly.review.prompt import render
 from tests.test_review_prompt import body as review_body
 from tests.market.test_paper import T, book, gap, mark, trade
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import V9_PLAN as PLAN
 from tests.test_decision_protocol import raw, reply
 from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_model_adapters import COUNTS

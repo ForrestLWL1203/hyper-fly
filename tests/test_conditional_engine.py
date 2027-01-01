@@ -7,11 +7,11 @@ from fly.model import Event
 from fly.report import summary
 from fly.store import _copy_live_state, _pack, _unpack
 from fly.strategies import payload
-from tests.test_decision_order_plan import PLAN as MODEL_PLAN
+from tests.test_decision_order_plan import V9_PLAN
 
 
 # Direct journal commands for policy 4 preserve their original risk mandate.
-PLAN = dict(MODEL_PLAN, risk_usd="20")
+PLAN = dict(V9_PLAN, risk_usd="20")
 
 
 def book(at, bid=47999, ask=48001):

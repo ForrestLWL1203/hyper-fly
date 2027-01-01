@@ -11,7 +11,7 @@ from fly.store import _pack, _unpack
 from fly.strategies import payload
 from tests.market.test_paper import T, book as depth, mark
 from tests.test_conditional_engine import book, tick, trade
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import PLAN, V9_PLAN
 from tests.test_entry_attention import _EntrySession
 from tests.test_runtime_session import Controlled
 
@@ -23,7 +23,7 @@ class EntryQuoteTests(TestCase):
         self.command = dict(
             command_id="entry", decision_id="dec", account_version=self.initial.version,
             config_version=1, snapshot_id="s", valid_until_ms=5000, action="OPEN", execution="IOC",
-            position_policy=7, complete_entry=True, plan=PLAN, leverage=2, direction="LONG",
+            position_policy=7, complete_entry=True, plan=V9_PLAN, leverage=2, direction="LONG",
             qty="0.01", limit_px="48001",
         )
 
@@ -70,7 +70,7 @@ class EntryQuoteTests(TestCase):
     def test_short_partial_on_either_book_is_final(self):
         for refresh in (False, True):
             with self.subTest(refresh=refresh):
-                self.command.update(direction="SHORT", limit_px="47999", plan=dict(PLAN, stop_mark_px="48500"))
+                self.command.update(direction="SHORT", limit_px="47999", plan=dict(V9_PLAN, stop_mark_px="48500"))
                 when = 1120 if refresh else 1110
                 quote = book(when)
                 quote[1]["bids"][0][1] = "0.003"

@@ -92,7 +92,9 @@ def _trade_fields(obj, allowed, item):
         target_fields = {"limit_px"}
         if item.get("position_targets") != 1:
             target_fields.add("rest_ttl_ms")
-        fields = {"allow_adverse_add", "max_added_qty", "take_profit"}
+        fields = {"take_profit"}
+        if not item.get("dynamic_add"):
+            fields.update(("allow_adverse_add", "max_added_qty"))
         if protected and execution_plan:
             fields.add("take_profits")
             if "take_profits" in plan:
@@ -290,6 +292,8 @@ def decode(choice, item) -> dict:
         positive(obj.get("stop_mark_px"), "INVALID_STOP")
     elif action == "MANAGE":
         check(item.get("strategy") and item.get("execution_plan") == 1, "NOT_ALLOWED")
+        if item.get("dynamic_add") and "restore_qty" in obj:
+            raise FieldError("RESTORE_LIMIT", "extra", "restore_qty")
         if "trim" in obj:
             check(item.get("held") and item.get("defensive_trim") == 1, "NOT_ALLOWED")
         allowed.update(MANAGEMENT_FIELDS.split())

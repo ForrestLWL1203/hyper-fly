@@ -39,7 +39,7 @@ class PaperDashboard(TestCase):
             qty="0.03",
             leverage=leverage,
             style_use="APPLIED",
-            plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500")
+            plan=dict(stop_mark_px="47500")
             | (plan or {}),
             **params,
         )

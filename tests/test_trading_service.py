@@ -267,11 +267,7 @@ class ServiceTest(TestCase):
                 "OPEN",
                 qty="0.03",
                 style_use="APPLIED",
-                plan=dict(
-                    allow_adverse_add=False,
-                    max_added_qty="0",
-                    stop_mark_px="47500",
-                ),
+                plan=dict(stop_mark_px="47500"),
             )
             tick(source, 10)
             tick(source, 120)

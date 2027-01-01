@@ -158,8 +158,6 @@ class ManualControls(TestCase):
             "OPEN",
             style_use="APPLIED",
             plan=dict(
-                allow_adverse_add=False,
-                max_added_qty="0",
                 stop_mark_px="47500",
                 take_profit=dict(limit_px="48400"),
             ),

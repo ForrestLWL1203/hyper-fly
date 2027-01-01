@@ -115,7 +115,7 @@ def _can_open(state):
                 bound = min(best, state.mark) if long else max(best, state.mark)
                 probe = bound - step if long else bound + step
                 cmd.update(position_policy=CURRENT_POSITION_POLICY, leverage=cfg.contract_leverage)
-                cmd["plan"].update(
+                cmd["plan"] = dict(
                     stop_mark_px=quantize_perp_price(probe, cfg.sz_decimals, is_buy=long),
                 )
             plan = Plan.open(cmd, cfg, state.account.cash)

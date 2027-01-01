@@ -186,7 +186,7 @@ class DashboardParameters(TestCase):
             actor.pulse(T + 1)
             actor.worker.answer(
                 "OPEN", qty="0.03", style_use="APPLIED", why="入场测试",
-                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"),
+                plan=dict(stop_mark_px="47500"),
             )
             actor.pulse(T + 10)
             actor.pulse(T + 111)
@@ -263,7 +263,7 @@ class DashboardParameters(TestCase):
             for row in stream(mark(0), book(0)):
                 actor.add(row)
             actor.pulse(T + 1)
-            plan = dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47700")
+            plan = dict(stop_mark_px="47700")
             actor.worker.answer("OPEN", qty="0.03", plan=plan)
             actor.pulse(T + 10)  # received, not yet admitted
             saved = self.save(0, risk={FAST: dict(first="200", exposure="8", risk="2")})

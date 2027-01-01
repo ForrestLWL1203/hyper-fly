@@ -91,7 +91,12 @@ def _management_terms(f):
                      "仅改实撤余量，首仓自动补差中只可撤，ID勿重复")
     parts.append("reduce数组按REDUCE，含挂单或改价时连同保留单≤实仓")
     if p.get("can_increase"):
-        parts.append("add数组按加仓授权")
+        if supports_policy(p, 10):
+            independent = "ADD" in actions and not p["add_replacement_only"]
+            parts.append("add数组按ADD逐次核算，减后再加须说明新证据" if independent
+                         else "禁独立加仓，add须同时撤增仓单且重验")
+        else:
+            parts.append("add数组按加仓授权")
         if p.get("restore_room"):
             parts.append(f"减后有新证据可随add给restore_qty≤{p['restore_room']}BTC且≤新增量，"
                          "说明依据变化，单次反弹不足，不重置次数和损费")
@@ -390,15 +395,18 @@ def _contract(f):
                      else "。先整体验证，撤妥再验，逐单成交")
         parts.append(spec)
     if "OPEN" in actions:
-        protection = ""
-        if protected:
-            protection = "stop_mark_px(止损触发价),"
-            if p.get("program_budget") != 1:
-                protection += "risk_usd(回合预算，正数且不超上限),"
-        opening = (
-            "OPEN给direction=LONG或SHORT、plan{" + protection
-            + 'allow_adverse_add(布尔),max_added_qty(累计加仓上限BTC字符串，不加填"0")}'
-        )
+        if supports_policy(p, 10):
+            opening = "OPEN给direction=LONG或SHORT、plan{stop_mark_px(止损触发价)}"
+        else:
+            protection = ""
+            if protected:
+                protection = "stop_mark_px(止损触发价),"
+                if p.get("program_budget") != 1:
+                    protection += "risk_usd(回合预算，正数且不超上限),"
+            opening = (
+                "OPEN给direction=LONG或SHORT、plan{" + protection
+                + 'allow_adverse_add(布尔),max_added_qty(累计加仓上限BTC字符串，不加填"0")}'
+            )
         if supports_policy(p, 6):
             conditional = "（含条件开仓）" if p.get("entry_trigger") == 1 else ""
             if retry := (f.get("idle_wait") or {}).get("retry"):
@@ -416,7 +424,9 @@ def _contract(f):
                     "先按止损风险定量，再按首仓与计划加仓的保证金需求选回合杠杆，勿默认取上限。"
                     "初始保证金≈名义金额÷杠杆，倍数不放大qty、敞口或亏损额度。全仓强平看权益和分档维持保证金，勿用杠杆倒数当止损距离"
                 )
-        if p.get("program_budget") == 1:
+        if supports_policy(p, 10):
+            opening += "。程序锁定回合亏损上限，勿填预算或加仓许可、额度。成交后按新证据决策，程序逐次核算可加量"
+        elif p.get("program_budget") == 1:
             opening += "。程序锁定回合亏损上限，勿填预算。max_added_qty只授权数量，不预留风险额度"
         if compact and plan:
             opening += (
@@ -539,7 +549,8 @@ def _contract(f):
     if "PROTECT" in actions:
         parts.append("PROTECT在通用字段外只给顶层stop_mark_px收紧现有保护，不下单")
     if protected and ("PROTECT" in actions or "ADD" in actions):
-        parts.append("收紧时多头须高于原保护且低于现标记，空头相反，可越成本锁利")
+        parts.append("收紧时多头须高于原保护且低于现标记，空头相反" +
+                     ("，越过均价未必保本" if supports_policy(p, 10) else "，可越成本锁利"))
     if "REDUCE" in actions:
         if supports_policy(p):
             parts.append("立即减仓先撤全部增仓及补单，不得同时增仓。被动止盈每次成交也撤增仓，再加须重新决策")
@@ -809,6 +820,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         **({"position_targets": 1} if f.get("protocol", {}).get("position_targets") == 1 else {}),
         **({"market_close": 1} if f.get("protocol", {}).get("market_close") == 1 else {}),
         **({"program_budget": 1} if f.get("protocol", {}).get("program_budget") == 1 else {}),
+        **({"dynamic_add": True} if supports_policy(f.get("protocol", {}), 10) else {}),
         **({"max_leverage": f["protocol"]["max_leverage"]}
            if supports_policy(f.get("protocol", {}), 6) and "max_leverage" in f["protocol"] else {}),
         **({"single_entry": True} if supports_policy(f.get("protocol", {}), 3) else {}),

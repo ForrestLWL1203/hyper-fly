@@ -299,7 +299,7 @@ class RangeDecisions(TestCase):
             self.assertEqual(*seen)
 
     def test_cycle_and_rolling_limits_are_shared_across_all_adds(self):
-        plan = dict(protection.PLAN, max_added_qty="0.025")
+        plan = protection.PLAN
         spec = ladder(lo="47700", hi="47900")
         for update, reason in [(dict(count=6), "ADVERSE_LIMIT"), (dict(qty="0.006"), "ADVERSE_PACE")]:
             s = self.paper(manage(add=spec | update, reduce=ladder(), stop_mark_px="47600"), plan=plan)

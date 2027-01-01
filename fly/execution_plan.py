@@ -11,7 +11,7 @@ from .precision import ZERO, decimal, quantize_perp_price, quantize_size
 
 def restore_room(s):
     """A reduction can fund one explicit reauthorization, never a refund of risk."""
-    if not s.plan or not s.account.qty:
+    if not s.plan or s.plan.dynamic_add or not s.account.qty:
         return ZERO
     realized = sum((o.filled for o in s.orders.values()
                     if o.plan_id == s.plan.plan_id and o.reduce_only
@@ -155,6 +155,7 @@ def _candidate(r, p, *, preview):
     if preview and "trim" in p:
         plan.trim = _trim(s, plan, p)
     if "restore_qty" in p:
+        check(not plan.dynamic_add, "RESTORE_LIMIT")
         qty = decimal(p["restore_qty"])
         check(qty == quantize_size(qty, s.config.sz_decimals), "SIZE_PRECISION")
         check(qty <= restore_room(s) and qty <= sum(decimal(x["qty"]) for x in p["add"]),

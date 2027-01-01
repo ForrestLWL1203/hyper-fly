@@ -18,7 +18,7 @@ from fly.strategies import payload
 from fly.wake import WakePolicy
 from tests.market.test_paper import T, book, gap, line, mark, stream, trade
 from tests.market.test_wake import clock
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import PLAN, V9_PLAN
 from tests.test_decision_protocol import reply
 from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_runtime_session import Controlled
@@ -401,6 +401,7 @@ class ConditionalLiveTests(_EntrySession):
     @legacy_price_reviews
     def test_model_can_cancel_armed_order_from_the_next_snapshot(self):
         oid = self.arm(
+            plan=V9_PLAN,
             trigger=dict(operator="<=", value="47950", then=["48060"], ttl_ms=300000),
             next_min=3,
         )

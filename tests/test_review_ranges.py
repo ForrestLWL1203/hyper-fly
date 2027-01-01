@@ -275,7 +275,7 @@ class RangeReviewTests(TestCase):
                 for tick in stream(mark(0), depth):
                     actor.add(tick)
                 actor.pulse(T + 1)
-                plan = dict(PLAN, max_added_qty="0.02")
+                plan = PLAN.copy()
                 if kind == "TP":
                     plan["take_profits"] = dict(lo="48500", hi="48600", qty="0.01", count=3)
                 actor.worker.answer("OPEN", plan=plan, style_use="APPLIED")

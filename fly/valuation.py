@@ -8,7 +8,7 @@ the book, grants a risk allowance or assumes that resting take profits fill.
 from decimal import Decimal, localcontext
 
 from .matching import match_ioc
-from .precision import CONTEXT, ZERO
+from .precision import CONTEXT, ZERO, quantize_perp_price
 
 
 def _bookings(state):
@@ -103,6 +103,41 @@ def exit_estimate(state) -> dict:
             remaining_funding=carried,
             closed_net=state.account.cash - state.account.initial_cash - booked,
         )
+
+
+def protection_estimate(state, *, booked=None):
+    """Whole round at the current stop, ignoring unfilled targets and increases.
+
+    A fill at break_even pays the exit fee. A trigger at stress_break_even
+    must also absorb the configured slippage and any reserved funding.
+    Round each trigger toward profit, in the same price grid as a real stop.
+    """
+    with localcontext(CONTEXT):
+        plan, a, cfg = state.plan, state.account, state.config
+        if not plan or not a.qty:
+            return None
+        if booked is None:
+            booked = _bookings(state)[0]
+        side = plan.side
+        slope = abs(a.qty) * (side - cfg.taker_rate)
+        base = booked - side * a.cost
+        factor = 1 - side * cfg.stress_bps / 10000
+
+        def threshold(coefficient, reserve):
+            if side * coefficient <= 0:
+                return None
+            price = (reserve - base) / coefficient
+            if price <= 0 or price.adjusted() > 18:
+                return None
+            # On shorts a sub-tick buyback cannot be rounded down to a valid stop.
+            if side < 0 and price < Decimal(1).scaleb(cfg.sz_decimals - 6):
+                return None
+            return quantize_perp_price(price, cfg.sz_decimals, is_buy=side < 0)
+
+        return dict(break_even=threshold(slope, ZERO),
+                    stress_break_even=threshold(slope * factor, cfg.funding_reserve),
+                    stop_net=base + slope * plan.stop,
+                    stress_net=stress_net(state, plan.stop))
 
 
 def stress_net(state, stop: Decimal, orders=(), *, all_filled=False) -> Decimal:

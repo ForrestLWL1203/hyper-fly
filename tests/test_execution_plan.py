@@ -4,6 +4,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from fly.decision.wire import decode
 from fly.execution_plan import restore_room
@@ -180,7 +181,7 @@ class ManagementTests(TestCase):
     def test_invalid_group_has_no_partial_side_effects(self):
         for fields, reason in (
             (dict(reduce=[price(49111, "0.005")]), "REDUCE_LIMIT"),
-            (dict(add=[price(47800, "0.006")]), "ADD_LIMIT"),
+            (dict(add=[price(47800, "0.006")]), "ADVERSE_PACE"),
             (dict(add=[price(47800, "0.002001")]), "SIZE_PRECISION"),
             (dict(add=[price(47800)], reduce=[price(47800)]), "SELF_CROSS"),
             (dict(replace=[replace()]), "DUPLICATE_ORDER"),
@@ -207,11 +208,12 @@ class ManagementTests(TestCase):
         with self.assertRaises(ValueError):
             decode(raw(valid), dict(item, execution_plan=None))
 
+    @patch("fly.decision.protocol.CURRENT_POSITION_POLICY", 9)
     def test_one_reduction_cannot_be_reauthorized_twice(self):
         readd = dict(restore_qty="0.003", add=[price(47800, "0.003")])
         state = self.run_plan(reply(300, "REDUCE", held=True, qty="0.003"),
                               manage(600, **readd), manage(900, **readd),
-                              plan=dict(PLAN, max_added_qty="0"))
+                              plan=dict(PLAN, allow_adverse_add=True, max_added_qty="0"))
         self.assertEqual(self.results[2]["outcome"], "APPROVED")
         self.assertEqual(self.results[3]["reason"], "RESTORE_LIMIT")
         self.assertEqual(restore_room(state), 0)

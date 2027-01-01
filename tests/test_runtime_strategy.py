@@ -52,9 +52,7 @@ class StrategyTests(unittest.TestCase):
                     qty="0.03",
                     style_use="APPLIED",
                     why="旧风格入场信号",
-                    plan=dict(
-                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
-                    ),
+                    plan=dict(stop_mark_px="47500"),
                 )
             else:
                 actor.worker.answer("WAIT", why="旧风格策略观察")

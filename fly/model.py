@@ -8,7 +8,7 @@ from .precision import CONTEXT, ZERO, decimal, lot, positive
 from .strategies import STRATEGIES
 
 # Commands retain their admission and matching semantics during journal replay.
-CURRENT_POSITION_POLICY = 9
+CURRENT_POSITION_POLICY = 10
 MODEL_REQUEST_BYTES = 256 * 1024
 # Keep half the model envelope for facts/history and allow 512 bytes per
 # uncompressed working order, including its references and pending receipt.
@@ -256,6 +256,7 @@ def validate_command(p):
         check(supports_policy(p), "INVALID_POSITION_POLICY")
     if action == "MANAGE":
         keys(p, base + " plan_id", MANAGEMENT_FIELDS + " position_policy")
+        check(not supports_policy(p, 10) or "restore_qty" not in p, "RESTORE_LIMIT")
         validate_management(p, position_targets=supports_policy(p, 5))
         return
     if action == "PROTECT":
@@ -307,7 +308,14 @@ def validate_command(p):
                   "SINGLE_ENTRY_REQUIRED")
         check(p.get("direction") in ("LONG", "SHORT"), "INVALID_DIRECTION")
         plan = p.get("plan")
-        keys(plan, "allow_adverse_add max_added_qty", "take_profit take_profits stop_mark_px risk_usd")
+        if supports_policy(p, 10):
+            keys(plan, "stop_mark_px", "take_profit take_profits")
+        else:
+            keys(plan, "allow_adverse_add max_added_qty", "take_profit take_profits stop_mark_px risk_usd")
+            check(
+                type(plan["allow_adverse_add"]) is bool and decimal(plan["max_added_qty"]) >= 0,
+                "INVALID_ADD_PLAN",
+            )
         if "take_profits" in plan:
             check("take_profit" not in plan and "stop_mark_px" in plan, "INVALID_TAKE_PROFIT")
             for tp in _nonempty(plan["take_profits"]):
@@ -322,10 +330,6 @@ def validate_command(p):
                 check("risk_usd" not in plan, "UNEXPECTED_RISK")
             else:
                 positive(plan.get("risk_usd"))
-        check(
-            type(plan["allow_adverse_add"]) is bool and decimal(plan["max_added_qty"]) >= 0,
-            "INVALID_ADD_PLAN",
-        )
         if "take_profit" in plan:
             tp = plan["take_profit"]
             keys(tp, "limit_px", "rest_ttl_ms")

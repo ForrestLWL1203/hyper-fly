@@ -12,7 +12,7 @@ from fly.strategies import payload
 from fly.wake import WakeScheduler
 from tests.market.test_paper import T, book, mark, stream, trade
 from tests.test_calendar_alerts import event
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import V9_PLAN as PLAN
 from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_runtime_session import Controlled
 

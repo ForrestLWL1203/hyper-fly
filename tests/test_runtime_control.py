@@ -155,7 +155,7 @@ class PaperControlTests(unittest.TestCase):
             "OPEN",
             qty="0.03",
             style_use="APPLIED",
-            plan=dict(allow_adverse_add=True, max_added_qty="0.01", stop_mark_px="47500"),
+            plan=dict(stop_mark_px="47500"),
         )
         self.tick(10)
         self.tick(111)

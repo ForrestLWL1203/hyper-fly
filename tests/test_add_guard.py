@@ -124,7 +124,7 @@ class PaceTests(TestCase):
         ):
             case = ep.ManagementTests()
             self.addCleanup(case.doCleanups)
-            s = case.run_plan(row, reply(650, held=True), plan=dict(ep.PLAN, max_added_qty="0.03"),
+            s = case.run_plan(row, reply(650, held=True), plan=ep.PLAN,
                               quotes=(ep.mark(240,"47950"), ep.book(240,"47949","47951")))
             self.assertEqual(case.results[1]["reason"], "ADVERSE_PACE")
             self.assertFalse(s.live() or s.plan.trim)

@@ -13,7 +13,7 @@ from fly.orders import ENTRY_WAIT_MS
 from fly.precision import CONTEXT, ZERO, lot
 from fly.risk import assess, closes_at_loss
 from fly.state import State
-from fly.valuation import exit_estimate, stress_net
+from fly.valuation import exit_estimate, protection_estimate, stress_net
 from .compact_orders import order_runs, remaining_targets
 
 
@@ -503,7 +503,12 @@ def _protection(state, live, add_left, adverse_left, *, compact=False):
         return text + " 防御减仓期间禁增仓"
     if state.config.strategy and pending_change(live):
         return text + " 待减仓或撤单确认，暂禁增仓"
-    if (not state.manage_paused and state.config.strategy and
+    if p.dynamic_add:
+        if state.manage_paused:
+            text += " 禁独立加仓"
+        elif state.account.qty:
+            text += " 逐次核算加仓" + ("" if adverse_left else " 逆势额度已用或预占")
+    elif (not state.manage_paused and state.config.strategy and
             add_left < lot(state.config.sz_decimals) and restore_room(state)):
         text += " 原加仓额度已用或预占"
     elif state.manage_paused or add_left < lot(state.config.sz_decimals):
@@ -545,7 +550,7 @@ def _actions(state, available, reducible, add_left, risk, cancelable, adverse_le
                 and not p.protection_hold
                 and risk.approved
                 and (state.config.strategy or risk.used < risk.target + risk.buffer)
-                and add_left >= lot(state.config.sz_decimals)
+                and (p.dynamic_add or add_left >= lot(state.config.sz_decimals))
                 and ((p.adverse and adverse_left != 0) or p.side * (state.mark - a.entry_px) >= 0)
             ):
                 actions.append("ADD")
@@ -913,14 +918,20 @@ def _strategy_lines(state, view, increases, item):
             lines.append(
                 f"近{WINDOW_MS // 60000}分钟逆势已成{_n(pace.filled)} 在途{_n(pace.pending)}"
                 f" 合计限{_n(pace.cap)}(现仓扣除窗口逆势成交后×{FRACTION:.0%})"
-                f" 可新增≤{_n(pace.remaining)}BTC，另受总授权和风险限制"
+                f" 可新增≤{_n(pace.remaining)}BTC，另受"
+                + ("风控限制" if p.dynamic_add else "总授权和风险限制")
             )
             if not pace.remaining:
                 adverse_left = 0
     if p and (a.qty or increases):
         text = ""
         if a.qty:
-            pressure = stress_net(state, p.stop)
+            estimate = protection_estimate(state, booked=trial["booked"])
+            pressure = estimate["stress_net"]
+            lines.append(
+                f"现仓回合净保本成交价{_n(estimate['break_even'])} 压力保本止损价{_n(estimate['stress_break_even'])}"
+                f" 按现止损成交净{_n(estimate['stop_net'], 4)}USD(含已结资金费及交易费)"
+            )
             text = f"现仓压力退出回合净{_n(pressure)} 届时累计{_n(closed + pressure)}"
             if trial["round_net"] is not None:
                 delta = trial["round_net"] - pressure
@@ -928,6 +939,11 @@ def _strategy_lines(state, view, increases, item):
         if increases:
             full = stress_net(state, p.stop, increases, all_filled=True)
             text += f" 待增全成压力回合净{_n(full)} 届时累计{_n(closed + full)}"
+        if a.qty:
+            worst = stress_net(state, p.stop, increases) if increases else pressure
+            if increases:
+                text += " 含待增风险"
+            text += " 压力下" + ("已锁利" if worst > 0 else "仅保本" if not worst else "未保本")
         lines.append(text.strip() + " (估计非保证)")
     return lines, adverse_left
 
@@ -948,7 +964,7 @@ def project(state: State, records, excursions=(), *, compact=False) -> dict:
         equity, available = view["equity"], view["available"]
         reducible = max(ZERO, abs(a.qty) - sum((o.remaining for o in live if o.reduce_only), ZERO))
         add_left = ZERO
-        if p:
+        if p and not p.dynamic_add:
             pending = sum((o.remaining for o in possible if p.counts_as_add(o)), ZERO)
             add_left = max(ZERO, p.max_added - p.added - pending)
 

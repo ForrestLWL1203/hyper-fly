@@ -26,8 +26,8 @@ from tests.test_decision_protocol import reply
 from tests.test_decision_wire import BASE, HELD, ITEM, LEG, OPEN, WAIT, choice
 
 
-PLAN = dict(allow_adverse_add=True, max_added_qty="0.005", stop_mark_px="47500")
-LEGACY_PLAN = dict(PLAN, risk_usd="20")
+PLAN = dict(stop_mark_px="47500")
+LEGACY_PLAN = dict(PLAN, risk_usd="20", allow_adverse_add=True, max_added_qty="0.005")
 PROTECT = dict(BASE, action="PROTECT", ttl_ms=200, stop_mark_px="47800", plan_state="valid")
 ADD = dict(BASE, action="ADD", ttl_ms=3000, plan_state="valid", **LEG)
 
@@ -59,11 +59,13 @@ class WireProtectionTests(TestCase):
                 self.reject(dict(OPEN, plan=LEGACY_PLAN | {name: malformed}), self.flat)
 
     def test_program_budget_still_requires_explicit_valid_stop_and_rejects_extra_mandates(self):
-        item = dict(self.flat, program_budget=1)
+        item = dict(self.flat, program_budget=1, dynamic_add=True)
         protected = dict(OPEN, plan=PLAN)
         self.assertEqual(decode(choice(protected), item), protected)
         self.reject(OPEN, item)
         self.reject(dict(protected, plan=LEGACY_PLAN), item)
+        for field in (dict(allow_adverse_add=False), dict(max_added_qty="0")):
+            self.reject(dict(protected, plan=PLAN | field), item)
         self.reject(dict(protected, risk_usd="25"), item)
         for malformed in (0, 20, None, True, "", "-1", "0", "2e1", "NaN"):
             self.reject(dict(OPEN, plan=dict(PLAN, stop_mark_px=malformed)), item)
@@ -145,7 +147,9 @@ class ProtectionContractTests(TestCase):
                 self.assertIn("stop_mark_px", dynamic)
                 self.assertNotIn("risk_usd", dynamic)
                 self.assertIn("勿填预算", dynamic)
-                self.assertIn("不预留风险额度", dynamic)
+                self.assertIn("逐次核算可加量", dynamic)
+                self.assertNotIn("allow_adverse_add", dynamic)
+                self.assertNotIn("max_added_qty", dynamic)
                 self.assertIn("首仓留出相应额度", system)
                 self.assertIn("单纯浮亏不构成加仓依据", system)
                 self.assertEqual("不默认小仓试单" in system, strategy == "aggressive")
@@ -277,7 +281,7 @@ class ProtectionContractTests(TestCase):
             decisions = self.paper(
                 reply(10, "OPEN", plan=LEGACY_PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
                 reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
-                reply(400, "OPEN", plan=dict(PLAN, risk_usd="21"), replaces_order_id="o1"),
+                reply(400, "OPEN", plan=dict(LEGACY_PLAN, risk_usd="21"), replaces_order_id="o1"),
                 reply(500, "OPEN", plan=LEGACY_PLAN, replaces_order_id="o1"),
             )
         self.assertEqual(decisions[2]["reason"], "RISK_CAP")
@@ -298,7 +302,7 @@ class ProtectionContractTests(TestCase):
             decisions = self.paper(
                 reply(10, "OPEN", plan=LEGACY_PLAN, limit_px="47999", execution="ALO", rest_ttl_ms=10000),
                 reply(300, "CANCEL", order_id="o1", review_after_cancel=True),
-                reply(400, "OPEN", plan=dict(PLAN, risk_usd="21"), replaces_order_id="o1"),
+                reply(400, "OPEN", plan=dict(LEGACY_PLAN, risk_usd="21"), replaces_order_id="o1"),
                 reply(500, "OPEN", plan=PLAN, replaces_order_id="o1"),
             )
         self.assertEqual(decisions[2]["reason"], "INVALID_FIELDS")

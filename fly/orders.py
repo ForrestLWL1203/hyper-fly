@@ -18,7 +18,9 @@ class Plan:
     stop: Decimal
     stop_distance_usd: Decimal
     adverse: bool
-    max_added: Decimal
+    # None belongs only to newly opened dynamic rounds. An old zero is a
+    # binding prohibition, even after a later management command upgrades policy.
+    max_added: Decimal | None
     start_equity: Decimal
     target: Decimal
     buffer: Decimal
@@ -68,6 +70,10 @@ class Plan:
         return config.leverage if self.leverage is None else Decimal(self.leverage)
 
     @property
+    def dynamic_add(self):
+        return self.max_added is None
+
+    @property
     def single_entry(self):
         # v1 paces increases, v2 reconciles immediate reductions, v3 keeps
         # one entry intent, v4 preserves submission order on tied arrivals.
@@ -98,13 +104,16 @@ class Plan:
             else:
                 risk = positive(p.get("risk_usd"), "MISSING_RISK")
                 check(risk <= target, "RISK_CAP")
+            dynamic = supports_policy(command, 10)
+            if dynamic:
+                check("allow_adverse_add" not in p and "max_added_qty" not in p, "INVALID_ADD_PLAN")
             return cls(
                 command.get("plan_id", command["command_id"]),
                 side,
                 stop,
                 ZERO,
-                p["allow_adverse_add"],
-                decimal(p["max_added_qty"]),
+                True if dynamic else p["allow_adverse_add"],
+                None if dynamic else decimal(p["max_added_qty"]),
                 equity,
                 risk,
                 ZERO,

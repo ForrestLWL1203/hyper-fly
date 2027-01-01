@@ -882,7 +882,7 @@ class Reducer:
             check(s.band == "NORMAL", "EXPOSURE_LIMIT")
             if len(orders) > 1 and orders[0].action == "OPEN":
                 check(
-                    plan.adverse
+                    not plan.dynamic_add and plan.adverse
                     and sum(o.qty for o in orders) - min(o.qty for o in orders) <= plan.max_added,
                     "ADD_NOT_ALLOWED",
                 )

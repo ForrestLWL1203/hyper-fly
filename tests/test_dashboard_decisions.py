@@ -167,9 +167,7 @@ class DecisionFeedTests(TestCase):
                 qty="0.03",
                 style_use="APPLIED",
                 limit_px="47990",
-                plan=dict(
-                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="48500"
-                ),
+                plan=dict(stop_mark_px="48500"),
             )
             pair.pulse(T + 10)
             pair.pulse(T + 111)
@@ -269,9 +267,7 @@ class DecisionFeedTests(TestCase):
                     basis_tf="4h",
                     horizon_min=720,
                     style_use="APPLIED",
-                    plan=dict(
-                        allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
-                    ),
+                    plan=dict(stop_mark_px="47500"),
                 )
             pair.pulse(T + 10)
             pair.pulse(T + 111)
@@ -332,9 +328,7 @@ class DecisionFeedTests(TestCase):
                 limit_px="47995",
                 rest_ttl_ms=50000,
                 style_use="APPLIED",
-                plan=dict(
-                    allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"
-                ),
+                plan=dict(stop_mark_px="47500"),
             )
             pair.pulse(T + 10)
             pair.pulse(T + 111)
@@ -396,7 +390,7 @@ class DecisionFeedTests(TestCase):
             left.worker.answer(error="STALE_EXECUTION")
             right.worker.answer(
                 "OPEN", why="回踩后企稳", qty="0.01", leverage=3,
-                plan=dict(allow_adverse_add=False, max_added_qty="0", stop_mark_px="47500"),
+                plan=dict(stop_mark_px="47500"),
             )
             pair.pulse(T + 10)
             # Accepted wire response, but the current quotes aged out before admission.
