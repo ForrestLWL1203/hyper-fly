@@ -533,6 +533,10 @@ class WakeScheduler:
         events.extend(ready if idle else self._conditions.values())
         if idle and condition_due:
             self._price_review = True
+        # A timer or the other side can fire while one path awaits evidence.
+        # Keep only its id, never treat that path as part of this review.
+        pending = [hit["watch_id"] for hit in self._conditions.values()
+                   if hit not in ready] if idle else []
         self._conditions.clear()
         if due:
             events.append(dict(reason="SCHEDULED", at_ms=self._scheduled))
@@ -544,6 +548,7 @@ class WakeScheduler:
             urgent=urgent,
             reasons=list(dict.fromkeys(event["reason"] for event in events)),
             observations=events,
+            **({"pending_watch": pending} if pending else {}),
             account_version=state.version,
             config_version=state.config_version,
         )

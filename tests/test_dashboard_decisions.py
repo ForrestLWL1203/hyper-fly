@@ -516,7 +516,7 @@ class DecisionFeedTests(TestCase):
                     provider, dict(id=rid, action="WAIT", next_min=5, why="等待", review="复核")
                 )
             body = json.loads(messages[1]["content"])
-            return "OK", reply(provider, dict(PRIOR, id=body["id"]))
+            return "OK", reply(provider, dict(PRIOR, id=body["id"], evidence="原候选尚未触价，继续观察。"))
 
         with (
             patch.dict(os.environ, {KEYS["deepseek"]: "offline-paired-placeholder"}, clear=True),
@@ -551,7 +551,9 @@ class DecisionFeedTests(TestCase):
         self.assertTrue(item["success"])
         self.assertIn("已更新", detail["result"])
         self.assertIn(PRIOR["check"], detail["result"])
-        self.assertEqual(detail["reason"], PRIOR["evidence"])
+        self.assertIn("新开0回合，实际成交0笔", detail["reason"])
+        self.assertIn("可开仓时等待1次", detail["reason"])
+        self.assertTrue(detail["reason"].endswith("原候选尚未触价，继续观察。"))
         self.assertNotIn(PRIOR["guidance"], str(detail))
         self.assertEqual(
             (item["tokens"], detail["inputTokens"], detail["outputTokens"]), (1530, 980, 550)
@@ -561,7 +563,7 @@ class DecisionFeedTests(TestCase):
         self.assertEqual(review["outcome"], "已更新")
         self.assertEqual(review["before"], initial.style)
         self.assertEqual(review["after"], PRIOR["guidance"])
-        self.assertEqual(review["reason"], PRIOR["evidence"])
+        self.assertEqual(review["reason"], detail["reason"])
         self.assertEqual(review["detail"], PRIOR["check"])
         for row in data["decisions"]:
             self.assertEqual(row["tokens"], 1530)

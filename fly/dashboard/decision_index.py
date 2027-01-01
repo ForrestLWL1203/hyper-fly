@@ -27,7 +27,7 @@ from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
     _config_leverage, _empty_reply, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
-    _stale_execution, _text, _wake_detail,
+    _stale_execution, _text, _wake_detail, _REVIEW_COLUMNS, _review_reason,
 )
 
 
@@ -534,8 +534,8 @@ class DecisionIndex:
                             self._lookup.add(rid)
                         self._attempt_end = end
                 if "reviews_v1" in tables:
-                    for cid, end, at, raw in db.execute(
-                        """SELECT request_id,end_ms,recorded_ms,reply FROM reviews_v1
+                    for cid, end, at, raw, facts in db.execute(
+                        f"""SELECT {_REVIEW_COLUMNS} FROM reviews_v1
                            WHERE session=? AND end_ms>? ORDER BY end_ms""",
                         (session, self._reply_end),
                     ):
@@ -548,7 +548,7 @@ class DecisionIndex:
                         except ValueError:
                             self._review(rid, end, status="INVALID_REPLY")
                             continue
-                        self._reviews[rid] = at, answer["evidence"], answer["check"]
+                        self._reviews[rid] = at, _review_reason(facts, answer["evidence"]), answer["check"]
                         self._review(rid, end)
                         self._hot[end] = rid
                 # Retention removes proposals, never claims or activation

@@ -602,7 +602,7 @@ class Store:
                         (key, batch),
                     ).fetchone()
                     if row:
-                        prior.identities[key] = engine._canonical(_unpack(row[0]).payload)
+                        prior.identities[key] = engine.identity_payload(_unpack(row[0]).payload)
         expected = self.db.execute(
             "SELECT records_hash,state_hash FROM batches WHERE id=?", (batch,)
         ).fetchone()
@@ -813,7 +813,7 @@ class Store:
                         (key,),
                     ).fetchone()
                     if row:
-                        prior.identities[key] = engine._canonical(_unpack(row[0]).payload)
+                        prior.identities[key] = engine.identity_payload(_unpack(row[0]).payload)
                 elif event.kind == "Init":
                     # The reducer detects a second Init by counting identities.
                     row = self.db.execute(

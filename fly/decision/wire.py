@@ -68,6 +68,8 @@ def _trade_fields(obj, allowed, item):
                 validate_entry_trigger(obj["trigger"])
             except (TypeError, ValueError) as exc:
                 raise nested_error(exc, "trigger", code="INVALID_ENTRY_TRIGGER") from None
+            if "min_flow_pct" in obj["trigger"] and (item.get("idle_wait") or {}).get("setup_rules") != 1:
+                raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", "trigger.min_flow_pct")
             allowed.add("trigger")
         # Invalid optional evidence is unknown. Never infer it from next_min or
         # reconstruct it from an untrusted explanation.
@@ -174,12 +176,14 @@ def _entry_reviews(obj, policy):
         if not isinstance(candidate, dict):
             skipped["format"] += 1
             continue
-        if "id" in candidate:
+        if "id" in candidate or ("setup" in candidate and policy.get("setup_rules") != 1):
             skipped["extra"] += 1
             continue
         w = dict(candidate, id=f"w{i}")
         if reason := _review_problem(w):
             skipped[reason] += 1
+        elif "setup" in w and any(_UNSAFE.search(w["setup"][k]) for k in ("confirm", "invalid_if")):
+            skipped["format"] += 1
         elif w["direction"] in policy.get("reviewed", ()):
             skipped["reviewed"] += 1
         else:
@@ -254,6 +258,17 @@ def decode(choice, item) -> dict:
         idle = item.get("idle_wait") or {}
         if (item.get("held") is False and item.get("strategy") and item.get("execution_plan") == 1
                 and idle.get("price_path") == 2 and idle.get("field_rules") == 1):
+            if idle.get("setup_rules") == 1 and idle.get("reviewed"):
+                allowed.add("cancel_other")
+                check(type(obj.get("cancel_other", False)) is bool, "INVALID_FIELDS")
+                if idle.get("review_setup"):
+                    allowed.add("change")
+                    text = obj.get("change")
+                    if not (type(text) is str and text.strip() and text.isprintable()
+                            and len(text) <= 120 and not _UNSAFE.search(text)
+                            and not re.fullmatch(r"(?:盈亏|盈利|净|利润|收益)?空间不足|继续等待|条件未达标|未达标",
+                                                 text.strip(" 。！"))):
+                        raise FieldError("INVALID_FIELDS", "missing" if text is None else "invalid", "change")
             for key in ENTRY_REFERENCES:
                 if key in obj and valid_entry_reference(key, obj[key]):
                     obj.pop(key)

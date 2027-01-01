@@ -11,7 +11,7 @@ from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, 
 from fly.precision import CONTEXT, ZERO, decimal
 from fly.protection import exit_price
 from fly.wake.scheduler import idle_account
-from .entry_memory import reservation
+from .entry_memory import economics, reservation
 from .field_issue import ExitCorrection
 from .ledger import can_cancel
 from .legs import validate_stop, validate_trade
@@ -373,6 +373,11 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
         if "review_vote" in data:
             notes["review_vote"] = data.pop("review_vote")
     watch = data.pop("watch", [])
+    for key in ("cancel_other", "change"):
+        if key in data:
+            notes[key] = data.pop(key)
+    if any("setup" in c for c in watch):
+        notes["setup_estimates"] = {c["id"]: economics(c, state.config) for c in watch if "setup" in c}
     review = data.pop("review_after_cancel", False)
     cmd = dict(
         command_id=ticket.command_id,

@@ -288,6 +288,18 @@ class OpportunityTests(unittest.TestCase):
         self.assertEqual([case["issued_ms"] for case in report["cases"]], [1, 3, 2, 4])
         self.assertEqual(report["summary"]["entry_watch_results"], {"WAIT": 1})
 
+    def test_early_hit_survives_bigger_neighbouring_move_and_recent_wait(self):
+        tape = Tape()
+        decisions = [wait(i) for i in range(1, 5)]
+        for row in decisions:
+            tape.tick(row["issued_ms"], 100, row)
+        for row in (decisions[1], decisions[3]):
+            row["entry_watch"] = dict(triggered_by=["hl 条件命中"], prior_review="原目标与失效价")
+        for i, px in enumerate([95, 97, 107, 101], 1):
+            tape.tick(HOUR + i, px)
+        cases = tape.probe.finish(decisions)["cases"]
+        self.assertEqual([row["issued_ms"] for row in cases[:2]], [4, 2])
+
     def test_hourly_contrasts_and_latest_keep_one_distinct_short_move(self):
         tape = Tape()
         decisions = [wait(i) for i in range(1, 8)]

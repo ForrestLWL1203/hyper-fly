@@ -115,6 +115,7 @@ def _entry_terms(f, *, gtc):
         return _legacy_entry_terms(f)
     can_open = "OPEN" in f["ledger"]["actions"]
     precise = f["idle_wait"].get("path_rules") == 1
+    setup = f["idle_wait"].get("setup_rules") == 1
     terms = []
     if can_open:
         terms.append("现在入场用OPEN单笔IOC，不带trigger")
@@ -127,8 +128,11 @@ def _entry_terms(f, *, gtc):
             terms.append("只差成交价用OPEN挂" + ("GTC或ALO" if gtc else "ALO"))
         if f["protocol"].get("entry_trigger") == 1:
             terms.append(
-                "只差HL成交价路径则预授权OPEN单笔IOC，顶层trigger只含operator、value、ttl_ms，可选then。"
-                "首价须尚未满足。trigger.ttl_ms自登记起60000～3600000整数毫秒，覆盖预期触价及执行延迟。"
+                "只差HL成交价路径则预授权OPEN单笔IOC，顶层trigger只含operator、value、ttl_ms，可选then"
+                + ("和min_flow_pct。若仅需价位及同向成交确认，直接用此授权。min_flow_pct为1～100整数，"
+                   "末价条件和完整5m主动BTC占比(多买空卖)≥该值须在同一新逐笔上成立，未满足继续等至到期。"
+                   "不要求成交占比则省略。其他文字条件程序不执行" if setup else "")
+                + "。首价须尚未满足。trigger.ttl_ms自登记起60000～3600000整数毫秒，覆盖预期触价及执行延迟。"
                 "多单limit_px≥末价且止损低于整条路径，空单相反。触发前可撤，命中过风控执行一次，不再询问。"
                 "勿带watch、legs、replaces_order_id、rest_ttl_ms或on_expiry"
                 + ("" if precise else "。条件单next_min优先15")
@@ -138,6 +142,8 @@ def _entry_terms(f, *, gtc):
     terms.append(
         "WAIT默认只定时。到价还需新证据才给顶层watch数组，仅复核。每项仅含metric(HL的price成交/mark标记/mid中价)、"
         "operator、value、可选then，以及必填的direction(LONG/SHORT)和check(flow主动成交/depth盘口深度/oi持仓量)。"
+        + ("交易候选每项必须另含setup对象，内含limit_px最差入场、target_px目标、stop_mark_px止损(价格串)，"
+           "confirm核对标准及invalid_if失效条件(各≤80字)。程序按原价试算成本。" if setup else "")
         + ("各项勿填id。" if precise else "勿填id。")
         + "顶层review写各候选核对的指标、窗口和通过标准"
     )
@@ -145,8 +151,9 @@ def _entry_terms(f, *, gtc):
         terms.append(
             "watch全程同一metric。首步operator用<=或>=，value为价格串。回踩收回必须<=再用then接更高价，"
             "突破回测反之。then数组填1～2个反向交替的价格串，勿拆项、另挂首步或只写进review。单点省略then。"
-            "watch≤64项，旧提醒不自动续订。同向同源同check的相反单点会忽略。起点已满足须先离开。"
-            "路径完成且证据可用才提前复核。flow核对5m主动成交，15m可用时参考。"
+            + ("watch≤64项。定时重报原路径沿用进度。触价后WAIT保留未复核的另一方向，另报该方向则替换，"
+               "要撤掉给顶层cancel_other=true并说明。" if setup else "watch≤64项，旧提醒不自动续订。")
+            + "同向同源同check的相反单点会忽略。起点已满足须先离开。路径完成且证据可用才提前复核。flow核对5m主动成交，15m可用时参考。"
             "触价仍WAIT后15分钟内不再触价唤醒"
         )
     else:
@@ -674,6 +681,8 @@ def _body(f, short_id, mode):
                 + ("触价以登记的metric为准，勿换价源否认命中。区分触发时和当前同源价，成交可行性看最新买卖盘。"
                    if idle.get("path_rules") == 1 else "")
                 + ("达标且净优势仍在就直接OPEN，无需再等确认。" if "OPEN" in ledger["actions"] else "")
+                + ("按命中候选原约定优先，勿用其他候选或最近小时边界替换原目标。仍WAIT必给顶层change字符串≤120字，"
+                   "写原标准、现值与导致放弃的具体变化，费用和止损压力已计勿重复扣。" if idle.get("review_setup") else "")
                 + "仍WAIT须在why指出未达项、缺失项或具体新反证，缺数据写未知。本轮不续订已复核方向的提醒。"
             )
         elif (f.get("prior") or {}).get("action") == "WAIT" and "OPEN" in ledger["actions"]:
@@ -710,6 +719,8 @@ def _body(f, short_id, mode):
     if (f.get("idle_wait") or {}).get("field_rules") == 1:
         # The same frozen capability controls the gateway and the one-shot gate.
         fields = "空仓顶层必填id,action,why,next_min，勿填plan_state。WAIT另填review，可选watch，勿带委托字段。"
+        if f["idle_wait"].get("review_setup"):
+            fields += "本轮WAIT另须change，写具体变化或未达项。"
         if "OPEN" in ledger["actions"]:
             leverage = "leverage," if supports_policy(f.get("protocol", {}), 6) else ""
             fields += f"OPEN另填direction,{leverage}execution,qty,limit_px,invalid_if,plan，勿填review。"

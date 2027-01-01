@@ -297,10 +297,12 @@ def trigger_path(trigger):
     """Only the authorized, alternating price comparisons, in observation order."""
     up = trigger["operator"] == ">="
     prices = (trigger["value"], *trigger.get("then", ()))
-    return "→".join(
+    path = "→".join(
         ("≥" if up == (i % 2 == 0) else "≤") + "$" + _n(price)
         for i, price in enumerate(prices)
     )
+    pct = trigger.get("min_flow_pct")
+    return path + (f" 且5m同向主动成交≥{pct}%" if type(pct) is int else "")
 
 
 def _pending_terms(state, o):
@@ -859,6 +861,8 @@ def _strategy_lines(state, view, increases, item):
         text += " 12h内最近回合净(旧→新)" + "/".join(
             "未知" if row.get("uncertain", True) else _n(row.get("net"), 4) for row in recent
         )
+        if any(row.get("uncertain", True) for row in recent):
+            text += " 未知表示已平有行情缺口，不能比较"
     if p:
         text += f" 回合起始{_n(p.start_equity)}"
         text += f" 首仓≤{_n(cfg.first_multiple)}倍即{_n(p.start_equity * cfg.first_multiple)}"

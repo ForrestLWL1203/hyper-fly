@@ -12,7 +12,7 @@ from fly.runtime.options import read_options
 from fly.sqlite_tx import configure_connection, immediate
 from .reader import ReviewReader
 from .brief import HOUR, boundary, is_comparable, window
-from .evidence import comparison_issue, confirmed_stats, window_issue
+from .evidence import comparison_issue, confirmed_stats, insufficient_evidence, window_issue
 from .prompt import render
 from .protocol import parse_reply, style_for
 
@@ -181,6 +181,20 @@ def _prepare_brief(out, brief):
                 "style_observations",
             )
         }
+        if prior_stats.get("excluded_closed"):
+            previous["baseline"].update(ledger_closed=prior_stats["ledger_closed"],
+                                        excluded_closed=prior_stats["excluded_closed"])
+            # Repair contradicted legacy claims without erasing useful
+            # findings about decisions that were independent of the gap.
+            if insufficient_evidence(previous["evidence"], traded=True):
+                previous["evidence"] = prior.get("activity_summary") or (
+                    f"账本已平{prior_stats['ledger_closed']}回合，"
+                    f"其中{prior_stats['excluded_closed']}回合有缺口。"
+                )
+        elif prior.get("activity_summary") and insufficient_evidence(
+            previous["evidence"], traded=prior_stats.get("activity", {}).get("fills")
+        ):
+            previous["evidence"] = prior["activity_summary"]
         previous["duration_ms"] = prior["end_ms"] - prior["start_ms"]
         previous["mode"] = prior.get("schedule", {}).get("mode", "fixed")
         previous["baseline_issue"] = window_issue(prior)
@@ -191,11 +205,13 @@ def _prepare_brief(out, brief):
         previous["version"] = prior["versions"][0] if len(prior["versions"]) == 1 else None
     stats = brief["stats"]
     skip = None
-    if not brief["current_style"] or not (stats["accepted"] or brief["rounds"]):
+    observations = stats["accepted"] or brief["rounds"] or stats.get("activity", {}).get("open_rejected")
+    if not brief["current_style"] or not observations:
         skip = "NO_OBSERVATIONS"
     elif (
         stats.get("uncertain")
         and all(r["closed_ms"] is not None and r["uncertain"] for r in brief["rounds"])
+        and not stats.get("activity", {}).get("fills")
         and not brief.get("opportunities", {}).get("wait_entry_allowed")
     ):
         # No independently observed entry opportunity or reliable position
@@ -219,6 +235,9 @@ def validate(prepared, raw):
     if "strategy" in brief:
         check(request["binding"].get("strategy") == brief["strategy"], "WRONG_REVIEW_STRATEGY")
     reply = parse_reply(raw, review_id=request["id"])
+    if brief.get("activity_summary") and reply["action"] != "KEEP":
+        check(not insufficient_evidence(reply["evidence"], traded=brief["stats"]["activity"]["fills"]),
+              "INVALID_REVIEW_NOTE")
     if reply["assessment"] != "UNVERIFIED":
         check(is_comparable(brief, prepared["previous"]), "REVIEW_NOT_COMPARABLE")
     if reply["action"] == "TRY":

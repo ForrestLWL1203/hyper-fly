@@ -210,7 +210,10 @@ def validate_management(p, *, range_validator=None, position_targets=False):
 
 def validate_entry_trigger(trigger):
     """An explicit order mandate. A watch or a free text note is never one."""
-    keys(trigger, "operator value ttl_ms", "then")
+    keys(trigger, "operator value ttl_ms", "then min_flow_pct")
+    if "min_flow_pct" in trigger:
+        pct = trigger["min_flow_pct"]
+        check(type(pct) is int and 1 <= pct <= 100, "INVALID_ENTRY_TRIGGER")
     check(trigger["operator"] in (">=", "<="), "INVALID_ENTRY_TRIGGER")
     check(60_000 <= integer(trigger["ttl_ms"]) <= 3_600_000, "INVALID_TRIGGER_WINDOW")
     check(type(trigger["value"]) is str, "INVALID_ENTRY_TRIGGER")
@@ -284,6 +287,7 @@ def validate_command(p):
                   and not {"legs", "on_expiry", "rest_ttl_ms", "replaces_order_id"}.intersection(p),
                   "INVALID_ENTRY_TRIGGER")
             validate_entry_trigger(p["trigger"])
+            check("min_flow_pct" not in p["trigger"] or supports_policy(p, 8), "INVALID_ENTRY_TRIGGER")
         if "complete_entry" in p:
             check(p["complete_entry"] is True, "INVALID_ENTRY_POLICY")
             opt += " complete_entry"
@@ -399,7 +403,12 @@ class Event:
             keys(p, "mark")
             positive(p["mark"])
         elif kind == "Trade":
-            keys(p, "coin block_time tid aggressor px qty")
+            keys(p, "coin block_time tid aggressor px qty", "flow5")
+            if "flow5" in p:
+                flow = p["flow5"]
+                check(type(flow) is list and len(flow) == 2 and all(
+                    type(v) is str and decimal(v) >= 0 for v in flow
+                ) and any(decimal(v) for v in flow), "INVALID_TRADE_FLOW")
             check(p["coin"] == "BTC" and p["aggressor"] in ("BUY", "SELL"), "INVALID_TRADE")
             identifier(p["tid"])
             integer(p["block_time"])

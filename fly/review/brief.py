@@ -13,7 +13,7 @@ from fly.market.paper import _observe, _Round
 from fly.model import check, integer
 from fly.precision import CONTEXT, ZERO
 from .counterfactual import ExitProbe, funding_complete
-from .evidence import adoption, comparison_issue, holding_cases, pair_summary
+from .evidence import activity_summary, adoption, comparison_issue, holding_cases, pair_summary
 from .exit_horizons import ExitHorizons
 from .opportunities import OpportunityProbe
 from .ranges import summarize_ranges
@@ -71,6 +71,9 @@ def _watch_evidence(header):
         baseline = next((line for line in header if line.startswith("上轮空仓快照（")), None)
         if baseline:
             data["prior_market"] = baseline
+    contracts = [line for line in header if line.startswith("候选原约定 ")]
+    if contracts:
+        data["original_setup"] = contracts[:2]
     for line in header:
         if line.startswith("上次已处理 "):
             try:
@@ -82,6 +85,41 @@ def _watch_evidence(header):
                 data["prior_review"] = prior["review"][:240]
             break
     return data
+
+
+def _candidate_history(rows):
+    """Persist every transition in the local brief, not in the model request.
+
+    Keep the first terms of the window, then only changed versions. A candidate
+    may span multiple review windows, and ids in a single reply can be reused.
+    """
+    history = {}
+    for row in rows:
+        notes = row.get("notes") or {}
+        if not notes.get("candidates"):
+            continue
+        watches = {item["id"]: item for item in row.get("watch") or ()}
+        for event in notes["candidates"]:
+            root = event["root"]
+            chain = history.setdefault(root, [])
+            key, status = event["id"], event["status"]
+            point = dict(at_ms=row["at_ms"], decision=row["command_id"],
+                         rev=event["rev"], status=status)
+            if "step" in event:
+                point["step"] = event["step"]
+            if status in ("NEW", "REVISE", "CARRY", "RENEW") and key in watches:
+                if not chain or status in ("NEW", "REVISE"):
+                    point["terms"] = watches[key]
+                    if "setup" not in watches[key]:
+                        point["review"] = event.get("review", notes.get("review"))
+                    if estimate := notes.get("setup_estimates", {}).get(key):
+                        point["estimate"] = estimate
+            elif status in ("REVIEWED", "OPEN"):
+                point["why"] = notes.get("change") or notes.get("why")
+                if row.get("entry_watch"):
+                    point["hit"] = row["entry_watch"]
+            chain.append(point)
+    return history
 
 
 def _trace(log, batch, now, frames, results, state, start):
@@ -429,6 +467,22 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
             )
             if missing:
                 stats["missing_funding_rounds"] = missing
+        # Distinguish decisions, orders, fill fragments and completed rounds.
+        # Include fills from earlier authorizations but never from a later cut.
+        window_fills = [f for f in state.fills if start <= f["time_ms"] < end]
+        opened = {r["command_id"] for r in rows
+                  if r["action"] == "OPEN" and r["outcome"] in ("APPROVED", "ACCEPTED")}
+        filled = {state.orders[f["order_id"]].decision_id for f in window_fills}
+        open_rejected = sum(r["action"] == "OPEN" and r["outcome"] == "REJECTED" for r in rows)
+        stats["activity"] = dict(
+            open_approved=len(opened), open_filled=len(opened & filled), open_rejected=open_rejected,
+            fills=len(window_fills), filled_orders=len({f["order_id"] for f in window_fills}),
+            volume_btc=sum((f["qty"] for f in window_fills), ZERO),
+            opened=sum(not r["seeded"] and start <= r["opened_ms"] < end for r in rounds),
+            ledger_closed=len(closed),
+            excluded_closed=sum(r["uncertain"] and not r["seeded"] and r["closed_ms"] is not None
+                                for r in rounds),
+        )
         stats.update(
             partial=first > start or bool(interruptions),
             interruptions=interruptions,
@@ -464,7 +518,10 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
                     through_batch=through,
                     stats=stats,
                     opportunities=evidence["summary"],
+                    **({"activity_summary": activity_summary(stats, evidence["summary"])}
+                       if trader in STRATEGIES else {}),
                     entry_cases=evidence["cases"],
+                    **({"candidate_history": chains} if (chains := _candidate_history(rows)) else {}),
                     rounds=rounds,
                     waits=waits,
                     versions=versions,

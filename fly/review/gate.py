@@ -41,6 +41,7 @@ def summary(brief):
         start_ms=brief["start_ms"],
         end_ms=brief["end_ms"],
         closed=stats["closed"],
+        **({"ledger_closed": stats["ledger_closed"]} if stats.get("excluded_closed") else {}),
         wins=stats["wins"],
         losses=stats["losses"],
         net_closed_usd=_value(stats["net_closed_usd"]),
@@ -79,6 +80,8 @@ def _row(row, version):
         _n(row["wait_entry_allowed"]),
     )
     flags = (" 跨窗整单" if row["cross_window"] else "") + (" 数据不全" if row["incomplete"] else "")
+    if "ledger_closed" in row:
+        flags += f" 账本已平{integer(row['ledger_closed'])}，其中可核实{row['closed']}"
     if row.get("mixed"):
         flags += " 多版本"
     elif row.get("version") != version:

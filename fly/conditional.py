@@ -85,7 +85,12 @@ def in_transit_until(s):
         return s.timers["ARRIVE/" + o.order_id][0]
 
 
-def on_trade(r, px):
+def needs_flow(s):
+    o = _pending(s)
+    return bool(o and o.awaiting_trigger and "min_flow_pct" in o.trigger)
+
+
+def on_trade(r, px, flow5=None):
     s = r.s
     o = _pending(s)
     if not o or s.trade_ms <= o.created_ms:
@@ -107,11 +112,21 @@ def on_trade(r, px):
     above = (path["operator"] == ">=") != bool(o.trigger_step % 2)
     if (px < threshold if above else px > threshold):
         return
+    evidence = {}
+    if o.trigger_step == len(remaining) and "min_flow_pct" in path:
+        # No rounding, interpolation or reuse of an earlier qualifying print.
+        if flow5 is None:
+            return
+        buy, sell = map(decimal, flow5)
+        same = buy if o.side > 0 else sell
+        if buy + sell <= 0 or same * 100 < path["min_flow_pct"] * (buy + sell):
+            return
+        evidence.update(flow5=flow5, min_flow_pct=path["min_flow_pct"])
     # One distinct, sequenced print per step. No interpolation between ticks.
     o.trigger_step += 1
     r.trigger_dirty = True
     r.record("ENTRY_TRIGGER_STEP", order_id=o.order_id, step=o.trigger_step,
-             trade_ms=s.trade_ms, observed=px, threshold=threshold)
+             trade_ms=s.trade_ms, observed=px, threshold=threshold, **evidence)
     if o.trigger_step > len(remaining):
         o.triggered_ms = s.now
         r.schedule("ARRIVE", o.order_id, s.now + s.config.order_latency_ms)

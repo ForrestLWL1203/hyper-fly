@@ -78,7 +78,7 @@ def validate_watch(p, now, *, idle=False, allow_check=False):
         check(integer(p["until_ms"]) > now, "WATCH_EXPIRED")
     optional = "venue then direction" if idle else "venue"
     if idle and allow_check:
-        optional += " check"
+        optional += " check setup"
     seen = set()
     for c in conditions:
         keys(c, "id metric operator value", optional)
@@ -99,6 +99,17 @@ def validate_watch(p, now, *, idle=False, allow_check=False):
         if "check" in c:
             check("direction" in c and isinstance(c["check"], str)
                   and c["check"] in WATCH_CHECKS, "INVALID_WATCH_CHECK")
+        if "setup" in c:
+            setup = c["setup"]
+            keys(setup, "limit_px target_px stop_mark_px confirm invalid_if")
+            check("check" in c, "INVALID_SETUP")
+            for k in ("confirm", "invalid_if"):
+                text = setup[k]
+                check(type(text) is str and text.isprintable() and text.strip() and len(text) <= 80,
+                      "INVALID_SETUP")
+            entry, target, stop = (positive(setup[k]) for k in ("limit_px", "target_px", "stop_mark_px"))
+            check(stop < entry < target if c["direction"] == "LONG" else target < entry < stop,
+                  "INVALID_SETUP")
         if "then" in c:
             path = c["then"]
             check(type(path) is list and 1 <= len(path) <= 2, "INVALID_WATCH_PATH")
@@ -268,11 +279,12 @@ class Watch:
             until_ms=self.until,
             active=sorted(self.edge.active),
             **({"steps": dict(self.steps)} if self.steps else {}),
+            **({"links": deepcopy(self.links)} if self.links else {}),
         )
 
     @classmethod
     def from_dict(cls, data, *, allowed_metrics=None):
-        keys(data, "version seq conditions until_ms active", "steps")
+        keys(data, "version seq conditions until_ms active", "steps links")
         check(integer(data["version"]) == 1, "INVALID_WATCH_VERSION")
         payload = dict(conditions=deepcopy(data["conditions"]))
         if data["until_ms"] is not None:
@@ -294,11 +306,22 @@ class Watch:
             check(name in paths and name not in watch.edge.active
                   and integer(step, minimum=1) <= paths[name], "INVALID_WATCH_STEPS")
             watch.steps[name] = step
+        links = data.get("links", {})
+        check(type(links) is dict, "INVALID_WATCH_LINK")
+        for key, link in links.items():
+            keys(link, "root rev", "review")
+            identifier(link["root"])
+            integer(link["rev"], minimum=1)
+            text = link.get("review", "")
+            check(key in ids and type(text) is str and len(text) <= 240
+                  and text.isprintable(), "INVALID_WATCH_LINK")
+            watch.links[key] = deepcopy(link)
         if allowed_metrics is not None:
             watch.conditions = [c for c in watch.conditions if c["metric"] in allowed_metrics]
             keep = {c["id"] for c in watch.conditions}
             watch.edge.active = {k: v for k, v in watch.edge.active.items() if k in keep}
             watch.steps = {k: v for k, v in watch.steps.items() if k in keep}
+            watch.links = {k: v for k, v in watch.links.items() if k in keep}
         return watch
 
     def replace(self, payload, seq):
@@ -307,6 +330,148 @@ class Watch:
         self.seq = seq
         self.edge = Edge()
         self.steps = {}
+        self.links = {}
+        self._shadow = self._review_ms = None
+        self._reviewed = set()
+        self._hit_ids = set()
+
+    @property
+    def tracking(self):
+        return bool(self.conditions or self._shadow)
+
+    def begin_review(self, request, seq):
+        """Detach reminders while the model is thinking. There is no trading authority here."""
+        if self._shadow is not None and self._review_ms == request["at_ms"]:
+            return
+        if self._shadow and set(request["reasons"]) <= {"RETRY", "RECOVERY"}:
+            # A rejected reply cannot turn a fresh snapshot into a fresh
+            # trading thesis. These are old terms, never new price hits.
+            prior = [c for c in self._shadow.conditions if c["id"] in self._hit_ids and "setup" in c]
+            if prior:
+                request["retry_setups"] = deepcopy(prior)
+            return
+        preserve = (all(r in ("SCHEDULED", "watch") or r.startswith("CALENDAR_")
+                        for r in request["reasons"]) and self.enabled(request["at_ms"])
+                    and all("direction" in c and "check" in c for c in self.conditions))
+        shadow = deepcopy(self) if preserve else None
+        self.replace({"conditions": []}, seq)
+        if shadow:
+            # Re-evaluate the last leg of a pending path on fresh evidence.
+            # Do not clear an edge that was already true on initial registration.
+            pending = set(request.get("pending_watch", ()))
+            for c in shadow.conditions:
+                key = c["id"]
+                if key in pending:
+                    shadow.edge.active.pop(key, None)
+                    if c.get("then"):
+                        shadow.steps[key] = len(c["then"])
+            self._shadow = shadow
+            self._review_ms = request["at_ms"]
+            hits = [h for h in request["observations"] if h.get("reason") == "watch"]
+            self._reviewed = {h["direction"] for h in hits if h.get("direction")}
+            self._hit_ids = {h["watch_id"] for h in hits if h.get("watch_id")}
+            # The prompt samples the first two paths on timed reviews. Report
+            # their real progress at this cut, not the state at reply time.
+            if not hits:
+                progress = {}
+                for c in shadow.conditions[:2]:
+                    key = c["id"]
+                    step = shadow.steps.get(key, 0)
+                    rev = shadow.links.get(key, {}).get("rev", 1)
+                    if step or rev > 1 or key in pending:
+                        progress[key] = dict(step=step, rev=rev, pending=key in pending)
+                if progress:
+                    request["watch_progress"] = progress
+
+    def conclude(self, command, notes):
+        """End the observation lineage on admission, without implying a fill."""
+        old = self._shadow
+        if old and old.links and command["action"] == "OPEN":
+            notes["candidates"] = [
+                dict(id=c["id"], root=link["root"], rev=link["rev"],
+                     status="OPEN" if c["direction"] == command["direction"]
+                     and c["id"] in self._hit_ids else "END")
+                for c in old.conditions if (link := old.links.get(c["id"]))
+            ]
+
+    def renew(self, proposed, seq, at, notes):
+        """Link accepted versions in the journal, keeping only the current version in memory."""
+        old, reviewed, hit_ids = self._shadow, self._reviewed, self._hit_ids
+        previous = {c["id"]: c for c in old.conditions} if old else {}
+        fresh = list(proposed)
+        carried = {}
+        if reviewed and not notes.get("cancel_other"):
+            replaced = reviewed | {c["direction"] for c in fresh}
+            for key, c in previous.items():
+                if c["direction"] in replaced or len(fresh) >= 64:
+                    continue
+                name = "carry-" + str(len(fresh) + 1)
+                fresh.append(dict(c, id=name))
+                carried[name] = key
+        self.replace({"conditions": fresh}, seq)
+        inherited = set()
+        events = []
+
+        def path(c):
+            return (c["direction"], c["metric"], c["check"], c["operator"],
+                    decimal(c["value"]), *map(decimal, c.get("then", ())))
+
+        # Match exact paths before considering an unambiguous repricing.
+        matches = dict(carried)
+        available = previous.keys() - set(carried.values())
+        for c in proposed:
+            for key in sorted(available):
+                if path(c) == path(previous[key]):
+                    matches[c["id"]] = key
+                    available.remove(key)
+                    break
+        for c in proposed:
+            name, side = c["id"], c["direction"]
+            if name not in matches:
+                before = [key for key in available if previous[key]["direction"] == side]
+                after = [w for w in proposed if w["direction"] == side and w["id"] not in matches]
+                if len(before) == len(after) == 1:
+                    matches[name] = before[0]
+                    available.remove(before[0])
+        for c in fresh:
+            name = c["id"]
+            key = matches.get(name)
+            prior = previous.get(key)
+            link = old.links.get(key) if prior else None
+            same_path = prior and path(c) == path(prior)
+            status = "NEW"
+            if same_path:
+                inherited.add(name)
+                if key in old.steps:
+                    self.steps[name] = old.steps[key]
+                if key in old.edge.active:
+                    self.edge.active[name] = 1
+                unchanged = c.get("setup") == prior.get("setup")
+                if "setup" not in c and link:
+                    unchanged = link.get("review", "") == notes.get("review", "")[:240]
+                status = "RENEW" if unchanged else "REVISE"
+            elif prior:
+                status = "REVISE"
+            if name in carried:
+                status = "CARRY"
+            version = dict(root=link["root"] if link else f"p{at}-{name}",
+                           rev=link["rev"] + int(status == "REVISE") if link else 1)
+            events.append(dict(id=name, **version, status=status, step=self.steps.get(name, 0)))
+            if name in carried and link:
+                version = link
+                if "review" in link:
+                    events[-1]["review"] = link["review"]
+            elif "setup" not in c and notes.get("review"):
+                version["review"] = notes["review"][:240]
+            self.links[name] = version
+        for key in sorted(available):
+            link = old.links.get(key)
+            if link:
+                events.append(dict(id=key, root=link["root"], rev=link["rev"],
+                                   status="REVIEWED" if key in hit_ids else "END"))
+        if events:
+            notes["candidates"] = events
+        return inherited
 
     def enabled(self, t):
         return bool(self.conditions and (self.until is None or t < self.until))
@@ -314,12 +479,18 @@ class Watch:
     def before_trade(self, market, t):
         # The first new print can itself reveal the transport outage. Check
         # before it replaces the timeout watermark and starts a new window.
+        if self._shadow:
+            self._shadow.before_trade(market, t)
         if self.steps and not market.venues["hl"].flow_connected(t):
             for c in self.conditions:
                 if c["metric"] == "price":
                     self.steps.pop(c["id"], None)
 
-    def evaluate(self, market, *, as_of=None):
+    def evaluate(self, market, *, as_of=None, deferred=False):
+        if self._shadow:
+            # Keep watching the intermediate legs without dispatching another
+            # request. Final evidence must still be valid at re-arm time.
+            self._shadow.evaluate(market, as_of=as_of, deferred=True)
         now = market.now if as_of is None else integer(as_of, minimum=market.now)
         if not self.enabled(now):
             return []
@@ -346,6 +517,8 @@ class Watch:
             level = decimal(threshold)
             above = (c["operator"] == ">=") != bool(step % 2)
             met = value >= level if above else value <= level
+            if deferred and met and step == len(tail):
+                continue
             item = self.edge.hit(
                 c["id"],
                 int(met),
@@ -368,6 +541,10 @@ class Watch:
                     item["direction"] = c["direction"]
                 if "check" in c:
                     item["check"] = c["check"]
+                if key in self.links:
+                    item["candidate"] = deepcopy(self.links[key])
+                if "setup" in c:
+                    item["setup"] = deepcopy(c["setup"])
                 item["watch_id"] = item["reason"]
                 item["reason"] = "watch"
                 item["threshold"] = threshold

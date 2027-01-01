@@ -18,7 +18,7 @@ from fly.strategies import STRATEGIES
 from fly.wake import WakePolicy
 from fly.wake.scheduler import IDLE_WAIT, idle_account
 from . import protocol
-from .entry_memory import cadence, comparison_line, snapshot as entry_snapshot
+from .entry_memory import cadence, comparison_line, setup_line, snapshot as entry_snapshot
 from .entry_quotes import entry_quote_hint
 from .add_preview import preview
 from .field_issue import describe
@@ -235,6 +235,8 @@ def _trigger(request, refs, now, *, entry_prices=None):
                     line += " 原候选" + ("做多" if event["direction"] == "LONG" else "做空")
                 if evidence := WATCH_CHECKS.get(str(event.get("check"))):
                     line += " 待核对" + evidence
+                    if link := event.get("candidate"):
+                        line += f" {link['root']}v{link['rev']}"
                     if entry_prices is not None and event["venue"] == "hl":
                         # The trigger may precede dispatch. Preserve the observed
                         # touch; compare with the same feed at the current cut.
@@ -448,12 +450,29 @@ def freeze(
                         opening["notes"] if opening and opening["plan_id"] == closed["plan_id"] else None
                     )
                 elif entry_reference and (prior or {}).get("action") == "WAIT":
-                    view["lines"].append(comparison_line(entry_reference, now, hits))
+                    progress = (request or {}).get("watch_progress", {})
+                    view["lines"].append(comparison_line(entry_reference, now, hits, progress))
                 data["idle_wait"] = dict(
                     min_minutes=IDLE_WAIT.min_minutes, max_minutes=IDLE_WAIT.max_minutes,
                     default_minutes=IDLE_WAIT.default_minutes,
-                    price_path=2, field_rules=1, path_rules=1,
+                    price_path=2, field_rules=1, path_rules=1, setup_rules=1,
                 )
+                if not stopped:
+                    for hit in hits:
+                        if original := hit.get("candidate", {}).get("review"):
+                            if original != (prior or {}).get("review"):
+                                view["lines"].append(f"候选原约定 {hit.get('direction')} {original}")
+                    retry = (request or {}).get("retry_setups", [])
+                    if retry:
+                        view["lines"].append("上次触价回复未采纳，按新盘口核对原条件，旧触价不代表当前达标。")
+                        data["idle_wait"]["reviewed"] = sorted({c["direction"] for c in retry})
+                    setups = hits or retry or (entry_reference or {}).get("paths", [])
+                    current = entry_snapshot(market) if hits or retry else None
+                    for candidate in setups:
+                        if "setup" in candidate:
+                            view["lines"].append(setup_line(candidate, state.config, current))
+                            if hits or retry:
+                                data["idle_wait"]["review_setup"] = 1
                 if "OPEN" in view["actions"] and not closed:
                     data["idle_wait"].update(cadence(market, request, entry_reference, idle_extended))
                 if hits:

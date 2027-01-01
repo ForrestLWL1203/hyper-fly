@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from decimal import Decimal, localcontext
+import re
 
 from fly.precision import CONTEXT, ZERO
 
@@ -15,6 +16,8 @@ def confirmed_stats(brief):
     stats = brief["stats"]
     if not stats.get("uncertain"):
         return stats
+    excluded = [r for r in brief["rounds"] if r["closed_ms"] is not None
+                and r["uncertain"] and not r["seeded"]]
     nets = [
         Decimal(row["net_usd"])
         for row in brief["rounds"]
@@ -25,6 +28,10 @@ def confirmed_stats(brief):
     with localcontext(CONTEXT):
         return dict(
             stats,
+            ledger_closed=len(nets) + len(excluded),
+            excluded_closed=len(excluded),
+            gap_examples=[{k: row.get(k) for k in ("side", "opened_ms", "closed_ms", "exit_reason")}
+                          for row in excluded[-3:]],
             closed=len(nets),
             wins=sum(n > 0 for n in nets),
             losses=sum(n < 0 for n in nets),
@@ -34,6 +41,50 @@ def confirmed_stats(brief):
             fees_usd=None,
             funding_usd=None,
         )
+
+
+def activity_summary(stats, opportunities):
+    """A factual prefix independent of free text, including pre-upgrade reviews."""
+    a = stats.get("activity") or {}
+    closed = stats["closed"]
+    waits = opportunities.get("wait_entry_allowed", 0)
+    if not stats.get("uncertain") and (not a or closed >= MIN_CLOSED_ROUNDS):
+        return ""
+    parts = []
+    if a:
+        parts.extend((f"新开{a['opened']}回合", f"实际成交{a['fills']}笔"))
+    parts.append(f"账本已平{closed}回合")
+    if stats.get("uncertain"):
+        parts.append(f"{stats['uncertain']}回合有数据缺口")
+        if "excluded_closed" in a:
+            parts.append(f"可核实已平{closed - a['excluded_closed']}回合")
+    if waits:
+        parts.append(f"可开仓时等待{waits}次")
+        declined = opportunities.get("entry_watch_results", {}).get("WAIT", 0)
+        if declined:
+            parts.append(f"其中触价后仍等待{declined}次")
+    if a and (waits or a["open_approved"]):
+        parts.append(f"开仓获准{a['open_approved']}次，窗内实成{a['open_filled']}次")
+    if rejected := a.get("open_rejected"):
+        parts.append(f"开仓被拒{rejected}次")
+    if waits and a and not (a["open_approved"] or a.get("open_rejected") or stats.get("rejected")):
+        if not opportunities.get("entry_watch_wakes") and not declined:
+            parts.append("未触发开仓复核" if opportunities.get("wait_entry_with_watch") else "未登记价格提醒")
+        parts.append("未提交开仓指令")
+    elif not waits and opportunities.get("wait_flat_restricted"):
+        parts.append(f"无开仓权限时等待{opportunities['wait_flat_restricted']}次")
+    return "，".join(parts) + "。"
+
+
+def insufficient_evidence(text, *, traded):
+    """Detect bare non-answers and explicit denials, not unfilled individual orders."""
+    text = text.replace(" ", "").strip("。，；")
+    if re.fullmatch(r"(?:本[轮窗期])?(?:交易)?样本(?:量)?(?:不足|太少|过少)(?:，?无法(?:评估|判断|比较|复盘))?", text):
+        return True
+    return bool(traded and re.match(
+        r"^(?:本(?:轮|窗|期|周期|窗口|回合))?(?:没有|未发生|无|零|未)(?:任何|实际)?(?:交易|成交|可比平仓或成交回合)(?:[，。；、]|$)",
+        text,
+    ))
 
 
 def _fills(state):

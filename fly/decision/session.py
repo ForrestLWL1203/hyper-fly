@@ -388,7 +388,7 @@ class Session:
         self.attempt = self.attempt + 1 if retry else 0
         self.alarm = None
         self._exit_retry = None
-        self.watch.replace(dict(conditions=[]), self.feed.cursor)
+        self.watch.begin_review(request, self.feed.cursor)
         self.log["wake"] = request
         self.log["model"] = self.model
         self.log["attempt"] = self.attempt
@@ -580,7 +580,7 @@ class Session:
             batch.append(Event(f"{source}:{seq}", seq, now, kind, payload, stamp))
 
         samples = []
-        hits, conditions = self.feed.ingest(group, self.watch, append, samples=samples)
+        hits, conditions = self.feed.ingest(group, self.watch, append, samples=samples, state=self.state)
         if samples:
             self.log["lead_lag"] = samples
         external = self.alerts.poll(now)

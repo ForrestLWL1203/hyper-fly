@@ -1,7 +1,7 @@
 """One historical observation for a flat WAIT. No orders or scheduler state."""
 
 from copy import deepcopy
-from decimal import localcontext
+from decimal import Decimal, localcontext
 
 from fly.market.reviews import WATCH_CHECKS, validate_watch
 from fly.model import check, integer, keys
@@ -124,7 +124,7 @@ def validate(reference):
             check(decimal(value) <= 100, "INVALID_ENTRY_REFERENCE")
 
 
-def comparison_line(reference, now, hits):
+def comparison_line(reference, now, hits, progress=None):
     elapsed = integer(now - reference["at_ms"])
     v = reference["values"]
     with localcontext(CONTEXT):
@@ -136,7 +136,11 @@ def comparison_line(reference, now, hits):
             count = reference["count"]
             parts.append(f"当时登记{count}条提醒" + ("，仅列前两条" if count > _SAMPLE else ""))
             for c in reference["paths"]:
-                parts.append(f"{c['direction']} {c['metric']}{trigger_path(c)} {c['check']}")
+                path = f"{c['direction']} {c['metric']}{trigger_path(c)} {c['check']}"
+                if status := (progress or {}).get(c["id"]):
+                    suffix = "末价已到，待复核" if status["pending"] else f"已完成{status['step']}步"
+                    path += f" v{status['rev']} {suffix}"
+                parts.append(path)
         compared = hits or reference["paths"]
         for key, label in _PRICES.items():
             if any(c.get("metric") == key for c in compared):
@@ -154,3 +158,40 @@ def comparison_line(reference, now, hits):
         if "oi" in checks:
             parts.append("OI " + _fmt(v.get("oi"), 0, unit=" BTC"))
         return " ".join(parts)
+
+
+def economics(candidate, cfg, entry=None):
+    """USD per BTC, taker on both legs. Only stress the stop, just as admission does."""
+    setup = candidate["setup"]
+    with localcontext(CONTEXT):
+        side = 1 if candidate["direction"] == "LONG" else -1
+        price = decimal(setup["limit_px"] if entry is None else entry)
+        target = decimal(setup["target_px"])
+        exit_px = decimal(setup["stop_mark_px"]) * (1 - side * cfg.stress_bps / 10000)
+        fees = (price + target) * cfg.taker_rate
+        stop_fees = (price + exit_px) * cfg.taker_rate
+        return {k: format(v, "f") for k, v in dict(
+            fees=fees, net=side * (target - price) - fees,
+            stop_fees=stop_fees, loss=side * (price - exit_px) + stop_fees,
+        ).items()}
+
+
+def setup_line(candidate, cfg, current):
+    setup = candidate["setup"]
+    side = candidate["direction"]
+    entry = setup["limit_px"]
+
+    def estimate(price):
+        values = economics(candidate, cfg, price)
+        return "/".join(format(Decimal(values[key]), ".2f") for key in ("fees", "net", "loss"))
+
+    line = (f"候选原约定 {side} 最差入场{entry} 目标{setup['target_px']} 止损{setup['stop_mark_px']} "
+            f"通过={setup['confirm']} 失效={setup['invalid_if']} "
+            f"双边费/目标净利/压力损失USD每BTC={estimate(entry)}")
+    if current is not None:
+        price = current.get("ask" if side == "LONG" else "bid")
+        if price is None:
+            return line + " 现价未知"
+        outside = decimal(price) > decimal(entry) if side == "LONG" else decimal(price) < decimal(entry)
+        line += f" 当前一档{price}={estimate(price)}" + (" 超出原限价" if outside else " 限内")
+    return line + " 双边Taker，仅止损加压，未计资金费及目标滑点"

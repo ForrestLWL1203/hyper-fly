@@ -57,6 +57,16 @@ def _examples(rows):
     # Select contrasts on one horizon. A short-lived spike must not supply a
     # missing sign or a "quiet" example when hourly evidence is available.
     field = "after_1h_bps" if any(r["after_1h_bps"] is not None for r in rows) else "after_15m_bps"
+    hits = [r for r in rows if r.get("triggered_by")]
+    if len(hits) > 1:
+        # Contrast actual rechecks, not the adjacent, earlier reservation.
+        for horizon in ("after_1h_bps", "after_15m_bps"):
+            measured_hits = [r for r in hits if r[horizon] is not None]
+            if measured_hits:
+                keep(max(measured_hits, key=lambda r: abs(r[horizon])))
+                break
+        if len(selected) < 2:
+            keep(hits[-2])
     measured = [r for r in rows if r[field] is not None]
     if measured:
         for negative in (False, True):
@@ -80,7 +90,7 @@ def _examples(rows):
             default=None,
         )
         if short:
-            examples.insert(1, short)
+            examples.insert(2 if len(hits) > 1 else 1, short)
     return examples
 
 
@@ -223,11 +233,13 @@ class OpportunityProbe:
             hl_mark=market,
         )
         minutes, candidates, outcomes = Counter(), [], Counter()
-        checks = Counter()
+        checks, revisions = Counter(), Counter()
         for row in rows:
             accepted = row["outcome"] in ("ACCEPTED", "APPROVED")
             if "entry_watch" in row:
                 outcomes[row["action"] if accepted else "REJECTED"] += 1
+            for step in (row.get("notes") or {}).get("candidates", ()):
+                revisions[step["status"]] += 1
             if row["held"] or row["action"] != "WAIT" or not accepted:
                 continue
             actions = row.get("actions")
@@ -268,6 +280,7 @@ class OpportunityProbe:
                     style_hash=row["style_hash"],
                     why=notes.get("why"),
                     review=notes.get("review"),
+                    **({"change": notes["change"]} if notes.get("change") else {}),
                     style_use=notes.get("style_use"),
                     watch_count=len(watch) if watch is not None else None,
                     watch_sample=_watch_sample(watch),
@@ -280,6 +293,8 @@ class OpportunityProbe:
                 )
             )
         summary["next_min_counts"] = dict(minutes)
+        if revisions:
+            summary["candidate_events"] = dict(revisions)
         if checks:
             summary["watch_checks"] = dict(checks)
         if outcomes:

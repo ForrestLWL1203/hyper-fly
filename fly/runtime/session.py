@@ -423,7 +423,7 @@ class LiveSession(Session):
         if not self._group:
             self._group = _Group(self._now)
         group = self._group
-        hits, conditions = self.feed.ingest([row], self.watch, group.append, samples=group.samples)
+        hits, conditions = self.feed.ingest([row], self.watch, group.append, samples=group.samples, state=self.state)
         if (
             self._warm_until and row["venue"] == "hl" and row["kind"] == "gap"
             and row["payload"].get("stream") == "history" and not row["payload"].get("active")
@@ -994,7 +994,7 @@ class LiveSession(Session):
         now = self.state.now
         # The crossing is already captured. Even if the worker or HL is not
         # ready yet, a second tick cannot consume the same decision twice.
-        self.watch.replace(dict(conditions=[]), self.feed.cursor)
+        self.watch.begin_review(request, self.feed.cursor)
         if self.protection_only or self._warming(now):
             self.starting = False
             self.deferred = True

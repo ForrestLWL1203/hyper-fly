@@ -13,7 +13,7 @@ from decimal import Decimal, localcontext
 from itertools import chain, groupby
 from pathlib import Path
 
-from fly import diagnostics, engine, execution_plan
+from fly import conditional, diagnostics, engine, execution_plan
 from fly.decision.field_issue import ExitCorrection
 from fly.model import Event, check, identifier, integer, keys, validate_command
 from fly.precision import CONTEXT, ZERO, decimal, lot
@@ -121,11 +121,19 @@ class _Decision:
         else:
             self.watch = [c for c in self.watch if "then" not in c and "direction" not in c]
         scheduler.arm(state.now, next_min=self.next_min, after_cancel=oid, idle_wait=idle)
-        watch.replace({"conditions": self.watch}, cursor)
+        inherited = set()
+        if idle and state.config.strategy and all("check" in c for c in self.watch):
+            inherited = watch.renew(self.watch, cursor, self.at, self.notes)
+            self.watch = watch.conditions
+        else:
+            watch.conclude(self.command, self.notes)
+            watch.replace({"conditions": self.watch}, cursor)
         if not self.watch:
             return []
         if idle and self.price_cut:
             for c in self.watch:
+                if c["id"] in inherited:
+                    continue
                 price = self.price_cut.get((c.get("venue", "hl"), c["metric"]))
                 if price is not None:
                     level = decimal(c["value"])
@@ -501,7 +509,7 @@ class PaperFeed:
                     hits.append(signal)
         return None, hits
 
-    def ingest(self, group, watch, append, *, samples=None):
+    def ingest(self, group, watch, append, *, samples=None, state=None):
         hits, conditions = [], []
         for row in group:
             self.cursor = cursor = row["seq"]
@@ -511,7 +519,7 @@ class PaperFeed:
                     watch.before_trade(self.market, row["recv_ms"])
                 reason, observations = self.project(row, samples)
                 hits.extend(observations)
-                if reason is None and watch.conditions:
+                if reason is None and watch.tracking:
                     conditions.extend(watch_hits(watch, self.market, row["recv_ms"]))
             elif self._disconnected and row["kind"] == "trade":
                 # Ledger-only fixtures have no Market to reject during_gap.
@@ -540,6 +548,13 @@ class PaperFeed:
                 elif kind == "Trade" and self.print_gap:
                     append(f"market:{cursor}", "Gap", dict(stream="Trade", active=False))
                     self.print_gap = False
+                # Bind the exact rolling amounts after this accepted HL print,
+                # before projecting any later print in the same receive batch.
+                if kind == "Trade" and self.market is not None and conditional.needs_flow(state):
+                    hl = self.market.venues["hl"]
+                    if hl.flow_ready(row["recv_ms"]):
+                        totals = hl.flow.total[300]
+                        payload = dict(payload, flow5=[format(v, "f") for v in (totals.buy, totals.sell)])
                 append(f"market:{cursor}", kind, payload, stamp)
 
         return hits, conditions
@@ -596,7 +611,7 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
             seq += 1
             batch.append(Event(f"{source}:{seq}", seq, now, kind, payload, stamp))
 
-        hits, conditions = feed.ingest(group, watch, append)
+        hits, conditions = feed.ingest(group, watch, append, state=state)
         cursor = feed.cursor
         external = alerts.poll(now) if alerts else []
 
@@ -697,7 +712,7 @@ def _run(store, rows, initial, decisions, policy, wake_policy, recorder):
         )
         if request:
             wakeups.append(dict(request, through_cursor=cursor, through_batch=store.last_batch))
-            watch.replace({"conditions": []}, cursor)
+            watch.begin_review(request, cursor)
         ticket = capture(request) if recorder is not None and (request or now in starts) else None
         for decision in starts.get(now, ()):
             decision.bind(state, cursor, ticket, market=market)

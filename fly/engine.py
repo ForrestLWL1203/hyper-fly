@@ -30,6 +30,13 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def identity_payload(payload):
+    # Rolling evidence belongs to a single receive cut, not the venue's trade ID.
+    if "flow5" in payload and "tid" in payload:
+        payload = {k: v for k, v in payload.items() if k != "flow5"}
+    return _canonical(payload)
+
+
 def _identity(event):
     p = event.payload
     if event.kind == "Trade":
@@ -150,13 +157,13 @@ class Reducer:
         s.seq = event.seq
         key = _identity(event)
         if key and key in s.identities:
-            if s.identities[key] != _canonical(p):
+            if s.identities[key] != identity_payload(p):
                 self.conflict(key)
             else:
                 self.record("DUPLICATE", key=key)
             return
         if key:
-            s.identities[key] = _canonical(p)
+            s.identities[key] = identity_payload(p)
         if kind == "Init":
             check(len(s.identities) == 1, "ALREADY_INITIALIZED")
             self.record("INITIALIZED", cash=s.account.cash)
@@ -1004,7 +1011,7 @@ class Reducer:
             return
         qty = positive(p["qty"])
         check(quantize_size(qty, s.config.sz_decimals) == qty, "INVALID_TRADE_SIZE")
-        conditional.on_trade(self, px)
+        conditional.on_trade(self, px, p.get("flow5"))
         executions = matching.match_trade(s.queues, s.orders, side, px, qty, s.trade_ms)
         # A single sweep may fill several legs after an intervening add
         # changed their cost basis. Test that sweep as one possible exit.

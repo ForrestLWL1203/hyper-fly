@@ -20,6 +20,7 @@ from fly.market.reviews import WATCH_CHECKS, WATCH_SKIP_REASONS
 from fly.model import supports_policy
 from fly.models.budget import Budget, REPLY_DIAGNOSTICS, _usage
 from fly.precision import positive
+from fly.review.evidence import activity_summary, insufficient_evidence
 from fly.review.history import _path, _tables
 from fly.review.protocol import parse_reply
 from fly.runtime.accounting import billing_fields
@@ -261,7 +262,10 @@ def _skipped_watches(notes):
 
 def _wake_detail(touch, idle, result):
     if idle and result.get("action") == "WAIT" and result.get("outcome") in ("ACCEPTED", "APPROVED"):
-        return touch + _watch_note(result.get("watch", ()), hit=False) + _skipped_watches(result.get("notes"))
+        notes = result.get("notes") or {}
+        change = _text(notes.get("change"), 120)
+        return (touch + (f" 原候选未执行，{change}。" if change else "")
+                + _watch_note(result.get("watch", ()), hit=False) + _skipped_watches(notes))
     return touch
 
 
@@ -340,6 +344,34 @@ def _costs(stack, cp, out):
             return None
 
 
+# Project only bounded counts. The first column is present on new reviews.
+# Older windows still have ledger totals even when every close was excluded.
+_REVIEW_COLUMNS = """request_id,end_ms,recorded_ms,reply,
+    CASE WHEN json_valid(brief) THEN json_extract(brief,
+        '$.activity_summary', '$.stats.closed', '$.stats.uncertain',
+        '$.opportunities.wait_entry_allowed', '$.opportunities.entry_watch_results.WAIT',
+        '$.stats.activity.fills')
+    END"""
+
+
+def _review_reason(raw, evidence):
+    if not raw:
+        return evidence
+    summary, closed, uncertain, waits, declined, fills = json.loads(raw)
+    if not summary and type(uncertain) is int and uncertain > 0 and type(closed) is int:
+        summary = activity_summary(
+            dict(closed=closed, uncertain=uncertain),
+            dict(wait_entry_allowed=waits if type(waits) is int else 0,
+                 entry_watch_results=dict(WAIT=declined if type(declined) is int else 0)),
+        )
+    if not _text(summary):
+        return evidence
+    # Do not repeat a contradicted historical assertion beside verified totals.
+    if insufficient_evidence(evidence, traded=closed or fills):
+        return summary
+    return summary + evidence
+
+
 def _review_history(out, session):
     path = _path(out)
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
@@ -355,8 +387,8 @@ def _review_history(out, session):
                 if re.fullmatch("review-[0-9a-f]{64}", rid):
                     reviews[rid] = dict(end=end)
         if "reviews_v1" in tables:
-            for rid, end, at, raw in db.execute(
-                "SELECT request_id,end_ms,recorded_ms,reply FROM reviews_v1 WHERE session=?", (session,)
+            for rid, end, at, raw, facts in db.execute(
+                f"SELECT {_REVIEW_COLUMNS} FROM reviews_v1 WHERE session=?", (session,)
             ):
                 if not re.fullmatch("[0-9a-f]{64}", rid):
                     continue
@@ -367,6 +399,7 @@ def _review_history(out, session):
                     except ValueError:
                         # Preserve the attempt for billing, never expose the failed payload.
                         continue
+                    reply["evidence"] = _review_reason(facts, reply["evidence"])
                     item.update(recorded=at, reply=reply)
     return reviews
 
