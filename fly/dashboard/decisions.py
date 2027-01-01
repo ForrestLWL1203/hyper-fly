@@ -83,6 +83,14 @@ _REASON = dict(
     CANCEL_UNCONFIRMED="未确认原委托的撤单结果",
     PLAN_PENDING="上次调仓尚未完成",
     NOT_CANCELABLE="委托已失效或正在撤销",
+    REENTRY_EVIDENCE_MISSING="同向重开缺少新的收盘依据",
+    PROPOSAL_EXPIRED="入场计划已过有效期",
+    SNAPSHOT_EXPIRED="规划快照已过期",
+    PLANNING_CONTEXT_CHANGED="规划依据与当前状态不一致",
+    ALREADY_INVALID="入场条件已失效",
+    STRUCTURE_CHANGED="规划期间结构周期已切换",
+    MANDATE_CHANGED="补充方案改变了原授权范围",
+    SUPPLEMENT_EXHAUSTED="已用完本次补充机会",
 )
 _ACTIONS = {"OPEN", "ADD", "REDUCE", "CLOSE", "WAIT", "CANCEL", "PROTECT", "MANAGE"}
 _REVIEWED = {"TRY": "已更新", "KEEP": "已保留", "REVERT": "已回退"}
@@ -114,16 +122,21 @@ def _empty_reply(result):
     )
 
 
-def _stale_execution(result):
-    """A quote veto or an intentional settings change is a neutral wait."""
+def _neutral_result(result):
+    """Project superseded work separately from a market or settings wait."""
     code = result.get("reason")
     if result.get("outcome") != "REJECTED" or code not in (
-        "STALE_EXECUTION", "MARKET_GAP", "RISK_PROFILE_CHANGED"
+        "STALE_REQUEST", "STALE_EXECUTION", "MARKET_GAP", "RISK_PROFILE_CHANGED"
     ):
         return None
     action = result.get("action")
     prior = f"原计划{_ACTION[action]}。" if action in _ACTIONS else ""
-    return prior + _REASON[code] + "，未执行。"
+    why = _text((result.get("notes") or {}).get("why"))
+    if code == "STALE_REQUEST":
+        if why:
+            prior += f"原判断为“{why}”。"
+        return "SKIP", _REASON[code], prior + "旧决策已作废，未提交交易指令。"
+    return "WAIT", why or _REASON[code], prior + _REASON[code] + "，未执行。"
 
 
 def _reply_error(result):
@@ -132,8 +145,10 @@ def _reply_error(result):
     if result.get("outcome") != "REJECTED" or code not in REPLY_DIAGNOSTICS:
         return None
     notes = result.get("notes")
-    label = describe(notes.get("field_issue")) if isinstance(notes, dict) else None
-    return label or _REASON[code], "回复未通过校验，本次未提交交易指令。"
+    field = notes.get("field_issue") if isinstance(notes, dict) else None
+    if code == "REPLY_SCHEDULE" and field == "WAIT:invalid:next_min":
+        return "复核间隔无效（WAIT.next_min）", "复核间隔未通过校验，本次等待安排未生效。"
+    return describe(field) or _REASON[code], "回复未通过校验，本次未提交交易指令。"
 
 
 def _text(value, limit=240):
@@ -210,7 +225,33 @@ def _watch_note(rows, *, hit):
     return ("本次触发 " if hit else "下次提醒 ") + "、".join(prices) + "。"
 
 
+_PLAN_EVENTS = {
+    "STARTUP": "启动后首次规划", "SCHEDULED": "空仓定时规划",
+    "PLAN_EVIDENCE": "指定周期已收盘", "PLAN_SUPPLEMENT": "补充同一份计划",
+    "PLAN_ENTRY": "首笔成交", "PLAN_HOURLY": "预设管理条件满足",
+    "PLAN_BOUNDARY": "触及计划失效边界", "PLAN_HORIZON": "到达持仓期限",
+    "CALENDAR_APPROACHING": "重要日历事件临近", "CALENDAR_RELEASE": "经济数据公布",
+}
+_EXIT_EVENTS = {
+    "TAKE_PROFIT": "止盈平仓", "STOP": "止损平仓", "REDUCTION": "减仓至零",
+    "MANUAL": "手动平仓", "STYLE_SWITCH": "切换风格清仓", "LIQUIDATION": "强制平仓",
+}
+
+
+def _plan_trigger(wake):
+    # A carried receipt (PLAN_CLOSE / PLAN_MISS) did not cause a new call.
+    labels = []
+    if wake["purpose"] == "CLOSE":
+        receipt = wake.get("previous_close") or {}
+        label = _EXIT_EVENTS.get(receipt.get("reason"), "本回合已平仓")
+        labels.append(label + ("，同步规划下一轮" if "PLAN" in wake.get("roles", ()) else "，仅反馈结果"))
+    labels.extend(_PLAN_EVENTS[r] for r in wake["reasons"] if r in _PLAN_EVENTS)
+    return "、".join(dict.fromkeys(labels)) or "计划检查"
+
+
 def _wake_info(wake):
+    if wake.get("purpose") in ("PLAN", "SUPPLEMENT", "HOLD", "CLOSE"):
+        return _plan_trigger(wake), ""
     reasons = wake["reasons"]
     trigger = "、".join(dict.fromkeys(_WAKE.get(k, "行情复核") for k in reasons))
     touch = _watch_note(wake.get("observations", ()), hit=True) if "watch" in reasons else ""
@@ -489,7 +530,13 @@ def _by_plan(state, db):
     by_request = defaultdict(list)
     for order in state.orders.values():
         if order.origin in ("AI", "REPLACE", "EXPIRY") or order.usage == "DEFENSIVE_TRIM":
-            by_request[order.decision_id].append(order)
+            key = order.decision_id
+            if order.action == "OPEN" and key and key.startswith("proposal-"):
+                # The top-up inherits the original OPEN, not the later planned adds.
+                original = state.orders.get(order.parent) if order.origin == "EXPIRY" else order
+                if original:
+                    key = original.command_id
+            by_request[key].append(order)
     configs = {version: format(leverage, "f") for version, leverage in _leverages(db)}
 
     def locate(row, cmd, frame):
@@ -699,8 +746,9 @@ def _decision(cid, frame, state, locate, result, late, costs):
         nextMin=result.get("next_min"),
     )
     wake_note = _wake_detail(frame["touch"], frame["idle"], result)
-    if stale := _stale_execution(result):
-        row.update(action="WAIT", outcome="未执行", detail=stale + wake_note)
+    if neutral := _neutral_result(result):
+        display, reason, detail = neutral
+        row.update(action=display, outcome="未执行", reason=reason, detail=detail + wake_note)
         _bill(row, {"model": frame["model"], **result, **late}, costs)
         return row
     if issue := _reply_error(result):

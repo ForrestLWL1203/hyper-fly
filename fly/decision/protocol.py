@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 from fly.execution_plan import increases, pending_change, restore_room, retired
 from fly.margin import max_leverage
-from fly.model import CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, supports_policy, validate_command
+from fly.model import (CURRENT_POSITION_POLICY, ORDER_WORKSPACE, check, integer, supports_policy,
+                       validate_command, validate_leg)
 from fly.precision import CONTEXT, ZERO, decimal
 from fly.protection import exit_price
 from fly.wake.scheduler import idle_account
@@ -77,6 +78,10 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
     tier_block = bool(pos and cfg.strategy and state.fresh("Mark")
                       and state.effective_leverage > max_leverage(abs(pos) * state.mark, cfg.tiers))
     live = state.live()
+    terminal = bool(plan and plan.validity == "invalid")
+    locked = bool(plan and plan.mandate)
+    if (terminal or locked) and "ADD" in actions:
+        actions.remove("ADD")
     unsettled = cfg.strategy and pending_change(live)
     reserved = sum((o.remaining for o in live if o.reduce_only), ZERO)
     cancel = {refs[o.order_id]: o.order_id for o in state.orders.values() if can_cancel(o)}
@@ -101,7 +106,7 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
         if plan and plan.plan_id == o.plan_id and pos:
             if o.reduce_only:
                 routes = [a for a in ("REDUCE", "CLOSE") if a in actions]
-            elif plan.single_entry and o.intent_id == plan.primary_intent:
+            elif locked or terminal or (plan.single_entry and o.intent_id == plan.primary_intent):
                 # Once the entry is canceled, only its already authorized,
                 # program-managed completion belongs to that same intent.
                 continue
@@ -156,6 +161,8 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
     management = {}
     if cfg.strategy and pos:
         management["held_wait_timer"] = 1
+        if CURRENT_POSITION_POLICY >= 11:
+            management["plan_guard"] = plan.validity
     if cfg.strategy and CURRENT_POSITION_POLICY >= 8 and (not plan or plan.single_entry):
         management["slippage_pct"] = format(cfg.exit_slippage_bps / 100, "f")
         if not plan or plan.position_policy >= 8:
@@ -177,7 +184,8 @@ def permissions(state, refs, records, actions, *, executable, timeout_ms):
     if cfg.strategy and plan and not plan.exit_reason and not plan.adjustment:
         if "CLOSE" in actions or (not pos and len(cancel) > 1):
             actions.append("MANAGE")
-            if (pos and executable and not tier_block and state.mode == "RUNNING" and state.band == "NORMAL"
+            if (pos and not locked and not terminal and executable and not tier_block
+                    and state.mode == "RUNNING" and state.band == "NORMAL"
                     and not plan.protection_hold and not plan.trim_pending and not unsettled):
                 management["can_increase"] = True
                 room = restore_room(state)
@@ -298,6 +306,29 @@ def _trade(cmd, source, f, now):
     )
 
 
+def _conflicting_increase(data, p, state):
+    """Classify a decoded reply before expansion, capacity and trade preflight.
+
+    A negative judgment must survive a veto of the accompanying increase.
+    No executable leg is ever carried in the resulting journal command.
+    """
+    if data["action"] == "ADD":
+        legs = data.get("legs", [data])
+        if not isinstance(legs, dict):  # Compact ranges were validated by decode.
+            check(legs, "INVALID_LEGS")
+            for leg in legs:
+                validate_leg(leg)
+        return True
+    if data["action"] == "MANAGE":
+        for leg in data.get("replace", []):
+            order = state.orders.get(p["cancel"].get(leg["order_id"]))
+            check(order, "NOT_CANCELABLE")
+            if not order.reduce_only:
+                return True
+        return bool(data.get("add"))
+    return False
+
+
 def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=False):
     f = ticket.frame.facts
     p = f["protocol"]
@@ -344,6 +375,7 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
         execution_plan=p.get("execution_plan"),
         position_targets=p.get("position_targets"),
         market_close=p.get("market_close"),
+        management=p.get("management"),
         held_wait_timer=p.get("held_wait_timer"),
         program_budget=p.get("program_budget"),
         dynamic_add=supports_policy(p, 10),
@@ -366,15 +398,23 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
         else integer(f["now"] + integer(data.pop("ttl_ms"), minimum=1))
     )
     check(now < expiry, "EXPIRED")
-    ranges = bind_ranges(data, f, state)
+    guarded = ("plan_guard" in p and not exit_only
+               and "plan_state" not in data.get("exit_defaults", ()))
+    veto = (guarded and data["plan_state"] != "valid" and _conflicting_increase(data, p, state))
+    ranges = [] if veto else bind_ranges(data, f, state)
     data.pop("id")
     data.pop("action")
     minutes = data.pop("next_min")
     requested = minutes
     if action == "WAIT":
         minutes = reservation(item["idle_wait"], data.get("watch", []), minutes)
+        if data.get("plan_state") == "valid":
+            minutes = max(minutes, p.get("repeat_hold_min", 0))
+    if (action == "OPEN" and data.get("trigger")) or (action == "WAIT" and p.get("awaiting_trigger")):
+        minutes = max(minutes, p.get("trigger_review_min", 0))
     integer(now + minutes * 60_000)
-    notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use") if k in data}
+    notes = {k: data.pop(k) for k in (*ENTRY_NOTES, "plan_state", "review", "style_use",
+                                       "continuation", "continuation_issue", "wave", "wave_issue") if k in data}
     if requested != minutes:
         notes["requested_minutes"] = requested
     if "wait_timer" in data:
@@ -405,6 +445,12 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
         action=action,
         valid_until_ms=expiry,
     )
+    if guarded:
+        cmd.update(plan_id=f["plan_id"], plan_state=notes["plan_state"])
+    if veto:
+        cmd["revoke_only"] = True
+        validate_command(cmd)
+        return Decision(cmd, notes, [], minutes, False)
     if action == "MANAGE":
         def resolve(ref):
             oid = p["cancel"].get(ref)

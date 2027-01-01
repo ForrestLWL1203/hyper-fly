@@ -7,7 +7,7 @@ changed. Unpack under the caller's pinned database snapshot, then check its hash
 
 from base64 import b64decode, b64encode
 from dataclasses import replace
-from itertools import chain
+from operator import attrgetter, itemgetter
 import zlib
 
 from fly.model import check
@@ -45,19 +45,40 @@ def pack(state):
     return _PREFIX + b64encode(zlib.compress(raw, level=1)).decode("ascii")
 
 
-def _restore(db, query, ids, key, archived=()):
+def _collect(rows, records, key):
     from fly.store import _unpack
 
-    rows = {}
-    for *fields, payload in chain(db.execute(query), archived):
+    for *fields, payload in records:
         identity = fields[0] if len(fields) == 1 else tuple(fields)
         item = _unpack(payload)
         check(key(item) == identity and identity not in rows, "CORRUPT_CHECKPOINT")
         rows[identity] = item
+
+
+def _restore(db, query, ids, key, archived=None):
+    rows = {} if archived is None else archived
+    _collect(rows, db.execute(query), key)
     # pop rejects a duplicate reference and a missing row alike.
     ordered = [rows.pop(identity) for identity in ids]
     check(not rows, "CORRUPT_CHECKPOINT")
     return ordered
+
+
+def _trades(db, order_ids, fill_ids):
+    from .closed_archive import pages
+
+    order_key, fill_key = attrgetter("order_id"), itemgetter("fill_id")
+    orders, fills = {}, {}
+    # A page holds both projections. Consume both before reading the next page,
+    # keeping only the decoded ledger objects, in the same maps as live rows.
+    for order_page, fill_page in pages(db):
+        _collect(orders, ((r[0], r[-1]) for r in order_page), order_key)
+        _collect(fills, ((r[0], r[-1]) for r in fill_page), fill_key)
+    ordered = _restore(db, "SELECT order_id,payload FROM orders", order_ids, order_key, orders)
+    check(all(isinstance(o, Order) for o in ordered), "CORRUPT_CHECKPOINT")
+    return dict(zip(order_ids, ordered, strict=True)), _restore(
+        db, "SELECT fill_id,payload FROM fills", fill_ids, fill_key, fills
+    )
 
 
 def references(payload):
@@ -96,24 +117,7 @@ def unpack(db, payload):
 
     try:
         state, orders, fills, closed, funding, costs = references(payload)
-        from .closed_archive import rows
-
-        order_rows = _restore(
-            db,
-            "SELECT order_id,payload FROM orders",
-            orders,
-            lambda o: o.order_id,
-            ((r[0], r[-1]) for r in rows(db, "orders")),
-        )
-        check(all(isinstance(o, Order) for o in order_rows), "CORRUPT_CHECKPOINT")
-        state.orders = dict(zip(orders, order_rows, strict=True))
-        state.fills = _restore(
-            db,
-            "SELECT fill_id,payload FROM fills",
-            fills,
-            lambda f: f["fill_id"],
-            ((r[0], r[-1]) for r in rows(db, "fills")),
-        )
+        state.orders, state.fills = _trades(db, orders, fills)
         state.funding = _restore(
             db, "SELECT settlement_ms,payload FROM funding", funding, lambda f: f["settlement_ms"]
         )

@@ -1,4 +1,4 @@
-"""Bounded, private evidence for trading replies. Never a source of commands."""
+"""Bounded, private evidence for trading and review replies. Never a source of commands."""
 
 from contextlib import closing
 import json
@@ -24,10 +24,19 @@ _PRIVATE = re.compile(
 )
 
 
-def _skip(text, sensitive):
+def _skip(text, sensitive, request_id=""):
+    # The review protocol echoes a public SHA-256 binding. Only exempt that
+    # exact digest from the private-key heuristic, never from secret screening.
+    binding = re.fullmatch(r"review-([0-9a-f]{64})", request_id)
+
+    def private(value):
+        return sensitive(value) or _PRIVATE.search(
+            value.replace(binding[1], "review-id") if binding else value
+        )
+
     if len(text.encode()) > MAX_BYTES:
         return "OVERSIZE"
-    if sensitive(text) or _PRIVATE.search(text):
+    if private(text):
         return "SENSITIVE"
     if "\\" in text:
         # Inspect escaped strings too, including *all* values under duplicate keys.
@@ -42,7 +51,7 @@ def _skip(text, sensitive):
         except (ValueError, RecursionError):
             return "UNVERIFIABLE"
         plain = canonical(decoded) + "\n" + "\n".join(strings)
-        if sensitive(plain) or _PRIVATE.search(plain):
+        if private(plain):
             return "SENSITIVE"
     return None
 
@@ -87,7 +96,7 @@ def record(budget, request_id, now, status, issue, timer, choice, sensitive):
         text = choice["message"]["content"]
         if not text.strip():
             return
-        reason = _skip(text, sensitive)
+        reason = _skip(text, sensitive, request_id)
         if reason:
             diagnostics.emit("REPLY_ARCHIVE_SKIPPED", "WARNING", command_id=request_id, reason=reason)
             return

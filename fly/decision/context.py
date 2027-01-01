@@ -24,6 +24,7 @@ from .add_preview import preview
 from .field_issue import describe
 from .ledger import _ACTION, _REASONS, can_cancel, first_size_hint, order_refs, project
 from .market import market_lines
+from .mandate_management import management, management_system, mandate_lines
 from .missed_entry import describe_miss, missed_order
 from .news import _TOPIC, news_lines
 from .prompt import MAX_ROOT_BYTES
@@ -43,6 +44,15 @@ TRIGGERS = {
     "EXIT_INCOMPLETE": "退出未完成",
     "ENTRY_MISSED": "开仓未成交",
     "PLAN_ABORTED": "组合调仓后续未执行",
+    "PLAN_ENTRY": "首仓实成汇报",
+    "PLAN_HORIZON": "预计兑现时点",
+    "PLAN_HOURLY": "持仓检查有新证据",
+    "PLAN_BOUNDARY": "原计划边界变化",
+    "PLAN_MANUAL": "人工操作结果",
+    "PLAN_CLOSE": "回合已平仓",
+    "PLAN_EVIDENCE": "候选证据已收盘",
+    "PLAN_SUPPLEMENT": "同一规划补充",
+    "PLAN_MISS": "上次授权零成交",
     "mid_10s_bps": "10秒中价异动",
     "mid_1m_bps": "1分钟中价异动",
     "binance_shock": "中价急变",
@@ -157,7 +167,12 @@ def _trigger(request, refs, now, *, entry_prices=None):
     for event in request["observations"]:
         reason = event["reason"]
         label = TRIGGERS[reason]
-        if reason.startswith("ALO_"):
+        if reason.startswith("PLAN_") and reason != "PLAN_ABORTED":
+            check(integer(event["at_ms"]) <= now, "FUTURE_OBSERVATION")
+            line = label
+            if event.get("detail"):
+                line += " " + event["detail"]
+        elif reason.startswith("ALO_"):
             name = refs[event["order_id"]]
             line = f"{name}{label} 已成{event['filled']}"
             if reason == "ALO_CANCELED":
@@ -258,6 +273,24 @@ def _trigger(request, refs, now, *, entry_prices=None):
     return lines
 
 
+def _repeat_hold(state, request, prior, records):
+    """Only lengthen a routine follow-up of an unchanged, protected position."""
+    plan = state.plan
+    if (not state.account.qty or not plan or not request or request.get("reasons") != ["SCHEDULED"]
+            or not prior or prior.get("action") != "WAIT" or prior.get("plan_state") != "valid"
+            or state.mode != "RUNNING" or state.band != "NORMAL"
+            or state.gaps or state.frozen or state.receipts or plan.exit_reason
+            or plan.trim_pending or plan.adjustment or plan.protection_hold):
+        return False
+    if any(r["kind"] != "WAIT" for r in records):
+        return False
+    if any(not o.position_bound or o.status not in ("RESTING", "PARTIAL") or o.reason
+           for o in state.live()):
+        return False
+    # Preserve the requested interval inside the configured exit slippage allowance.
+    return plan.side * (state.mark - plan.stop) * 10000 > state.mark * state.config.exit_slippage_bps
+
+
 def freeze(
     store,
     market,
@@ -268,6 +301,7 @@ def freeze(
     calendar_view=None,
     risk_note=None,
     block_increase=False,
+    strategy_since=0,
     previous=Cut(),
     intercepted=(),
     request=None,
@@ -316,7 +350,7 @@ def freeze(
         cut = Cut(batch, cursor, events["through_cursor"] if events else 0)
         records = list(store.records(after_batch=previous.batch))
         check(store.last_batch == batch, "LEDGER_MOVED")
-        view = project(state, records, excursions, compact=True)
+        view = project(state, records, excursions, compact=True, strategy_since=strategy_since)
         feedback = (
             Counter(intercepted).items()
             if state.execution_version == 2
@@ -376,6 +410,19 @@ def freeze(
             view["actions"] = [a for a in view["actions"] if a not in ("OPEN", "ADD")]
         refs = order_refs(state)
         owner = state.plan.plan_id if state.plan else None
+        manage = management(state, market, request)
+        if manage and manage["reason"] == "CLOSE":
+            view["actions"] = ["WAIT"]
+        elif manage:
+            if choice := manage.get("choice"):
+                allow = ("WAIT", "PROTECT" if choice == "PROTECT_OR_HOLD" else "REDUCE")
+                view["actions"] = [a for a in view["actions"] if a in allow]
+            view["lines"].extend(mandate_lines(state))
+            if wave := (request or {}).get("wave_update"):
+                from .wave_evidence import management_lines
+                lines, wave_refs = management_lines(state.plan.mandate, wave, market["snapshot_id"], now)
+                view["lines"].extend(lines)
+                manage["wave_refs"] = wave_refs
         focus = None
         if state.config.strategy in STRATEGIES:
             managing = bool(state.account.qty or state.plan or state.live())
@@ -384,7 +431,7 @@ def freeze(
                 view["lines"].append(first_size_hint(state))
                 if hint := entry_quote_hint(state, market):
                     view["lines"].append(hint)
-        idle = focus == "entry" and idle_account(state)
+        idle = focus == "entry" and not manage and idle_account(state)
         # The accepted decision cursor survives retries and restarts. Only a
         # closure since that cursor warrants the one-turn comparison, never
         # the mere presence of an old stop in the account history.
@@ -405,6 +452,9 @@ def freeze(
                 missed = missed_order(state, opening, request)
                 if missed:
                     view["lines"].append(describe_miss(state, opening, missed))
+        system = texts.system
+        if state.config.strategy:
+            system = (management_system if manage else _strategy_system)(state.config.strategy)
         data = {
             "schema": SCHEMA,
             "session": session,
@@ -426,8 +476,8 @@ def freeze(
             },
             "wake": _trigger(request, refs, now, entry_prices=entry_snapshot(market) if hits else None),
             "ledger": view,
-            "prior": prior,
-            "opening": opening if owner and opening and opening["plan_id"] == owner else None,
+            "prior": None if manage else prior,
+            "opening": opening if not manage and owner and opening and opening["plan_id"] == owner else None,
             "held": bool(state.account.qty),
             "alo": "Trade" not in state.gaps and not (
                 state.plan and state.plan.exit_book_after_ms is not None
@@ -438,11 +488,18 @@ def freeze(
             # messages always use the selected market projection above.
             "market_short": [] if focus else market_lines(market, compact=True),
             "news_short": news_lines(events, compact=True),
-            "system": _strategy_system(state.config.strategy)
-            if state.config.strategy
-            else texts.system,
+            "system": system,
             "style": texts.style,
         }
+        baseline = (request or {}).get("baseline")
+        if manage and state.plan and state.plan.mandate:
+            original = state.plan.mandate["context"].get("baseline")
+            check(baseline is None or baseline == original, "BASELINE_LOCKED")
+            baseline = original
+        if baseline is not None:
+            from .proposal import BASELINES
+            check(baseline in BASELINES, "INVALID_BASELINE")
+            data["baseline"] = baseline
         if focus:
             data["market_focus"] = focus
             data["entry_timing"] = 1
@@ -506,6 +563,21 @@ def freeze(
                 executable=aligned and not block_increase,
                 timeout_ms=timeout_ms,
             )
+            if manage:
+                data["protocol"]["management"] = manage
+                data["protocol"].pop("held_wait_timer", None)
+                if data.get("baseline") in ("A", "B", "C"):
+                    # Keep required exits, never offer a dynamic leg or a protection change.
+                    view["actions"] = [a for a in view["actions"] if a in ("WAIT", "CLOSE")]
+                    data["protocol"].pop("defensive_trim", None)
+            elif focus and supports_policy(data["protocol"], 9):
+                p = data["protocol"]
+                if p.get("entry_trigger") or p.get("awaiting_trigger"):
+                    # Approval expiry is an execution deadline, not a request to reauthorize.
+                    p["trigger_review_min"] = data["policy"]["max_minutes"]
+                if (not block_increase and aligned and not feedback
+                        and _repeat_hold(state, request, prior, records)):
+                    p["repeat_hold_min"] = min(10, data["policy"]["max_minutes"])
             if idle and supports_policy(data["protocol"], 9):
                 # Only explicit OPEN may arm a new idle price path. Keep the
                 # previous protocol in frozen requests for offline inspection.

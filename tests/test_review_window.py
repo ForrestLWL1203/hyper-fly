@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from fly.review.brief import boundary, window
+from fly.review.prompt import render
 from fly.runtime.session import LiveSession
 from fly.store import Store
 from tests.market.test_paper import SCRIPT, T, book, mark, settlement, stream
@@ -153,6 +154,18 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(row["exit_reason"], "AI_CLOSE")
         self.assertEqual(D(row["fees_usd"]), ENTRY_FEE + exit_fee)
         self.assertEqual(D(row["net_usd"]), net)
+        # A collection gap disqualifies performance comparisons, never settlement facts.
+        row["uncertain"] = True
+        evening["uncertain"] = 1
+        evening["ledger"]["examples"][0]["uncertain"] = True
+        facts = json.loads(render(after)["messages"][1]["content"])["stats"]
+        self.assertEqual(facts["closed"], 0)
+        self.assertIsNone(facts["net_closed_usd"])
+        self.assertEqual(D(facts["ledger"]["net_usd"]), net)
+        example, = facts["ledger"]["examples"]
+        self.assertEqual((D(example["entry_avg"]), D(example["exit_avg"])), (48001, 48299))
+        self.assertTrue(example["uncertain"])
+        self.assertEqual(D(example["fees_usd"]), ENTRY_FEE + exit_fee)
 
     def test_late_settlement_does_not_rewrite_the_window_when_funding_was_due(self):
         self.start(-1000)

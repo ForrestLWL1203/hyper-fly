@@ -13,6 +13,26 @@ def _identity(row):
     )
 
 
+def planned_adds(state):
+    """Link program-activated ADDs to the actual entry authorizing their proposal.
+
+    A later plan may reuse a plan ID. Neither a price nor an earlier unfilled
+    OPEN is evidence of ownership.
+    """
+    entries = {
+        (o.plan_id, o.decision_id): o.command_id
+        for o in state.orders.values()
+        if o.origin == "AI" and o.action == "OPEN" and o.complete_entry and o.filled
+        and o.decision_id.startswith("proposal-")
+    }
+    return {
+        o.order_id: entries[o.plan_id, o.decision_id]
+        for o in state.orders.values()
+        if o.origin == "AI" and o.action == "ADD" and o.command_id.startswith(f"~add/{o.plan_id}/")
+        and (o.plan_id, o.decision_id) in entries
+    }
+
+
 def rounds(state, dispatched):
     """Group by first actual entry and all accepted managers, in dispatch order.
 
@@ -23,6 +43,7 @@ def rounds(state, dispatched):
     members = {r["plan_id"]: {} for r in state.rounds}
     if state.plan and state.account.qty and state.plan.started_ms is not None:
         members[state.plan.plan_id] = {}
+    planned = planned_adds(state)
 
     # Ledger links also cover older frames lacking an explicit plan ID.
     links = {
@@ -44,7 +65,7 @@ def rounds(state, dispatched):
             continue
         if order.origin not in ("AI", "REPLACE"):
             continue
-        cid = order.command_id
+        cid = planned.get(order.order_id, order.command_id)
         first.setdefault(pid, cid if order.action == "OPEN" and pid != state.seed_plan else None)
         links[cid] = pid
         if dispatched.get(cid, {}).get("outcome") not in ("ACCEPTED", "APPROVED"):

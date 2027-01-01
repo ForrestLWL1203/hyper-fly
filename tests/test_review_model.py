@@ -1,10 +1,12 @@
 """Review prompts, synthetic HTTPS envelopes and the real local billing ledger."""
 
 from copy import deepcopy
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 from fly.market.model import digest
 from fly.models.budget import Budget
+from fly.models import reply_archive
 from fly.models.catalog import KEYS, load
 from fly.review.model import call, review_profile
 from fly.review.prompt import render
@@ -23,6 +26,37 @@ NOW = int(datetime.fromisoformat("2026-12-29T02:00:00+00:00").timestamp() * 1000
 
 
 class ReviewModelTests(unittest.TestCase):
+    def test_review_rejection_keeps_private_body_and_exact_field_not_reasoning(self):
+        data = reply("deepseek", dict(self.answer, check="下轮放宽止损。"))
+        with patch("fly.review.model.diagnostics.emit") as emit:
+            result, receipt = self.send(data=data, db="costs.sqlite")
+        self.assertIsNone(result)
+        path = self.folder / reply_archive.FILE
+        with closing(sqlite3.connect(path)) as db:
+            row, = db.execute("SELECT request_id, status, field_issue, content FROM replies")
+        self.assertEqual(row, (receipt["request_id"], "INVALID_REPLY", "CHECK_RISK_OVERRIDE",
+                               data["choices"][0]["message"]["content"]))
+        self.assertIn("CHECK_RISK_OVERRIDE", str(emit.call_args_list))
+        self.assertNotIn("放宽止损", str(emit.call_args_list))
+        self.assertNotIn(b"never-return-this", path.read_bytes())
+        self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_review_binding_exemption_does_not_allow_another_private_digest(self):
+        data = reply("deepseek", dict(self.answer, evidence="证据" + "a" * 64))
+        with patch("fly.models.reply_archive.diagnostics.emit") as emit:
+            _, receipt = self.send(data=data, db="costs.sqlite")
+        self.assertEqual(receipt["status"], "INVALID_REPLY")
+        self.assertFalse((self.folder / reply_archive.FILE).exists())
+        self.assertIn("REPLY_ARCHIVE_SKIPPED", str(emit.call_args_list))
+
+    def test_max_review_honors_explicit_mode_and_output_ceiling(self):
+        base = self.profiles["deepseek"]
+        self.assertEqual((base.thinking, base.timeout_ms), ("low", 45_000))
+        self.assertEqual(review_profile(replace(base, output_tokens=5000)).output_tokens, 5000)
+        self.assertEqual(review_profile(replace(base, review_thinking="high")).thinking, "high")
+        restricted = replace(base, supported_thinking=("low", "high"))
+        self.assertEqual(review_profile(restricted).thinking, "high")
+
     def test_review_rejection_reason_is_sanitized(self):
         for reason, guidance in (
             ("UNKNOWN_TERM", "观察UNKNOWNWORD成交量。"),
@@ -83,9 +117,10 @@ class ReviewModelTests(unittest.TestCase):
                 self.connect.reset_mock()
                 chosen = review_profile(profile)
                 self.assertEqual(chosen, review_profile(chosen))
-                self.assertEqual(chosen.timeout_ms, 90_000)
+                cap = 16_384 if provider == "deepseek" else 8192
+                self.assertEqual(chosen.timeout_ms, 180_000 if provider == "deepseek" else 90_000)
                 self.assertEqual(profile.thinking, "low")
-                mode = "high" if provider == "deepseek" else "medium"
+                mode = "max" if provider == "deepseek" else "medium"
                 self.assertEqual(chosen.thinking, mode)
                 result, row = self.send(provider=provider, db=provider)
                 self.assertEqual(result, self.answer)
@@ -94,7 +129,7 @@ class ReviewModelTests(unittest.TestCase):
                 self.assertEqual(row["usage"]["output_tokens"], 550)
                 self.assertEqual(row["usage"]["reasoning_tokens"], 420)
                 self.assertEqual(row["thinking"], mode)
-                self.assertEqual(row["limit"], 8192 + profile.tolerance)
+                self.assertEqual(row["limit"], cap + profile.tolerance)
                 self.assertEqual(row["min_output_tokens"], 2048 + profile.tolerance)
                 self.conn.request.assert_called_once()
                 method, path, raw, headers = self.conn.request.call_args.args
@@ -118,7 +153,7 @@ class ReviewModelTests(unittest.TestCase):
                         self.assertFalse(body["store"])
                     self.assertEqual(body["messages"], [system, user])
                     self.assertEqual(body["reasoning_effort"], mode)
-                    self.assertEqual(body.get("max_tokens", body.get("max_completion_tokens")), 8192)
+                    self.assertEqual(body.get("max_tokens", body.get("max_completion_tokens")), cap)
                 persisted = (self.folder / provider).read_bytes()
                 for token in (
                     key,
@@ -236,12 +271,12 @@ class ReviewModelTests(unittest.TestCase):
                 self.assertEqual(row["usage"]["output_tokens"], data["usage"]["completion_tokens"])
 
     def test_deadline_still_bills_a_late_response_and_missing_receipts_stay_reserved(self):
-        with patch("fly.review.model.monotonic_ns", side_effect=[0, 90_000_000_000]):
+        with patch("fly.review.model.monotonic_ns", side_effect=[0, 180_000_000_000]):
             result, row = self.send(db="unsent")
         self.assertIsNone(result)
         self.assertEqual((row["status"], row["cost"]), ("NOT_SENT", "0"))
         self.connect.assert_not_called()
-        with patch("fly.review.model.monotonic_ns", side_effect=[0, 1, 90_000_000_000]):
+        with patch("fly.review.model.monotonic_ns", side_effect=[0, 1, 180_000_000_000]):
             result, row = self.send()
         self.assertIsNone(result)
         self.assertEqual(row["status"], "REPLY_TIMEOUT")

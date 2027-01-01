@@ -7,7 +7,10 @@ export function Chip({color="gray",children}) {
   return <span className={"chip "+color}>{children}</span>
 }
 export function Action({row}) {
-  return <Chip color={actionColors[row.action]}>{row.action==="WAIT" && row.side ? "持有" : labels[row.action]||row.action||"—"}</Chip>
+  const label=row.conditional&&row.action==="OPEN"?"条件开仓":
+    row.stage==="HOLD"&&row.action==="PROTECT"?"调整止损":
+    row.action==="WAIT" && row.side ? "持有" : labels[row.action]||row.action||"—";
+  return <Chip color={actionColors[row.action]}>{label}</Chip>
 }
 export function Side({side,leverage}) {
   if (!side) return <span className="muted">—</span>

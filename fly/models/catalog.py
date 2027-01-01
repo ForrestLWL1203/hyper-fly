@@ -73,6 +73,8 @@ class Profile:
     def review_mode(self):
         if self.review_thinking != "auto":
             return self.review_thinking
+        if self.provider == "deepseek" and self.model == "deepseek-flash" and "max" in self.modes:
+            return "max"
         # Only climb within the selected model's ladder. Do not translate high
         # to xhigh or off to minimal across vendors.
         ladder = [k for k in ("minimal", "low", "medium", "high", "xhigh", "max") if k in self.modes]

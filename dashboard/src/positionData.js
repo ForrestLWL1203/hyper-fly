@@ -5,6 +5,30 @@ export function positionStatus(p) {
   return p.awaiting ? "待触发" : "待成交";
 }
 
+// Both arrays belong to the same inventory revision. A resting remainder
+// and its aggregated fills share one order ID, even across multiple matches.
+export function orderRows({orders, fills}) {
+  const live = new Map(orders.map(order => [order.id, {order}]));
+  const history = [];
+  for (const fill of fills) {
+    // An older dashboard API can omit fill IDs. Never guess by price or time.
+    const row = fill.id && live.get(fill.id);
+    if (row) row.fill = fill;
+    else history.push({fill});
+  }
+  const active = [...live.values()].sort((a, b) => b.order.at - a.order.at);
+  return active.concat(history);
+}
+
+export function orderStatus(order, fill) {
+  if (order?.cancelling) return "撤单中";
+  if (order?.condition) return "待触发";
+  if (order?.submitting) return "提交中";
+  if (order) return Number(order.filled) > 0 ? "部分成交" : "挂单中";
+  if (fill.cancelled) return "余量已撤";
+  return Number(fill.qty) < Number(fill.requested) ? "部分成交" : "已成交";
+}
+
 // Never round a live remainder to "100%" or hide a very small partial fill.
 export function fillProgress(filled, requested) {
   const done = Number(filled), size = Number(requested);

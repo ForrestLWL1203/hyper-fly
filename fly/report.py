@@ -324,6 +324,10 @@ def summary(state: State, records: Iterable[dict]) -> dict:
             plan.pop("position_policy")
             plan.pop("increase_cut_ms")
             plan.pop("mark_gap_evidence")
+            if plan["validity"] == "valid":
+                plan.pop("validity")
+            if plan["validity_command_id"] is None:
+                plan.pop("validity_command_id")
             if cfg.strategy:
                 plan.pop("stop_distance_usd")
                 plan["adverse_intents"] = sorted(plan["adverse_intents"])

@@ -3,10 +3,12 @@
 from decimal import Decimal as D
 from unittest import TestCase
 
+from fly.dashboard import mapper
+from fly.dashboard.decision_index import DecisionIndex
 from fly.dashboard.inventory import Inventory
 from fly.dashboard.positions import project
 from fly.strategies import payload
-from tests import test_dashboard_api, test_decision_protocol
+from tests import test_conditional_engine, test_dashboard_api, test_decision_protocol
 from tests.market.test_paper import T, book, mark, stream, trade
 from tests.market.test_wake import clock
 from tests.test_controls import send
@@ -83,6 +85,34 @@ class PairedInventory(TestCase):
         (entry,) = detail["fills"]
         self.assertEqual((entry["qty"], entry["requested"], entry["cancelled"]), (D(".005"), D(".03"), True))
 
+    def test_partial_order_keeps_its_public_key_through_cancel_and_ack(self):
+        self.partial()
+        state = self.right.state
+        (order,) = state.live()
+        index = DecisionIndex()
+
+        def read(s):
+            return mapper.position(inventory(s).detail(order.plan_id, s), index, "v")
+
+        initial = read(state)
+        self.assertNotIn("cancelling", initial["orders"][0])
+        self.assertEqual(initial["orders"][0]["id"], initial["fills"][0]["id"])
+        waiting, _ = send(state, "Control", dict(
+            action="MANUAL_CANCEL", account_version=state.version,
+            plan_id=order.plan_id, order_id=order.order_id,
+        ))
+        pending = read(waiting)
+        (live,) = pending["orders"]
+        (partial,) = pending["fills"]
+        self.assertTrue(live["cancelling"])
+        self.assertFalse(live["cancelable"])
+        self.assertEqual((live["id"], live["filled"], live["qty"]),
+                         (partial["id"], partial["qty"], partial["requested"]))
+        settled, _ = send(waiting, "Clock", {}, delta=100)
+        done = read(settled)
+        self.assertEqual(done["orders"], [])
+        self.assertEqual(done["fills"], [dict(partial, cancelled=True)])
+
     def test_complete_entry_keeps_one_fill_and_no_active_order(self):
         self.partial()
         for row in stream(book(270), trade(280, "c", "0.025")):
@@ -98,11 +128,16 @@ class PairedInventory(TestCase):
 
     def test_attached_take_profit_is_cancellable_but_stop_is_separate(self):
         self.open(plan=dict(take_profit=dict(limit_px="49000")))
+        (submitting,) = mapper.position(self.current()[2], DecisionIndex(), "v")["orders"]
+        self.assertTrue(submitting["submitting"])
+        self.assertNotIn("cancelling", submitting)
         self.pair.pulse(T + 212)
         row, summary, detail = self.current()
         self.assertEqual((row["pending"], row["tp"], row["stop"]), (1, 49000, 47500))
         self.assertEqual((summary["opens"], summary["pending"]), (1, 1))
         (attached,) = detail["orders"]
+        self.assertEqual(attached["id"], submitting["id"])
+        self.assertNotIn("submitting", attached)
         self.assertEqual((attached["action"], attached["cancelable"]), ("TP", True))
 
 
@@ -154,6 +189,27 @@ class EntryAttribution(TestCase):
 
 
 class InventoryIndex(TestCase):
+    def test_conditional_ioc_only_submits_after_its_last_trigger(self):
+        case = test_conditional_engine.ConditionalEngineTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        state = case.arm()
+
+        def current(s):
+            detail = inventory(s).detail(s.plan.plan_id, s)
+            order, = mapper.position(detail, DecisionIndex(), "v")["orders"]
+            return order
+
+        armed = current(state)
+        self.assertIn("condition", armed)
+        self.assertNotIn("submitting", armed)
+        for at, px in ((1030, 47950), (1040, 48020)):
+            state, _ = test_conditional_engine.tick(state, at, test_conditional_engine.trade(at, px))
+        submitted = current(state)
+        self.assertEqual(submitted["id"], armed["id"])
+        self.assertTrue(submitted["submitting"])
+        self.assertNotIn("condition", submitted)
+
     def test_one_taker_order_across_levels_uses_volume_weighted_price(self):
         state, _ = send(
             flat(),

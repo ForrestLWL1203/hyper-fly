@@ -210,6 +210,14 @@ def restore_boundary(actor, cp, start_ms, *, stalled=False, recovery_close=None)
         if actor.orphan:
             log["result"] = interrupted(actor, actor.orphan, start_ms)
             actor.orphan = None
+        if actor.plan_run:
+            actor.plan_run.reset()
+            actor.scheduler.disarm()
+            actor.watch.replace({"conditions": []}, actor.feed.cursor)
+            actor.plan_run.clock.observe(before, state, records, actor.rounds, [], actor.market, log)
+            if actor.plan_run.clock.freeze_at is not None:
+                actor.plan_run.clock.freeze_at = state.now + 1
+            return actor._checkpoint(), log
         request = actor.scheduler.observe(state, records, market=actor.market)
         if request:
             actor._remember(request)

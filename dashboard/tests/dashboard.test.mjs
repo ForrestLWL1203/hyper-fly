@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  compact, decisionOutcome, direction, money, monthlyUsage, number, orderType,
+  actionColors, compact, decisionOutcome, direction, labels, money, monthlyUsage, number, orderType,
   percent, price, quantity, seconds, stamp,
 } from "../src/data.js";
 import {indexPositions, indexDecisions, simulateManual} from "./fixtureActions.mjs";
@@ -23,9 +23,20 @@ test("monthly usage keeps confirmed tokens visible when a call lacks usage", () 
   assert.equal(settled.sub, "整月预估 52.5 万");
 });
 test("a skipped decision remains distinct from success and failure", () => {
+  assert.equal(labels.SKIP, "跳过");
+  assert.equal(actionColors.SKIP, "gray");
   assert.deepEqual(decisionOutcome(null), {label:"未执行", color:"muted"});
   assert.deepEqual(decisionOutcome(false), {label:"失败", color:"negative"});
   assert.deepEqual(decisionOutcome(true), {label:"成功", color:"positive"});
+});
+
+test("plan receipts never suggest that an approved order has filled", () => {
+  const outcome = (action,success=true) => decisionOutcome(success, {stage:"PLAN",action}).label;
+  assert.equal(outcome("OPEN"), "已授权");
+  assert.equal(outcome("OPEN", false), "失败");
+  assert.equal(outcome("PREVIEW"), "未授权");
+  assert.equal(outcome("REVISE"), "未授权");
+  assert.equal(outcome("SKIP", null), "未执行");
 });
 function close(actual, expected) {
   assert.ok(Number.isFinite(actual) && Math.abs(actual - expected) < 1e-7, `${actual} ≠ ${expected}`);
@@ -186,7 +197,7 @@ test("withdrawing an unfilled opening order preserves the audit trail with no wi
   assert.strictEqual(simulateManual(next, p.id, p.orders[0].id, NOW), next);
 });
 
-test("withdrawing a take profit updates the linked CLOSE and leaves add reserves untouched", () => {
+test("withdrawing a planned target preserves its opening authorization and add reserves", () => {
   const data = example();
   const [p] = data.positions;
   const tp = p.orders.find(o => o.active && o.action === "TP");
@@ -196,7 +207,9 @@ test("withdrawing a take profit updates the linked CLOSE and leaves add reserves
   assert.equal(held.tp, null);
   assert.equal(held.stop, p.stop);
   assert.equal(next.summary.pending, 1);
-  assert.equal(next.decisions.find(d => d.id === tp.decisionId).outcome, "已撤单");
+  assert.equal(held.orders.find(o=>o.id===tp.id).status, "已撤单");
+  assert.equal(next.decisions.find(d => d.id === tp.decisionId).action, "OPEN");
+  assert.deepEqual(next.decisions, data.decisions);
   close(next.summary.available, data.summary.available);
 });
 
@@ -210,7 +223,8 @@ test("cancelling a partially filled order revokes only the unfilled remainder", 
   assert.equal(held.qty, p.qty);
   close(held.events[0].qty, add.qty - add.filled);
   assert.equal(held.events[0].source, "手动");
-  assert.equal(next.decisions.find(d => d.id === add.decisionId).outcome, "部分成交后撤单");
+  assert.equal(held.orders.find(o=>o.id===add.id).status, "已撤单");
+  assert.deepEqual(next.decisions, data.decisions);
   close(next.summary.available, next.summary.equity - held.notional / held.leverage);
   assert.equal(held.tp, p.tp);
 });

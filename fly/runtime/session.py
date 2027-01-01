@@ -26,7 +26,9 @@ from fly.wake.scheduler import idle_account
 from . import continuation, performance, recovery, totals
 from .accounting import billing_fields
 from .revalidation import Revalidation
+from .plan_session import PlanRun
 from .risk_settings import risk_change
+from .worker import Worker
 
 
 _CONTROL = dict(
@@ -100,6 +102,8 @@ class LiveSession(Session):
         trader="proactive",
         allow_mock=False,
         recovery_close=None,
+        plan_mode=False,
+        wave_mode=None,
     ):
         if payload.get("strategy"):
             # Init is immutable. The current preset can have changed in a
@@ -224,6 +228,19 @@ class LiveSession(Session):
         self._fenced = False
         self.stopping = False
         self.resumed_ms = self.restarts = self.revision = self.stalls = 0
+        saved_clock = cp["runtime"].get("plan_clock") if cp else None
+        held = store.state.plan if cp else None
+        # A resume option must not replace a committed scheduler, even while
+        # flat. A prior owner may still have a paid call or control in flight.
+        if cp and plan_mode and saved_clock is None and not (held and held.mandate):
+            raise ValueError("OFFLINE_PLAN_SWITCH_REQUIRED")
+        self.plan_run = None
+        if plan_mode or saved_clock is not None or (held and held.mandate):
+            check(payload.get("strategy") and (not held or held.mandate), "PLAN_MODE_UNAVAILABLE")
+            offline = model == "mock" and not isinstance(worker, Worker)
+            self.plan_run = PlanRun(saved_clock, offline=offline, wave_mode=wave_mode)
+        else:
+            check(wave_mode in (None, "OFF"), "WAVE_REQUIRES_PLAN_MODE")
         if cp:
             continuation.restore_boundary(self, cp, start_ms, recovery_close=recovery_close)
 
@@ -367,6 +384,7 @@ class LiveSession(Session):
 
     def handover(self, worker, *, model, timeout_ms, binding, revision, now):
         """Stage a validated operator selection at a receive-time boundary."""
+        check(not self.plan_run or not self.plan_run.clock.baseline, "BASELINE_LOCKED")
         check(not self.stopping and not self._next_worker and not self._change, "HANDOVER_BUSY")
         check(integer(revision, minimum=1) > self.revision, "STALE_HANDOVER")
         check(
@@ -424,6 +442,8 @@ class LiveSession(Session):
             self._group = _Group(self._now)
         group = self._group
         hits, conditions = self.feed.ingest([row], self.watch, group.append, samples=group.samples, state=self.state)
+        if self.plan_run and self.plan_run.waves:
+            self.plan_run.waves.observe(self.market, row, self.feed.last_rejection)
         if (
             self._warm_until and row["venue"] == "hl" and row["kind"] == "gap"
             and row["payload"].get("stream") == "history" and not row["payload"].get("active")
@@ -514,6 +534,9 @@ class LiveSession(Session):
                 self.orphan = cp["in_flight"]
             hl_lot = self.market.venues["hl"].trade_lot
             self.market = self.feed.market = Market(self.market.policy)
+            if self.plan_run and self.plan_run.waves:
+                from .wave_input import WaveInput
+                self.plan_run.waves = WaveInput()
             self.feed.reset_reference()
             self.market.seq = self.feed.cursor
             self.market.venues["hl"].trade_lot = hl_lot
@@ -543,6 +566,13 @@ class LiveSession(Session):
         if self.pending and self.pending.book_wait_until is not None:
             return self.pending.book_wait_until
         return super()._response_due()
+
+    def _timer(self):
+        due = super()._timer()
+        if self.plan_run:
+            clock = self.plan_run.clock
+            return min((t for t in (due, clock.next_due_ms, clock.freeze_at) if t is not None), default=None)
+        return due
 
     def _ready(self, now):
         hl = self.market.venues["hl"]
@@ -628,8 +658,12 @@ class LiveSession(Session):
                     in_flight=self.worker.busy,
                 )
             if "request_id" in self.log:
+                frame = self.log["frame"]
+                if frame.get("wave", {}).get("mode") == "RECORD":
+                    # This arm must be indistinguishable from OFF to the model stub too.
+                    frame = {key: value for key, value in frame.items() if key != "wave"}
                 check(
-                    self.worker.submit(self.log["frame"], deadline_ms=self.pending.deadline),
+                    self.worker.submit(frame, deadline_ms=self.pending.deadline),
                     "WORKER_NOT_AVAILABLE",
                 )
         except BaseException as exc:
@@ -648,7 +682,12 @@ class LiveSession(Session):
         # Only a completed observation can require an additional journal cut.
         self.exit_tracker.advance(now, group.facts)
         self.cooldown.observe(self.market, now, hits=group.hits, facts=group.facts)
+        if self.plan_run:
+            self.plan_run.track(group.facts)
         facts = self._facts(group)
+        if self.plan_run and self.plan_run.clock.freeze_at == now:
+            facts.append(("horizon", "Control", dict(action="REVIEW_EXPIRED",
+                                                      plan_id=self.plan_run.clock.held), None))
         risk_ready = self._risk_ready()
         ready = self._ready(now)
         action = group.control
@@ -704,6 +743,7 @@ class LiveSession(Session):
             or self.scheduler.idle_watch_changed(self.market, now, self.feed.stale_ms)
             or priority(group.hits, state=self.state) != "context"
             or now == self.scheduler.next_due_ms
+            or (self.plan_run and now == self.plan_run.clock.next_due_ms)
             or due
             or self._change
             or (self.stopping and self.pending)
@@ -756,6 +796,11 @@ class LiveSession(Session):
             # An older flat reply cannot open a new round under retired limits.
             # Retire it at this cut, then commit the settings at the next cut.
             self.pending.reason = "RISK_PROFILE_CHANGED"
+        elif (self.pending and self.plan_run and self.plan_run.exchange
+              and any(event["reason"].startswith("CALENDAR_") for event in external)):
+            # An in-flight entry proposal predates this risk notice. Retire it
+            # even when the model reply arrives on the same cut.
+            self.pending.reason = "STALE_REQUEST"
         elif self.pending and due:
             self._admit(batch, group, external)
 
@@ -819,6 +864,9 @@ class LiveSession(Session):
                 # A partial maker fill can beat its PAUSE cancellation. Such an
                 # order is no longer resting, so no fill-stall alarm will fire.
                 external.append(dict(reason="RECOVERY", at_ms=now))
+            if self.plan_run:
+                self.plan_run.stage(self, before, records, external, entry_settings_ok)
+                return self._checkpoint(), self.log
             request = self.scheduler.observe(
                 state, records, group.hits, conditions=group.conditions, external=external,
                 market=self.market,
@@ -875,14 +923,18 @@ class LiveSession(Session):
         elif self._change or self._fenced or self.control_pending:
             d.reason = "STALE_REQUEST"
         elif now >= d.deadline:
-            d.reason = self.recorder.gate.expire(d.ticket, now=now)
+            # The second planning turn shares the shorter, original deadline.
+            if self.plan_run and d.deadline < d.ticket.frame.facts["protocol"]["deadline_ms"]:
+                d.reason = "REPLY_TIMEOUT"
+            else:
+                d.reason = self.recorder.gate.expire(d.ticket, now=now)
         elif d.fixture.get("status") != "CANDIDATE":
             d.reason = d.fixture["status"]
             if issue := d.fixture.get("field_issue"):
                 d.notes["field_issue"] = issue
         else:
             observed, records = self.store.preview(batch)
-            newer = deepcopy(self.scheduler).observe(
+            newer = None if self.plan_run else deepcopy(self.scheduler).observe(
                 observed, records, group.hits, conditions=group.conditions, external=external,
                 market=self.market,
             )
@@ -938,8 +990,13 @@ class LiveSession(Session):
                         if until > now:
                             d.book_wait_until = until
                             return
-            d.receive(self.recorder.gate, observed, self.market.snapshot(now), superseded=False,
-                      exit_only=scope.exit_only, idle_wait_only=scope.idle_wait_only)
+            if self.plan_run and self.plan_run.exchange:
+                self.plan_run.receive(self, d, observed, self.market.snapshot(now), now)
+                if d.outcome == "SUBMITTED":
+                    return
+            else:
+                d.receive(self.recorder.gate, observed, self.market.snapshot(now), superseded=False,
+                          exit_only=scope.exit_only, idle_wait_only=scope.idle_wait_only)
             self._check_increase(d, records)
             if not d.reason:
                 if d.market_gap and d.command["action"] != "WAIT":
@@ -1022,7 +1079,7 @@ class LiveSession(Session):
             blocked = "RISK_CHANGE_PENDING"
         elif self.worker.busy:
             blocked = "WORKER_BUSY"
-        elif not aligned(self.state, self.market.snapshot(now)):
+        elif not aligned(self.state, market_cut := self.market.snapshot(now)):
             blocked = "MARKET_NOT_ALIGNED"
         if blocked:
             self.log["deferred"] = request
@@ -1043,10 +1100,24 @@ class LiveSession(Session):
             return
         self.starting = self.deferred = False
         self._resume_reason = "RECOVERY"
-        activate(self)
-        ticket = self._capture(request)
+        if request.get("purpose") != "SUPPLEMENT":
+            activate(self)
+        if self.plan_run:
+            self.plan_run.capture_wave(self, request, market_cut)
+        try:
+            ticket = self._capture(request)
+        finally:
+            # Only the frozen management frame and its audit need this input.
+            request.pop("wave_update", None)
         if not ticket:
             return
+        if self.plan_run:
+            try:
+                self.plan_run.prepare(self, request, ticket)
+            except ValueError as exc:
+                self.recorder.gate.discard(ticket)
+                self.log["blocked"] = str(exc).split(":")[0]
+                return
         self.index += 1
         self.log["request_id"] = ticket.command_id
         # Journal metadata only. Never rewrite a dispatched frame or infer its
@@ -1060,6 +1131,8 @@ class LiveSession(Session):
         blank = dict(action="REPLY", command_id=None, valid_until_ms=None)
         d = _Decision(now, now + self.recorder.timeout_ms, blank, 0, [], False, {}, fixture={})
         d.bind(self.state, self.feed.cursor, ticket, market=self.market)
+        if self.plan_run and self.plan_run.exchange:
+            d.deadline = min(d.deadline, self.plan_run.cut.frame["deadline_ms"])
         self._recheck = Revalidation(ticket)
         self.pending = d
 
@@ -1110,6 +1183,12 @@ class LiveSession(Session):
         if self.log["result"]["outcome"] in ("ACCEPTED", "APPROVED"):
             self.last_accepted_ms = self.state.now
             self.handoff = None
+        if self.plan_run:
+            self.plan_run.finish(self, d)
+            # The legacy wire's compatibility minutes schedule nothing here.
+            self.log["result"]["next_min"] = None
+            self.alarm = None
+            return
         if self.stopping:
             self.alarm = None
         elif (
@@ -1133,6 +1212,8 @@ class LiveSession(Session):
     def _checkpoint(self):
         cp = super()._checkpoint()
         cp["runtime"] = continuation.runtime_state(self)
+        if self.plan_run:
+            cp["runtime"]["plan_clock"] = self.plan_run.clock.checkpoint()
         if self.rejected_credential:
             cp["runtime"]["rejected_credential"] = self.rejected_credential
         if self.control_epoch:

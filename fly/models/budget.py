@@ -20,6 +20,7 @@ from fly.model import check, integer
 from fly.models import token_totals
 from fly.precision import ZERO
 from fly.sqlite_tx import configure_connection, immediate
+from fly.strategies import STRATEGIES
 
 
 # Keep 38 fractional price digits plus the million divisor and enough integer
@@ -61,6 +62,8 @@ CREATE TABLE IF NOT EXISTS model_calls_v1 (
 )
 """
 _TABLES = {"model_calls_v1", "model_budget_identity_v1"}
+_PURPOSES = ("PLAN", "SUPPLEMENT", "HOLD", "CLOSE", "REVIEW")
+_CALL_SCOPE = ("call_session", "call_trader", "call_purpose", "call_roles", "call_attempt")
 
 
 def warn_daily_limit(option, currency):
@@ -99,6 +102,27 @@ def _identifier(value):
         and not re.search(r"(?:^|[.:_-])(?:sk-[\w-]{12,}|AIza[\w-]{20,})", value, re.I),
         "INVALID_BILLING_ID",
     )
+
+
+def _attribution(labels):
+    """Dispatch metadata only. Do not record arbitrary frame or model content."""
+    check(type(labels) is dict and {"session", "trader", "purpose"} <= labels.keys()
+          <= {"session", "trader", "purpose", "roles", "attempt"}, "INVALID_CALL_ATTRIBUTION")
+    _identifier(labels["session"])
+    roles = labels.get("roles", [])
+    attempt = labels.get("attempt", 1)
+    check(labels["trader"] in (*STRATEGIES, "baseline") and labels["purpose"] in _PURPOSES
+          and type(attempt) is int and attempt in (1, 2)
+          and type(roles) is list and len(roles) <= len(_PURPOSES)
+          and all(role in _PURPOSES for role in roles), "INVALID_CALL_ATTRIBUTION")
+    roles = sorted(set(roles) - {labels["purpose"]})
+    check("REVIEW" not in roles and (labels["purpose"] != "REVIEW" or not roles),
+          "INVALID_CALL_ATTRIBUTION")
+    return labels["session"], labels["trader"], labels["purpose"], json.dumps(roles), attempt
+
+
+def _has_scope(db):
+    return any(row[1] == "call_session" for row in db.execute("PRAGMA table_info(model_calls_v1)"))
 
 
 def _usage(usage):
@@ -289,9 +313,11 @@ class Budget:
         input_price,
         output_price,
         cached_price,
+        attribution=None,
     ):
         """Atomically reserve worst case cost or durably record one denied request."""
         day = _day(now_ms)
+        scope = _attribution(attribution) if attribution is not None else None
         for value in (request_id, model, thinking):
             _identifier(value)
         check(provider in ("deepseek", "qwen", "gpt", "gemini"), "INVALID_PROVIDER")
@@ -370,7 +396,42 @@ class Budget:
                     "DENIED" if reason else "RESERVED",
                 ),
             )
+            if scope is not None:
+                # Upgrade only on an actual tagged claim, inside the reservation's
+                # write lock. A failed migration rolls back the claim as well.
+                if not _has_scope(self.db):
+                    for field in _CALL_SCOPE:
+                        kind = "INTEGER" if field == "call_attempt" else "TEXT"
+                        self.db.execute(f"ALTER TABLE model_calls_v1 ADD COLUMN {field} {kind}")
+                    self.db.execute(
+                        "CREATE INDEX model_call_window ON model_calls_v1(call_session,call_trader,now_ms)"
+                    )
+                self.db.execute(
+                    "UPDATE model_calls_v1 SET call_session=?,call_trader=?,call_purpose=?,"
+                    "call_roles=?,call_attempt=? WHERE request_id=?", (*scope, request_id),
+                )
             return dict(allowed=reason is None, limit=limit, maximum=maximum, reason=reason)
+
+    def attributed_calls(self, *, session, trader, start_ms, end_ms):
+        """Stream tagged claims by dispatch time. Never guess a style for a legacy receipt."""
+        _identifier(session)
+        if not _has_scope(self.db):
+            return
+        sql = ("SELECT request_id,now_ms,call_trader AS trader,call_purpose AS purpose,call_roles AS roles,"
+               "call_attempt AS attempt,provider,model,thinking,currency,reason,status,usage,"
+               "cost,maximum,overrun,latency_ms FROM model_calls_v1 WHERE call_session=?")
+        args = [session]
+        if trader is not None:
+            sql += " AND call_trader=?"
+            args.append(trader)
+        sql += " AND now_ms>=?"
+        args.append(integer(start_ms))
+        if end_ms is not None:
+            sql += " AND now_ms<?"
+            args.append(integer(end_ms))
+        for row in self.db.execute(sql, args):
+            yield dict(row, roles=json.loads(row["roles"]),
+                       usage=json.loads(row["usage"]) if row["usage"] else None)
 
     def receipt(self, request_id):
         _identifier(request_id)
@@ -380,7 +441,7 @@ class Budget:
         if row is None:
             return None
         return dict(
-            dict(row),
+            {key: row[key] for key in row.keys() if key not in _CALL_SCOPE},
             daily_limit=None if row["daily_limit"] == _UNLIMITED else row["daily_limit"],
             allowed=row["reason"] is None,
             overrun=bool(row["overrun"]),

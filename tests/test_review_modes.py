@@ -68,7 +68,7 @@ class ReviewModeTests(unittest.TestCase):
         for provider, model in MODELS.items():
             with self.subTest(provider=provider):
                 p = catalog[provider]
-                expected = "high" if provider == "deepseek" else "medium"
+                expected = "max" if provider == "deepseek" else "medium"
                 self.assertEqual((p.model, p.thinking, p.review_mode), (model, "low", expected))
                 self.assertEqual(p.describe(T)["review_thinking"], expected)
                 for review, mode in ((False, p.thinking), (True, p.review_mode)):
@@ -112,7 +112,7 @@ class ReviewModeTests(unittest.TestCase):
         gpt = self.select("gpt", review_thinking="high")
         self.assertEqual((gpt.thinking, gpt.review_mode), ("low", "high"))
         back = self.select("deepseek")
-        self.assertEqual((back.thinking, back.review_mode), ("low", "high"))
+        self.assertEqual((back.thinking, back.review_mode), ("low", "max"))
         self.assertEqual(first.thinking, "max")
 
     def test_custom_model_name_alone_does_not_inherit_sibling_options(self):

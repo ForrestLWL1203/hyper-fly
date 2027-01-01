@@ -12,7 +12,7 @@ export function indexPositions(data, filter, side, days) {
 export function indexDecisions(data, filter, days, query) {
   return (data?.decisions || []).filter(d => (
     (filter === "all" || (filter === "trades" && ["OPEN", "ADD", "CLOSE", "REDUCE", "CANCEL", "PROTECT", "MANAGE"].includes(d.action)) ||
-      (filter === "issues" && isIssue(d)) || d.action === filter) &&
+      (filter === "issues" && isIssue(d)) || (filter === "WAIT" && d.action === "SKIP") || d.action === filter) &&
     inRange(d.time, days, data.now) &&
     (!query.trim() || [d.reason, d.trigger, labels[d.action], d.outcome, d.model, d.detail].join(" ").toLowerCase().includes(query.trim().toLowerCase()))
   ));

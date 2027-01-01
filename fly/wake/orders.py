@@ -7,6 +7,20 @@ from fly.model import check, identifier, integer, keys
 from fly.precision import CONTEXT, ZERO, decimal, positive
 
 
+def working_target(state, order):
+    """A managed TP, including a profit-side limit exit placed during the round."""
+    plan = state.plan
+    if (not state.config.strategy or not plan or plan.position_policy < 9
+            or not state.account.qty or order.plan_id != plan.plan_id
+            or not order.reduce_only or not order.can_rest
+            or order.status not in ("RESTING", "PARTIAL") or order.reason == "QUEUE_PAUSED"):
+        return False
+    if order.origin in ("TP", "TP_LADDER"):
+        return True
+    entry = state.account.entry_px
+    return order.limit_px > entry if state.account.qty > 0 else order.limit_px < entry
+
+
 def _unfilled_ioc(state, ended):
     """Aggregate the immediate legs of each decision, including legs that filled.
 
@@ -201,9 +215,17 @@ class OrderWatch:
             # ROUND_CLOSED is emitted only after the final fill, cancellation
             # and receipt. Consume that edge once, never infer it from history.
             if (rec["kind"] == "ROUND_CLOSED" and rec["closed_ms"] == now
-                    and rec["reason"] == "STOP" and state.config.strategy
-                    and state.mode == "RUNNING" and not plan):
-                output.append(dict(reason="STOP_RESULT", at_ms=now, plan_id=rec["plan_id"]))
+                    and state.config.strategy and state.mode == "RUNNING" and not plan):
+                if rec["reason"] == "STOP":
+                    output.append(dict(reason="STOP_RESULT", at_ms=now, plan_id=rec["plan_id"]))
+                elif rec["reason"] == "FLAT" and state.fills:
+                    # A final maker fill can precede an outstanding add's
+                    # cancellation receipt. Same-batch fills are handled below.
+                    last = state.fills[-1]
+                    if last["plan_id"] == rec["plan_id"] and last["order_id"] not in fills:
+                        exit_order = state.orders[last["order_id"]]
+                        if exit_order.reduce_only and exit_order.can_rest and exit_order.status == "FILLED":
+                            output.append(_notice(exit_order, now, "ALO_FILLED"))
             if rec["kind"] == "GAP" and rec["stream"] in ("Book", "Trade"):
                 # The stream can already have recovered by group end.
                 interrupted = True
@@ -250,6 +272,10 @@ class OrderWatch:
             if order.execution == "GTC" and order.primary_entry(state.plan) and not state.plan.exit_reason:
                 continue
             if order.can_rest and order.status == "FILLED":
+                if (state.config.strategy and plan and plan.exit_reason == "FLAT"
+                        and order.reduce_only and not state.account.qty):
+                    # Still settling. Wait for ROUND_CLOSED before inviting a new decision.
+                    continue
                 output.append(_notice(order, now, "ALO_FILLED"))
 
         # One result after the actual IOC or after cancellation without an
@@ -287,6 +313,10 @@ class OrderWatch:
             if not order.can_rest or order.status not in ("RESTING", "PARTIAL"):
                 continue
             oid = order.order_id
+            # A price approach followed by a retreat is not execution feedback.
+            # Actual partial and final fills were handled above.
+            if working_target(state, order):
+                continue
             if review and order.reduce_only and order.filled:
                 # The residual was already included in the post-fill review.
                 # Do not arm a second stall/near-miss timer for these prints.

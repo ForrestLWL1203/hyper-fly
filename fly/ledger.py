@@ -14,6 +14,26 @@ from .precision import CONTEXT, ZERO, decimal, positive
 _COST_QUANTUM = Decimal("1e-28")
 
 
+def round_prices(trades):
+    """Side-weighted execution prices of one complete, non-seeded round."""
+    if not trades:
+        return {}
+    with localcontext(CONTEXT):
+        side = trades[0]["side"]
+        in_qty = out_qty = opening = closing = ZERO
+        for fill in trades:
+            qty = fill["qty"]
+            if fill["side"] == side:
+                in_qty += qty
+                opening += qty * fill["px"]
+            else:
+                out_qty += qty
+                closing += qty * fill["px"]
+        if not in_qty or in_qty != out_qty:
+            return {}
+        return dict(entry_avg=opening / in_qty, exit_avg=closing / out_qty, entry_btc=in_qty)
+
+
 @dataclass
 class Account:
     initial_cash: Decimal

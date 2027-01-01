@@ -18,7 +18,7 @@ from fly.replay import _pairs
 from fly.strategies import STRATEGIES
 
 from . import adapters, reply_archive, transport
-from .budget import FORMAT_ERRORS
+from .budget import FORMAT_ERRORS, _attribution
 from .catalog import KEYS, Profile
 
 _BOUND = MODEL_REQUEST_BYTES
@@ -102,13 +102,23 @@ def _validate(item):
     )
     actions = item.get("actions")
     strategy = item.get("strategy")
+    proposal = item.get("proposal_id")
+    if "proposal_id" in item:
+        check(isinstance(proposal, str) and re.fullmatch("proposal-[0-9a-f]{24}", proposal)
+              and strategy in STRATEGIES and item.get("held") is False, "INVALID_PROPOSAL")
+    if "attribution" in item:
+        session, trader, purpose, _, _ = _attribution(item["attribution"])
+        check(
+            session == item.get("session") and trader == (strategy or "baseline") and purpose != "REVIEW",
+            "INVALID_CALL_ATTRIBUTION",
+        )
     check(
         type(item.get("held")) is bool
         and strategy in (None, *STRATEGIES)
         and type(actions) is list
         and all(isinstance(action, str) for action in actions)
         and "WAIT" in actions
-        and set(actions) <= _ACTIONS
+        and set(actions) <= ({"WAIT", "OPEN", "PREVIEW"} if proposal else _ACTIONS)
         and ("PROTECT" not in actions or (strategy is not None and item["held"]))
         and ("MANAGE" not in actions or (strategy is not None and item.get("execution_plan") == 1))
         and len(set(actions)) == len(actions),
@@ -139,7 +149,10 @@ def _validate(item):
         and digest(messages[1]["content"]) == item.get("style_hash"),
         "MESSAGE_CHANGED",
     )
-    check(messages[2]["content"].startswith(f"id={snapshot[:12]} "), "WRONG_ID")
+    if proposal:
+        check(messages[2]["content"].endswith("照抄id=" + canonical(proposal)), "WRONG_ID")
+    else:
+        check(messages[2]["content"].startswith(f"id={snapshot[:12]} "), "WRONG_ID")
     return "d-" + snapshot
 
 
@@ -167,6 +180,7 @@ def _reservation(profile, item, daily_limit, call_limit, now):
         input_price=prices.input,
         cached_price=prices.cached,
         output_price=prices.output,
+        **({"attribution": item["attribution"]} if "attribution" in item else {}),
     )
 
 

@@ -22,7 +22,7 @@ from fly.report import summary
 from fly.store import Store
 from fly.valuation import quote_net
 from fly.wake import WakePolicy, WakeScheduler
-from fly.wake.scheduler import IDLE_WAIT, PRICE_METRICS, idle_account
+from fly.wake.scheduler import IDLE_WAIT, PRICE_METRICS, idle_account, target_reminder
 from .binance_signal import BinanceSignal
 from .core import Market
 from .leadlag import LeadLag
@@ -124,6 +124,11 @@ class _Decision:
             self.watch = [c for c in self.watch if idle_price(c) and decimal(c["value"]) > 0]
         else:
             self.watch = [c for c in self.watch if "then" not in c and "direction" not in c]
+            if self.watch and state.account.qty:
+                keep = [c for c in self.watch if not target_reminder(state, c)]
+                if len(keep) < len(self.watch):
+                    self.notes.setdefault("watch_skipped", {})["take_profit"] = len(self.watch) - len(keep)
+                    self.watch = keep
         scheduler.arm(state.now, next_min=self.next_min, after_cancel=oid, idle_wait=idle)
         inherited = set()
         if idle and self.timer_only:

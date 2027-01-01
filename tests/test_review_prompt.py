@@ -108,6 +108,20 @@ def body(result):
 
 
 class ReviewPromptTests(unittest.TestCase):
+    def test_oversized_ledger_preserves_totals_and_newest_examples(self):
+        data = dict(brief(), strategy="aggressive")
+        ledger = dict(closed=6, omitted=0, net_usd="1",
+                      examples=[dict(i=i, entry_why="文" * 1800) for i in range(6)])
+        data["stats"]["ledger"] = ledger
+        before = deepcopy(ledger)
+        selected = body(prompt.render(data))["stats"]["ledger"]
+        self.assertEqual(ledger, before)
+        self.assertGreater(selected["omitted"], 0)
+        self.assertEqual(selected["net_usd"], "1")
+        self.assertEqual(selected["closed"], 6)
+        self.assertEqual(selected["examples"], ledger["examples"][selected["omitted"]:])
+        self.assertEqual(selected["examples"][-1]["i"], 5)
+
     def test_active_experiment_is_a_reference_not_a_quota_or_a_style_override(self):
         for strategy in ("aggressive", "conservative"):
             trader = Texts.read(trader=strategy, saved_style="已积累的经验。")

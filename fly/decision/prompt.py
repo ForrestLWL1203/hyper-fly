@@ -66,7 +66,8 @@ def _range_contract(f, kinds):
             slots.append("MANAGE.reduce(可覆盖全仓)")
     spec = ("/".join(slots) + "可用单个区间对象代替数组"
             "{lo,hi,qty总量,count整数≥2,execution=GTC或ALO"
-            + ("}，仅增仓另加rest_ttl_ms" if persistent else ",rest_ttl_ms}")
+            + ("}" if f["protocol"].get("management") else
+               "}，仅增仓另加rest_ttl_ms" if persistent else ",rest_ttl_ms}")
             + "。含两端等距均量，买高到低卖低到高，零头按步长优先前档，一次全挂"
             + ("" if persistent else "，到期撤余"))
     if f["held"] and f["order_ids"]:
@@ -86,7 +87,8 @@ def _management_terms(f):
     if not f["held"]:
         return "。".join(parts)
     if f["alo"] and p["cancel"]:
-        ttl = "}仅替换增仓须补rest_ttl_ms，" if p.get("position_targets") else ",rest_ttl_ms}"
+        ttl = ("}仅可替换减仓挂单，" if p.get("management")
+               else "}仅替换增仓须补rest_ttl_ms，" if p.get("position_targets") else ",rest_ttl_ms}")
         parts.append("replace数组{order_id,execution(ALO/GTC),limit_px" + ttl +
                      "仅改实撤余量，首仓自动补差中只可撤，ID勿重复")
     parts.append("reduce数组按REDUCE，含挂单或改价时连同保留单≤实仓")
@@ -102,8 +104,9 @@ def _management_terms(f):
                          "说明依据变化，单次反弹不足，不重置次数和损费")
     else:
         parts.append("禁增仓及改增仓单")
-    parts.append("每档仅qty,limit_px,execution及" +
-                 ("增仓挂单的" if p.get("position_targets") else "挂单") + "rest_ttl_ms")
+    if not p.get("management"):
+        parts.append("每档仅qty,limit_px,execution及" +
+                     ("增仓挂单的" if p.get("position_targets") else "挂单") + "rest_ttl_ms")
     if "PROTECT" in actions:
         parts.append("可同步收紧stop_mark_px")
     if p.get("defensive_trim") == 1:
@@ -303,12 +306,22 @@ def _contract(f):
                 else "比较延续、修复与等待，勿预设反转"
             )
         )
+    guard = p.get("plan_guard")
+    if guard:
+        parts.append(
+            f"当前计划{guard}。每次持仓必给plan_state。仅valid可申请增仓，unknown冻结，invalid本回合禁止再增仓。"
+            "后两者即使WAIT也撤增仓及首仓余量，保留止盈止损，不自动平仓。"
+            + ("有新证据时可用valid申请新加仓，获批才解冻，WAIT不解冻" if guard == "unknown" else
+               "当前仅可管理退出和保护，改判不能恢复增仓" if guard == "invalid" else
+               "在why说明依据变化或缺失")
+        )
     if compact and f["held"] and plan and "default_ttl_ms" in p:
         parts.append(
             "按实际均价和余仓复核原依据、挂单与止损。比较多周期量能、主动成交与价格反应，参考趋势、深度、波动和OI。"
             "挂墙非成交，深度减少未必撤单。结合权益、已平累计、即平净和压力退出净评估回吐，勿仅因回吐离场。"
             "逆势可一次不加，依据失效退出无需等止损。原basis_tf和horizon_min只读，勿填开仓字段。"
-            "why写证据与反证，plan_state仅记录判断。仅WAIT给review写改判条件，WAIT不撤单"
+            + ("why写证据与反证。仅WAIT给review写改判条件" if guard else
+               "why写证据与反证，plan_state仅记录判断。仅WAIT给review写改判条件，WAIT不撤单")
         )
     elif f["held"] and plan:
         holding = (
@@ -320,7 +333,8 @@ def _contract(f):
         if "CLOSE" in actions:
             holding += "依据失效可立即" + ("减仓或" if "REDUCE" in actions else "") + "全平，无需等止损。"
         parts.append(
-            holding + "plan_state仅记录判断，WAIT不主动撤单。why写关键证据与反证，WAIT用review说明改变判断的条件"
+            holding + ("" if guard else "plan_state仅记录判断，WAIT不主动撤单。")
+            + "why写关键证据与反证，WAIT用review说明改变判断的条件"
         )
         if "default_ttl_ms" in p:
             parts.append(
@@ -650,7 +664,45 @@ def _contract(f):
     return "。".join(parts)
 
 
+def _mandate_contract(f):
+    p = f["protocol"]
+    info = p["management"]
+    if info["reason"] == "CLOSE":
+        return "人工平仓结果通知。仅回id、action=WAIT、why、review，确认净额与仓位。不可重开或预约。"
+    actions = f["ledger"]["actions"]
+    parts = [
+        "限" + "/".join(actions) + "。必填id,action,why,plan_state=valid/unknown/invalid，"
+        "不明或失效会撤销所有未成增量，止损保留。WAIT另给review，说明余仓管理依据。勿预约提醒"
+    ]
+    if info.get("wave_refs"):
+        parts.append("仅当本轮波浪影响管理，另填wave{ref,impact,why}，ref照抄本轮引用，"
+                     "impact按动作选HOLD持有、PROTECT提保、REDUCE减仓或EXIT退出，why简述变化及反证≤120字")
+    if info["reason"] == "HORIZON":
+        parts.append("预计兑现时点仍有仓。续持须在why解释新证据，另给continuation对象，"
+                     "evidence引用首成后HL已收盘编号" + _note(info["evidence"]) +
+                     "，invalidation照抄原失效引用" + _note(info["invalidation"]) +
+                     f"，minutes为下次程序检查间隔1～{info['checkpoint_max']}整数分钟。"
+                     "证据不足则unknown保留保护，勿循环延期")
+    if "PROTECT" in actions:
+        parts.append("PROTECT给stop_mark_px，只能收紧")
+    if "CANCEL" in actions:
+        parts.append("CANCEL给order_id，限" + _cancel_refs(f))
+    if "CLOSE" in actions or "REDUCE" in actions:
+        executions = "IOC/GTC/ALO" if f["alo"] else "IOC"
+        parts.append("减平给qty,limit_px,execution=" + executions +
+                     "。IOC可释放冲突挂单，挂单随仓")
+        if "CLOSE" in actions:
+            parts.append("CLOSE全平也可只给execution=MARKET")
+    if "MANAGE" in actions:
+        parts.append(_management_terms(f))
+    if ranges := offered(p):
+        parts.append(_range_contract(f, ranges["kinds"]))
+    return "。".join(parts)
+
+
 def _instructions(f):
+    if f.get("protocol", {}).get("management"):
+        return _mandate_contract(f)
     if "protocol" in f:
         return _contract(f)
     actions = f["ledger"]["actions"]
@@ -687,7 +739,11 @@ def _body(f, short_id, mode):
     p = f["policy"]
     ledger = f["ledger"]
     delay = f"next_min={p['min_minutes']}..{p['max_minutes']}"
-    if idle := f.get("idle_wait"):
+    managed = f.get("protocol", {}).get("management")
+    idle = f.get("idle_wait")
+    if managed:
+        delay = ""
+    elif idle:
         delay = (f"WAIT的next_min={idle['min_minutes']}..{idle['max_minutes']}，"
                  f"其他动作{delay}（分钟）")
         if idle.get("cadence_hint") == 1:
@@ -695,8 +751,13 @@ def _body(f, short_id, mode):
         if floor := idle.get("repeat_floor"):
             delay += f" 本轮若仍等待，定时至少{floor}分钟" + ("。" if idle.get("timer_only") else "，已登记路径仍可提前触发。")
     elif f.get("protocol", {}).get("held_wait_timer") == 1:
-        delay += (f' 整数分钟，例如"next_min":{p["default_minutes"]}。持仓WAIT表示继续持有，'
-                  '只预约下次复核，与预期持仓时长无关。')
+        delay += (f' 整数分钟，稳定持有可用"next_min":{p["max_minutes"]}。持仓WAIT表示继续持有，'
+                  '只预约下次复核，与预期持仓时长无关。定时复核时决定是否调整止盈。'
+                  '止盈附近勿设顺向价格watch，距挂单价≤5基点的同向提醒会忽略，实成另行通知。')
+        if floor := f["protocol"].get("repeat_hold_min"):
+            delay += f" 本轮若仍WAIT且valid，定时至少{floor}分钟。"
+    if floor := f.get("protocol", {}).get("trigger_review_min"):
+        delay += f" 条件开仓定时至少{floor}分钟，授权到期不续期，成交另行通知。"
     lines = [
         f"id={short_id} {f['utc']} {delay} "
         + "唤醒="
@@ -705,7 +766,7 @@ def _body(f, short_id, mode):
     lines.extend(ledger["lines"])
     if f["prior"]:
         lines.append("上次已处理 " + _note(f["prior"]))
-    elif not ledger["changes"]:
+    elif not managed and not ledger["changes"]:
         lines.append("无上轮")
     if "stop_review" in f:
         lines.append("已止损回合原开仓依据（仅供对照）" + (_note(f["stop_review"]) if f["stop_review"] else "未记录"))
@@ -744,7 +805,7 @@ def _body(f, short_id, mode):
         lines.append("对照上轮review判断变化。只差价格且能预授权时优先委托。无新证据且原判断不变，按预期变化时间安排复核，勿反复缩短间隔。")
     if f["opening"]:
         lines.append("原开仓依据 " + _note(f["opening"]["notes"]))
-    elif f["held"]:
+    elif f["held"] and not managed:
         lines.append("原依据及失效条件未记录")
     lines.extend(ledger["changes"])
     # A longer account history must not change which market features the model sees.
@@ -824,6 +885,7 @@ def render(frozen, *, count=None, max_input=None, reserve=64):
         **({"execution_plan": 1} if f.get("protocol", {}).get("execution_plan") == 1 else {}),
         **({"position_targets": 1} if f.get("protocol", {}).get("position_targets") == 1 else {}),
         **({"market_close": 1} if f.get("protocol", {}).get("market_close") == 1 else {}),
+        **({"management": mgmt} if (mgmt := f.get("protocol", {}).get("management")) else {}),
         **({"held_wait_timer": 1} if f.get("protocol", {}).get("held_wait_timer") == 1 else {}),
         **({"program_budget": 1} if f.get("protocol", {}).get("program_budget") == 1 else {}),
         **({"dynamic_add": True} if supports_policy(f.get("protocol", {}), 10) else {}),

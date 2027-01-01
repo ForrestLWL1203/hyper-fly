@@ -425,6 +425,7 @@ class Session:
             calendar_view=self._calendar_view if self.calendar.path or self.sources == "live" else None,
             risk_note=note,
             block_increase=self.cooldown.blocked,
+            strategy_since=(getattr(self, "strategy_state", None) or {}).get("since_ms", 0),
         )
         self._remember(request)
         if ticket.blocked:
@@ -470,7 +471,7 @@ class Session:
         )
         accepted = d.outcome == "SUBMITTED" and (not review or review["kind"] == "APPROVED")
         d.outcome = "ACCEPTED" if accepted else "REJECTED"
-        if accepted:
+        if accepted and not getattr(self, "plan_run", None):
             conditions[:] = d.arm(self.state, self.scheduler, self.watch, self.market, self.feed.cursor)
         self.recorder.resolve(
             d.at, d.command, d.notes, accepted, batch=self.store.last_batch, precheck=d.reason, watch=d.watch
@@ -779,7 +780,8 @@ def export(store, out, *, trader="baseline", costs=None, bounded=False):
         in_flight=cp["in_flight"],
         previous=cp["recorder"]["previous"],
         model=cp["model"],
-        next_check_ms=_earliest(scheduler.next_due_ms, cp["alarm"][0] if cp["alarm"] else None),
+        next_check_ms=_earliest(scheduler.next_due_ms, cp["alarm"][0] if cp["alarm"] else None,
+                                cp.get("runtime", {}).get("plan_clock", {}).get("next_due_ms")),
         excursions=None if truncated else [_Round(**r).report(state) for r in cp["rounds"].values()],
         diagnostics=cp["diagnostics"],
         lead_lag=lead_lag_report(samples, wakes, results),

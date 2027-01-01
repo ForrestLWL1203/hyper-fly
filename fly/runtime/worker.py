@@ -248,6 +248,8 @@ class IdleWorker:
             review="定时复核",
             next_min=item.get("default_minutes", 5),
         )
+        if item.get("proposal_id"):
+            reply = dict(id=item["proposal_id"], action="WAIT", why="本地模拟等待")
         if item.get("held"):
             reply["plan_state"] = "unknown"
         choice = dict(finish_reason="stop", message=dict(role="assistant", content=canonical(reply)))

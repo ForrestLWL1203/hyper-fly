@@ -8,9 +8,16 @@ export const price = v => v == null ? "—" : "$" + number(v, 2, 0);
 export const quantity = v => number(v, 5, 0);
 export const percent = v => v == null ? "—" : number(v, 2) + "%";
 export const seconds = ms => ms == null ? "—" : number(ms / 1000, 2) + " s";
-export const decisionOutcome = success => success === null
-  ? { label: "未执行", color: "muted" }
-  : success ? { label: "成功", color: "positive" } : { label: "失败", color: "negative" };
+export const stages = {PLAN:"交易规划", HOLD:"持仓管理", CLOSE:"平仓反馈", REVIEW:"策略复盘"};
+export function decisionOutcome(success, row) {
+  if (success === null) return {label:"未执行", color:"muted"};
+  if (!success) return {label:"失败", color:"negative"};
+  if (!row?.stage) return {label:"成功", color:"positive"};
+  if (["PREVIEW","REVISE"].includes(row.action)) return {label:"未授权", color:"muted"};
+  const label = row.action === "OPEN" ? "已授权" :
+    ["REDUCE","CLOSE","ADD","CANCEL","MANAGE"].includes(row.action) ? "已受理" : "已完成";
+  return {label, color:"positive"};
+}
 export const direction = v => v === "LONG" ? "多" : v === "SHORT" ? "空" : "—";
 export const tone = v => v > 0 ? "positive" : v < 0 ? "negative" : "";
 export const orderType = v => ({ ALO: "Maker", IOC: "Taker" }[v] || v || "—");
@@ -39,9 +46,11 @@ export const statuses = { held: "持仓中", pending: "挂单中", closed: "已�
 export const labels = {
   OPEN: "开仓", ADD: "加仓", REDUCE: "减仓", CLOSE: "平仓", CANCEL: "撤单",
   HOLD:"持有", MANAGE: "调仓", PROTECT: "止损", STOP: "止损", TP: "止盈", FUNDING: "资金费", WAIT: "等待",
-  REVIEW: "复盘", PENDING: "思考中", ERROR: "异常",
+  REVIEW: "复盘", PENDING: "思考中", SKIP: "跳过", ERROR: "异常",
+  PREVIEW:"试算", REVISE:"待补充", ACK:"确认",
 };
 export const actionColors = {
   OPEN: "green", ADD: "green", REDUCE: "orange", CLOSE: "red", PROTECT: "blue", MANAGE: "blue",
-  CANCEL: "sand", HOLD:"hold", WAIT: "gray", REVIEW: "purple", PENDING: "blue", STOP: "red", TP: "green", ERROR: "red",
+  CANCEL: "sand", HOLD:"hold", WAIT: "gray", SKIP: "gray", REVIEW: "purple", PENDING: "blue", STOP: "red", TP: "green", ERROR: "red",
+  PREVIEW:"blue", REVISE:"sand", ACK:"gray",
 };

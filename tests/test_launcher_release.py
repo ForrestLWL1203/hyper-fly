@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 import io
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -46,6 +47,25 @@ class LauncherReleaseTest(TestCase):
             self.assertNotIn("launcher", Path(name).parts)
             self.assertNotIn("dashboard", Path(name).parts)
             self.assertFalse(name.endswith((".key", ".sqlite", ".env", ".log")))
+
+    def test_standalone_runtime_archive_can_restore_and_inspect_plan_mode(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with ZipFile(io.BytesIO(release.bundle("runtime"))) as archive:
+                archive.extractall(root)
+            # Neither the checkout nor its tests are on this interpreter's path.
+            subprocess.run([sys.executable, "-EsSB", "-c", """
+from pathlib import Path
+from fly.deployed import _initialize
+from fly.model import CURRENT_POSITION_POLICY, LEDGER_REVISION
+from fly.runtime.mode import scheduler
+assert CURRENT_POSITION_POLICY == 11 and LEDGER_REVISION > CURRENT_POSITION_POLICY
+root = Path('account')
+_initialize(root, 'aggressive')
+assert scheduler(root)['mode'] == 'legacy'
+assert scheduler(root, 'plan')['mode'] == 'plan'
+assert scheduler(root, 'legacy')['mode'] == 'legacy'
+"""], cwd=root, check=True, timeout=20)
 
     def test_dashboard_manifest_is_bundled_outside_public_assets(self):
         with TemporaryDirectory() as tmp:
@@ -256,6 +276,32 @@ class LauncherCompatibilityTest(TestCase):
                 self.deploy(scope, policy)
         self.svc.action.assert_not_called()
         self.assertEqual(self.pointers(), after)
+
+    def test_plan_reader_gate_is_distinct_from_position_command_version(self):
+        self.deploy(policy=11)
+        before = self.pointers()
+        self.svc.action.reset_mock()
+
+        def stage(ex, cfg, unit, *args, **kwargs):
+            rel = self.package(unit, 11)
+            with (self.root / unit / rel / "fly/model.py").open("a") as src:
+                src.write("LEDGER_REVISION = 12\n")
+            return rel
+
+        with patch.object(release, "stage", side_effect=stage):
+            with self.assertRaisesRegex(ValueError, "先升级 Dashboard"):
+                pipeline.execute(replace(self.cfg, scope="runtime"), "deploy", nullcontext, Mock())
+            self.assertEqual(self.pointers(), before)
+            self.svc.action.assert_not_called()
+            pipeline.execute(replace(self.cfg, scope="dashboard"), "deploy", nullcontext, Mock())
+            self.assertEqual(self.pointers()[1], before[1])
+            pipeline.execute(replace(self.cfg, scope="runtime"), "deploy", nullcontext, Mock())
+        after = self.pointers()
+        self.svc.action.reset_mock()
+        with self.assertRaisesRegex(ValueError, "阻止降级"):
+            self.deploy("runtime", policy=11)
+        self.assertEqual(self.pointers(), after)
+        self.svc.action.assert_not_called()
 
     def test_domain_failure_does_not_touch_running_engine(self):
         before = self.pointers()

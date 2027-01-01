@@ -96,6 +96,18 @@ def view(root):
     )
 
 
+def require_stopped(root):
+    """Check the offline mailbox under the service lease. Never assume unreadable means idle."""
+    path, _ = _paths(root)
+    _valid(path)
+    if not path.exists():
+        return  # Standalone sessions have no mailbox.
+    with closing(_db(path, "ro")) as db:
+        row = db.execute(_SELECT).fetchone()
+        if not row or row["pending"] or row["mode"] != "STOPPED":
+            raise ValueError("MODE_CONTROL_PENDING")
+
+
 def submit(root, action, revision, *, strategy=None, plan_id=None, account_version=None, order_id=None):
     path, lock = _paths(root)
     if type(action) is not str or type(revision) is not int or revision < 0:

@@ -19,7 +19,7 @@ from fly.report import summary
 from fly.review.history import _path as _review_path
 from fly.store import Store
 from . import attribution, performance
-from .accounting import session_costs, verify_receipts
+from .accounting import session_costs, usage_window, verify_receipts
 
 
 def _reprice(receipt):
@@ -94,6 +94,11 @@ def _evidence(store, cp):
             permissions[cid] = (frame["held"], frame["actions"])
             dispatched[cid] = timeline[-1]
             dispatched[cid].update(command_id=cid, orders=[], trader=frame.get("strategy"))
+            if "proposal_id" in frame:
+                dispatched[cid]["proposal_id"] = frame["proposal_id"]
+            if labels := frame.get("attribution"):
+                dispatched[cid].update(purpose=labels["purpose"], roles=labels.get("roles", []),
+                                       attempt=labels.get("attempt", 1))
             if labels := entry.get("request_context"):
                 dispatched[cid].update(
                     trader=labels["trader"], model=labels["model"],
@@ -117,6 +122,8 @@ def _evidence(store, cp):
                     for k in ("outcome", "action", "reason", "response_ms", "delay_ms", "next_min")
                 }
             )
+            if "proposal_id" in dispatched[cid] and (status := (result.get("notes") or {}).get("planning_status")):
+                dispatched[cid]["planning_status"] = status
             seen.add(cid)
             results.append(result)
     pending = cp["in_flight"]
@@ -245,6 +252,37 @@ def _net(account, budgets, expenses, pending, rate):
         return dict(net_usd=net, model_usd=model, cny_per_usd=rate, reason=None)
 
 
+def _attach_orders(state, details, dispatched):
+    planned = attribution.planned_adds(state)
+    for oid, order in details.items():
+        if order["origin"] not in ("AI", "REPLACE"):
+            continue
+        decision = dispatched.get(planned.get(oid, order["command_id"]))
+        check(decision and decision.get("outcome") == "APPROVED", "ORDER_DECISION_MISMATCH")
+        if oid in planned:
+            # The original OPEN owns the whole contingent ladder. No new
+            # model dispatch or bill exists for the program's ~add command.
+            linked = decision["action"] == "OPEN" and decision.get("proposal_id") == order["decision_id"]
+        elif decision["action"] == "MANAGE":
+            linked = (order["action"] in ("ADD", "REDUCE")
+                      and decision.get("plan_id", order["plan_id"]) == order["plan_id"])
+        elif decision["action"] == "OPEN" and "proposal_id" in decision:
+            linked = order["action"] == "OPEN" and decision["proposal_id"] == order["decision_id"]
+        else:
+            linked = decision["action"] == order["action"]
+        check(linked, "ORDER_DECISION_MISMATCH")
+        decision["orders"].append(
+            dict(
+                order_id=oid,
+                status=order["status"],
+                filled=order["filled"],
+                fills=order["fill_count"],
+                fee_usd=order["fee"],
+                **({"action": "ADD", "planned": True} if oid in planned else {}),
+            )
+        )
+
+
 def audit(out, db=None, *, cny_per_usd=None):
     rate = positive(cny_per_usd, "INVALID_FX") if cny_per_usd is not None else None
     with ExitStack() as stack:
@@ -262,36 +300,13 @@ def audit(out, db=None, *, cny_per_usd=None):
         results, quality, timeline, dispatched, applied_reviews, periods = _evidence(store, cp)
         budget = session_costs(results, costs, model=cp["model"])
         budget["missing_receipts"] = _reconcile(results, costs, dispatched)
-        review_budget = _review_budget(out, cp["recorder"]["session"], costs, applied_reviews)
+        sid = cp["recorder"]["session"]
+        review_budget = _review_budget(out, sid, costs, applied_reviews)
+        # A breakdown of the same bills, never an extra term in net P&L. An
+        # upgraded session may also have untagged legacy charges in the totals.
+        tagged = usage_window(costs, session=sid, trader=None, start_ms=0, end_ms=None)
         paper = summary(store.state, store.records())
-        for oid, order in paper["order_details"].items():
-            if order["origin"] not in ("AI", "REPLACE"):
-                continue
-            decision = dispatched.get(order["command_id"])
-            # One approved MANAGE may create several ADD/REDUCE legs, including
-            # replacements. Their command ID and owning plan must still agree.
-            check(
-                decision
-                and decision.get("outcome") == "APPROVED"
-                and (
-                    decision["action"] == order["action"]
-                    or (
-                        decision["action"] == "MANAGE"
-                        and order["action"] in ("ADD", "REDUCE")
-                        and decision.get("plan_id", order["plan_id"]) == order["plan_id"]
-                    )
-                ),
-                "ORDER_DECISION_MISMATCH",
-            )
-            decision["orders"].append(
-                dict(
-                    order_id=oid,
-                    status=order["status"],
-                    filled=order["filled"],
-                    fills=order["fill_count"],
-                    fee_usd=order["fee"],
-                )
-            )
+        _attach_orders(store.state, paper["order_details"], dispatched)
         account = store.state.account
         net = _net(quality["account"], (budget, review_budget), account.expenses, cp["in_flight"], rate)
         return dict(
@@ -316,6 +331,7 @@ def audit(out, db=None, *, cny_per_usd=None):
             review=quality,
             budget=budget,
             review_budget=review_budget,
+            **({"tagged_usage": tagged} if tagged is not None else {}),
             combined=net,
         )
 

@@ -6,7 +6,7 @@ import {Empty,Info,Pager,Pnl,Select} from "./shared";
 import {pageURL,withQuote} from "./resources";
 import {preview,useAccount,useResource} from "./useBoard";
 import {canRequest,confirmationKey,modelAlert} from "./control";
-import {money,monthlyUsage,number,percent,strategyName} from "./data";
+import {money,monthlyUsage,number,percent,stages,strategyName} from "./data";
 
 import {TradingControls,ManualDialog} from "./Controls";
 import {Settings} from "./Settings.jsx";
@@ -19,7 +19,8 @@ const sides=[["","全部方向"],["LONG","做多"],["SHORT","做空"]];
 const nav=[["positions","持仓记录"],["decisions","决策记录"],["settings","参数设置"],["account","账户设置"]];
 const pageKey=()=>nav.find(([key])=>location.hash==="#"+key)?.[0]||"positions";
 const posTabs=[["all","全部记录"],["active","进行中"],["closed","已平仓"]];
-const decTabs=[["all","全部记录"],["trades","交易操作"],["WAIT","等待与持有"],["REVIEW","复盘"],["issues","执行失败"]];
+const decTabs=[["all","全部记录"],...Object.entries(stages),["SKIP","跳过"],["issues","失败"]];
+const legacyTabs=[["all","全部记录"],["trades","交易操作"],["WAIT","等待与持有"],["REVIEW","复盘"],["issues","失败"]];
 function Header({view,account,auth,leave}){
   const alert=!account.error && modelAlert(account.data);
   const exit=()=>leave.current?leave.current({logout:auth.logout}):auth.logout();
@@ -77,7 +78,7 @@ export function App({auth}){
   const account=useAccount(view);
   const {data,error,posting,cycle}=account;
   const [filters,setFilters]=useState(initial);
-  const [expansion,setExpansion]=useState("auto");
+  const [expansion,setExpansion]=useState(null);
   const [dialog,setDialog]=useState(null);
   const [manual,setManual]=useState(null);
   const [anchor,setAnchor]=useState(null);
@@ -92,7 +93,7 @@ export function App({auth}){
   const records=useResource(path,(filters.frozen||version)+"."+cycle);
   const page=current?withQuote(records.data,data):records.data;
   const rows=page?.rows||[];
-  const expanded=current && (expansion==="auto"?rows.find(p=>p.status!=="closed")?.id:expansion);
+  const expanded=current && expansion;
   const selected=expanded && rows.find(p=>p.id===expanded);
   const detail=useResource(selected?"position?id="+encodeURIComponent(expanded):null,
     data?.versions.inventory+"."+cycle);
@@ -101,8 +102,9 @@ export function App({auth}){
   const locked=!!(posting || error || records.error || detail.error || (selected && !lines) ||
     !canRequest(data?.control,"close") || page?.inventory!==data?.versions.inventory);
   const ask=(position,order)=>{if(!locked)setManual({position,order,key:confirmationKey(data)})};
-  const tabs=current?posTabs:decTabs;
-  const reset=useCallback((next=initial,expand="auto")=>{
+  const planning=page?.counts.PLAN!=null;
+  const tabs=current?posTabs:planning||!page?decTabs:legacyTabs;
+  const reset=useCallback((next=initial,expand=null)=>{
     setFilters(next);setExpansion(expand);setManual(null);setDialog(null);
     setAnchor(null);body.current?.scrollTo(0,0);
   },[]);
@@ -168,6 +170,7 @@ export function App({auth}){
       <div className="toolbar">
         <div className="filters" aria-label="记录分类">
           {tabs.map(([k,text])=><button key={k} aria-pressed={filters.kind===k}
+            className={k==="SKIP"?"outcome-filter":undefined}
             onClick={()=>filter({kind:k})}>{text}<span>{count(k)}</span></button>)}
         </div>
         <div className="tools">
@@ -187,7 +190,7 @@ export function App({auth}){
             {current?"暂无符合条件的持仓或委托":"暂无符合条件的决策记录"}</Empty>:
           current?<Positions rows={rows} {...{expanded,toggle,locked,ask,showDecision:setDialog}}
             detail={lines} detailError={detail.error} retryDetail={detail.refresh}/>:
-          <Decisions rows={rows} show={setDialog}/>}
+          <Decisions rows={rows} planning={planning} show={setDialog}/>}
       </div>
       <Pager count={page?.counts[filters.kind]||0} page={page?.page||1} size={size} go={jump}/>
     </main>

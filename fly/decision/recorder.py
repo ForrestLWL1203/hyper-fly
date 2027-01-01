@@ -130,6 +130,7 @@ class Recorder:
         calendar_view=None,
         risk_note=None,
         block_increase=False,
+        strategy_since=0,
     ):
         # Standalone paper replays can construct the recorder before reading Init.
         # Bind its default root once. Never reread a reviewed or restored style.
@@ -146,6 +147,7 @@ class Recorder:
             calendar_view=calendar_view,
             risk_note=risk_note,
             block_increase=block_increase,
+            strategy_since=strategy_since,
             previous=self.previous,
             intercepted=(v for _, v in self._intercepted),
             request=request,
@@ -222,7 +224,8 @@ class Recorder:
         self._prior.pop("review_vote", None)
         self._prior.pop("review_window", None)
         self._prior.pop("ranges", None)
-        for field in ("exit_defaults", "wait_timer", "market_close", "change", "cancel_other", "setup_estimates", "candidates"):
+        for field in ("exit_defaults", "wait_timer", "market_close", "change", "cancel_other", "wave", "wave_issue",
+                      "setup_estimates", "candidates", "planning_status", "continuation", "continuation_issue"):
             self._prior.pop(field, None)
         # Annotate only the one-turn handoff, never edit the model's logged
         # review. Do not echo a rejected field name or value into a prompt.

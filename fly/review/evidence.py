@@ -5,6 +5,7 @@ from decimal import Decimal, localcontext
 import re
 
 from fly.precision import CONTEXT, ZERO
+from .proposals import supplement
 
 
 MIN_CLOSED_ROUNDS = 5
@@ -68,7 +69,7 @@ def activity_summary(stats, opportunities):
     if rejected := a.get("open_rejected"):
         parts.append(f"开仓被拒{rejected}次")
     if waits and a and not (a["open_approved"] or a.get("open_rejected") or stats.get("rejected")):
-        if not opportunities.get("entry_watch_wakes") and not declined:
+        if not stats.get("planning") and not opportunities.get("entry_watch_wakes") and not declined:
             parts.append("未触发开仓复核" if opportunities.get("wait_entry_with_watch") else "未登记价格提醒")
         parts.append("未提交开仓指令")
     elif not waits and opportunities.get("wait_flat_restricted"):
@@ -119,9 +120,10 @@ def adoption(state, rows, rounds, style_hash, *, start, aborted=()):
         and r["style_hash"] == style_hash
     }
     eligible = {
-        row["command_id"]: row
+        row.get("proposal_id", row["command_id"]): row
         for row in rows
         if row["outcome"] in ("APPROVED", "ACCEPTED") and row["style_hash"] == style_hash
+        and not supplement(row)
     }
     # The first fill can be in this window even when the order (or its snapshot)
     # is older. Never assign those results to a review that wasn't in effect.
@@ -222,6 +224,7 @@ def holding_cases(rows, style_hash, pairs):
         return dict(
             row["holding"],
             command_id=row["command_id"],
+            **({"wave": row["wave"]} if "wave" in row else {}),
             issued_ms=row["issued_ms"],
             actions=row.get("actions"),
             plan_state=notes.get("plan_state"),

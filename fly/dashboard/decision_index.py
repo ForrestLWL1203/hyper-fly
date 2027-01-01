@@ -2,8 +2,8 @@
 
 The immutable paper log is the source of truth. A cold start verifies it once,
 including archived frames. No prompt, model envelope or trading object survives
-projection. Subsequent reads seek past the last verified batch. The five sorted
-time indexes support both counts and arbitrary page jumps by binary search.
+projection. Subsequent reads seek past the last verified batch. Only the
+latest 100 visible entries participate in category indexes and page counts.
 """
 
 from bisect import bisect_left, insort
@@ -17,6 +17,7 @@ import sqlite3
 from threading import RLock
 
 from fly.decision import history_scope
+from fly.decision.proposal import BASIS_TFS
 from fly.model import check
 from fly.models import token_totals
 from fly.precision import decimal
@@ -24,12 +25,12 @@ from fly.review.history import _path, _tables
 from fly.review.protocol import parse_reply
 from fly.review.retention import _read as review_totals
 from fly.runtime.accounting import billing_fields
-from fly.runtime.log_archive import expand
+from fly.runtime.log_archive import expand_record
 from fly.store import _digest, _json, _unpack
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
     _config_leverage, _empty_reply, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
-    _stale_execution, _text, _wake_detail, _REVIEW_COLUMNS, _review_reason,
+    _neutral_result, _text, _wake_detail, _REVIEW_COLUMNS, _review_reason,
 )
 
 
@@ -49,6 +50,34 @@ _RESULTS = {
 }
 _REVIEW_ID = re.compile(r"review-[0-9a-f]{64}")
 _DECISION_ID = re.compile(r"d-[0-9a-f]{64}")
+_PROPOSAL_ID = re.compile(r"proposal-[0-9a-f]{24}")
+_PLAN_GROUPS = ("PLAN", "HOLD", "CLOSE", "SKIP")
+_METHODS = {"PULLBACK": "趋势回撤", "BREAKOUT": "突破延续", "RANGE": "区间交易"}
+_PASSIVE = ("WAIT", "SKIP", "PREVIEW", "REVISE", "ACK", "ERROR")
+_PLAN_FIELDS = {
+    "counter": "反证", "why": "判断依据", "method": "交易方法", "anchor": "结构锚点",
+    "opposite_anchor": "区间另一端", "invalidation": "失效条件", "invalidation.ref": "失效依据",
+    "invalidation.confirm": "失效确认条件", "basis_tf": "判断周期", "structure_tf": "结构周期",
+    "horizon_min": "计划持有时长", "on_horizon": "到期处理方式", "no_add_reason": "不加仓理由",
+    "early_exit": "提前退出条件", "repeat_if": "再次入场条件", "qty": "首仓数量",
+}
+
+
+def _planning_issue(issue):
+    """Never echo arbitrary response paths, field names, or provider text."""
+    field = _PLAN_FIELDS.get(issue.get("path"))
+    if field and issue.get("kind") == "missing":
+        return "计划缺少" + field
+    return _REASON.get(issue.get("reason")) or ("计划字段无效 · " + field if field else None)
+
+
+def _method(proposal):
+    """Only project validated categories and the intended duration, never the proposal."""
+    method = _METHODS.get(proposal.get("method"))
+    basis, minutes = proposal.get("basis_tf"), proposal.get("horizon_min")
+    if method and basis in BASIS_TFS and type(minutes) is int and minutes > 0:
+        return method, basis, minutes
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +110,9 @@ class _Row:
     model: str | None = None
     tokens_in: int | None = None
     tokens_out: int | None = None
+    stage: str | None = None
+    approach: tuple | None = None
+    conditional: bool = False
 
     @property
     def tokens(self):
@@ -100,11 +132,15 @@ class _Row:
 
     def groups(self):
         yield "all"
+        if self.stage in ("PLAN", "HOLD", "CLOSE"):
+            yield self.stage
+        if self.action == "SKIP":
+            yield "SKIP"
         if self.action == "REVIEW":
             yield "REVIEW"
-        elif self.action in ("HOLD", "WAIT"):
+        elif self.action in ("HOLD", "WAIT", "SKIP", "ACK"):
             yield "WAIT"
-        elif self.action != "ERROR":
+        elif self.action not in _PASSIVE:
             yield "trades"
         if self.success is False:
             yield "issues"
@@ -115,13 +151,21 @@ class _Row:
             at=self.at,
             trigger=self.trigger,
             action=self.action,
-            symbol="BTC" if self.action not in ("ERROR", "WAIT", "REVIEW") else None,
+            symbol="BTC" if self.action not in (*_PASSIVE, "REVIEW") else None,
             side=self.side,
             leverage=self.leverage,
             success=self.success,
             tokens=self.tokens,
             latency=self.latency,
         )
+        if self.stage:
+            result["stage"] = self.stage
+        if self.approach:
+            result["method"] = self.approach[0]
+            if detail:
+                result.update(basis=self.approach[1], horizonMin=self.approach[2])
+        if self.conditional:
+            result["conditional"] = True
         if detail:
             result.update(
                 reason=self.reason,
@@ -165,10 +209,17 @@ def _command(db, batch, cid):
 def _entry(db, batch, cid, legacy_leverage):
     cmd = _command(db, batch, cid)
     if not cmd:
-        return None, None, None, None
+        return None, None, None, None, None, None
     check(cmd["action"] == "OPEN" and cmd["direction"] in ("LONG", "SHORT"), "INVALID_OPEN")
-    check(_DECISION_ID.fullmatch(cmd["plan_id"]), "INVALID_PLAN_ID")
-    return cmd["plan_id"], cmd["direction"], _opening_leverage(cmd, legacy_leverage), cmd.get("trigger")
+    plan = cmd["plan_id"]
+    proposal = cmd.get("plan", {}).get("mandate", {}).get("proposal")
+    alias = None
+    if proposal:
+        alias = cmd["decision_id"]
+        check(_PROPOSAL_ID.fullmatch(alias) and proposal.get("id") == alias, "INVALID_PROPOSAL_ID")
+    check(_DECISION_ID.fullmatch(plan) or (alias and _PROPOSAL_ID.fullmatch(plan)), "INVALID_PLAN_ID")
+    return (plan, cmd["direction"], _opening_leverage(cmd, legacy_leverage), cmd.get("trigger"),
+            alias, _method(proposal) if proposal else None)
 
 
 class DecisionIndex:
@@ -188,9 +239,16 @@ class DecisionIndex:
         self._deferred = None
         self._adjustments = {}
         self._plan = (None, None, None)
+        self._approach = None
+        self._proposals = {}
+        self._plan_mode = False
         self._rows = {}
         self._links = {}
-        self._keys = {name: [] for name in ("all", "trades", "WAIT", "REVIEW", "issues")}
+        # Reviews are loaded separately, often after a long run of decisions.
+        # Keep their time keys separate to avoid inserting every old review
+        # into the middle of the full call history during cold start.
+        self._calls, self._review_times = [], []
+        self._keys = None
         self._months = defaultdict(int)
         self._totals = self._totals_stamp = None
         self._first_batch = self._first_ms = 0
@@ -206,7 +264,23 @@ class DecisionIndex:
         self._lookup = set()
 
     def _account(self, row, sign):
-        self._months[_month(row.at)[0]] += sign * (row.tokens or 0)
+        if row.tokens:
+            self._months[_month(row.at)[0]] += sign * row.tokens
+
+    def _timeline(self, row):
+        return self._review_times if row.action == "REVIEW" else self._calls
+
+    def _recent(self):
+        if self._keys is None:
+            # Either source may own the entire window. A late review or a
+            # corrected timestamp can displace or restore its oldest member.
+            latest = sorted(self._calls[-_RECENT_LIMIT:] + self._review_times[-_RECENT_LIMIT:])
+            keys = {name: [] for name in ("all", "trades", "WAIT", "REVIEW", "issues", *_PLAN_GROUPS)}
+            for key in latest[-_RECENT_LIMIT:]:
+                for name in self._rows[key[1]].groups():
+                    keys[name].append(key)
+            self._keys = keys
+        return self._keys
 
     def _put(self, row):
         old = self._rows.get(row.id)
@@ -224,14 +298,19 @@ class DecisionIndex:
             self._empty_reviews += int(row.id.startswith("review-"))
             self._account(row, 1)
             return
-        if not old or old.at != row.at or old.success != row.success:
+        if not old or old.at != row.at or self._timeline(old) is not self._timeline(row):
             if old:
-                for name in old.groups():
-                    keys = self._keys[name]
-                    keys.pop(bisect_left(keys, (old.at, old.id)))
+                keys = self._timeline(old)
+                keys.pop(bisect_left(keys, (old.at, old.id)))
             key = row.at, row.id
-            for name in row.groups():
-                insort(self._keys[name], key)
+            keys = self._timeline(row)
+            if not keys or key > keys[-1]:
+                keys.append(key)
+            else:
+                insort(keys, key)
+            self._keys = None
+        elif tuple(old.groups()) != tuple(row.groups()):
+            self._keys = None
         if not old:
             short = row.id[-12:]
             # Never resolve an ambiguous reference to the wrong trade, even
@@ -243,31 +322,28 @@ class DecisionIndex:
 
     def page(self, kind="all", page=1, since=0, until=None):
         with self._lock:
-            check(kind in self._keys and type(page) is int and page >= 1, "INVALID_PAGE")
-            # Apply one global cutoff before category, time and frozen-page filters.
-            # Keep the ID tie-breaker when several rows share a timestamp.
-            all_keys = self._keys["all"]
-            lower = (since,)
-            if len(all_keys) > _RECENT_LIMIT:
-                lower = max(lower, all_keys[-_RECENT_LIMIT])
+            recent = self._recent()
+            check(kind in recent and type(page) is int and page >= 1, "INVALID_PAGE")
             bounds = {}
-            for name, keys in self._keys.items():
-                start = bisect_left(keys, lower)
+            for name, keys in recent.items():
+                start = bisect_left(keys, (since,))
                 stop = len(keys) if until is None else bisect_left(keys, (until,))
                 bounds[name] = start, max(start, stop)
-            counts = {name: b - a for name, (a, b) in bounds.items()}
+            counts = {name: b - a for name, (a, b) in bounds.items()
+                      if self._plan_mode or name not in _PLAN_GROUPS or name == kind}
             total = counts[kind]
             page = min(page, max(1, (total + _PAGE - 1) // _PAGE))
             start, stop = bounds[kind]
             stop -= (page - 1) * _PAGE
-            items = self._keys[kind][max(start, stop - _PAGE) : stop]
+            items = recent[kind][max(start, stop - _PAGE) : stop]
             rows = [self._rows[cid].render() for _, cid in reversed(items)]
             result = dict(rows=rows, counts=counts, page=page, total=total)
             if page == 1 and total > _PAGE and until is None:
-                result["until"] = all_keys[-1][0] + 1
+                result["until"] = recent["all"][-1][0] + 1
             return result
 
     def link(self, cid):
+        cid = self._proposals.get(cid, cid)
         if isinstance(self._rows.get(cid), _Row):
             short = cid[-12:]
             return short if self._links.get(short) == cid else cid
@@ -292,7 +368,7 @@ class DecisionIndex:
         with self._lock:
             months = self._totals if self._totals is not None else self._months
             tokens = months.get(_month(now)[0], 0)
-            reviews = len(self._keys["REVIEW"]) + self._empty_reviews
+            reviews = len(self._review_times) + self._empty_reviews
             return dict(
                 count=len(self._rows) - reviews,
                 reviews=reviews,
@@ -321,19 +397,21 @@ class DecisionIndex:
             self._attempt_end = self._reply_end = self._first_ms - 1
             self._started = db.execute("SELECT recv_ms FROM batches ORDER BY id LIMIT 1").fetchone()[0]
             self.version += 1
+        self._plan_mode = "plan_clock" in cp["runtime"]
         records = db.execute(
             "SELECT batch,payload,chain FROM decision_log WHERE batch>? ORDER BY batch", (self._batch,)
         )
         for batch, payload, chain in records:
-            raw = expand(payload)
+            raw, item = expand_record(payload)
             check(_digest(_json([self._chain, batch, raw])) == chain, "CORRUPT_DECISION_LOG")
             if batch < self._first_batch:
                 self._batch, self._chain = batch, chain
                 continue
-            item = json.loads(raw)
+            if item is None:
+                item = json.loads(raw)
             # A result, activation and a new request can share a single batch.
             if (result := item.get("result")) and (batch != self._first_batch or self._pending):
-                self._finish(db, batch, _display_result(db, batch, result))
+                self._finish(db, batch, _display_result(db, batch, result), item.get("planning"))
             if late := item.get("late_receipt"):
                 cid = late["command_id"]
                 if not self._first_batch or cid in self._rows:
@@ -363,6 +441,8 @@ class DecisionIndex:
                     frame["config_version"],
                     touch,
                     not frame["held"] and bool(frame.get("idle_wait")),
+                    wake.get("purpose"),
+                    wake.get("management") == "MANUAL",
                 )
             self._deferred = _deferred_wake(batch, item)
             self._batch, self._chain = batch, chain
@@ -409,9 +489,10 @@ class DecisionIndex:
             self._put(replace(row, success=False, result=f"{row.result}调仓未完成，{reason}。"))
         self._adjustments = dict.fromkeys(self._adjustments, through + 1)
 
-    def _finish(self, db, batch, result):
+    def _finish(self, db, batch, result, planning=None):
         check(self._pending, "MISSING_DASHBOARD_REQUEST")
-        cid, at, trigger, held, model, version, touch, idle = self._pending
+        cid, at, trigger, held, model, version, touch, idle, purpose, manual = self._pending
+        stage = {"PLAN": "PLAN", "SUPPLEMENT": "PLAN", "HOLD": "HOLD", "CLOSE": "CLOSE"}.get(purpose)
         self._pending = None
         check(
             result["command_id"] == cid == "d-" + result["snapshot_id"]
@@ -430,13 +511,34 @@ class DecisionIndex:
         success = action != "ERROR" and result["outcome"] in ("APPROVED", "ACCEPTED")
         code = result.get("reason")
         fail = _REASON.get(code, "指令未通过校验")
+        issue = (planning or {}).get("issue") or {}
+        if code and code == issue.get("reason"):
+            fail = _planning_issue(issue) or fail
         reason = _text(result.get("notes", {}).get("why")) or ("未记录判断依据" if success else fail)
-        if stale := _stale_execution(result):
+        if neutral := _neutral_result(result):
             # The model may have requested a trade, but there is no submitted
             # order to link to a position. Keep billing and the verified intent.
-            action, success = "WAIT", None
+            action, reason, detail = neutral
+            success = None
+        else:
+            detail = _RESULTS[action] if success else fail
+        approach = None
+        if action == "WAIT" and success and stage:
+            if result.get("notes", {}).get("planning_status") == "SUPPLEMENT":
+                if issue or not planning:
+                    action, reason = "REVISE", _planning_issue(issue) or "计划需要补充或调整"
+                    detail = "本轮允许补充一次，尚未授权交易。"
+                else:
+                    draft = planning.get("proposal", {})
+                    action, reason = "PREVIEW", _text(draft.get("why")) or "已完成计划试算"
+                    detail = "仅核算成本与风险，尚未授权交易。"
+                    approach = _method(draft)
+            elif stage == "CLOSE" and manual:
+                action, detail = "ACK", "已反馈平仓结果，本次未申请开仓。"
+            elif stage == "CLOSE":
+                detail = "已反馈上一回合结果，暂不开启新仓。"
         plan = side = leverage = condition = None
-        if action not in ("WAIT", "ERROR"):
+        if action not in _PASSIVE:
             if version != self._config:
                 for number, raw in db.execute(
                     """SELECT c.version,i.payload FROM config_versions c JOIN inputs i USING(event_id)
@@ -451,10 +553,15 @@ class DecisionIndex:
                         self._plan = "seed", "LONG" if qty > 0 else "SHORT", self._legacy_leverage
                 check(version == self._config and self._legacy_leverage, "MISSING_DASHBOARD_CONFIG")
             if action == "OPEN":
-                plan, side, leverage, condition = _entry(db, batch, cid, self._legacy_leverage)
+                plan, side, leverage, condition, alias, approach = _entry(db, batch, cid, self._legacy_leverage)
                 if success:
                     check(plan, "MISSING_OPEN_COMMAND")
                     self._plan = plan, side, leverage
+                    self._approach = approach
+                    if alias:
+                        # A retry can reuse the plan id. Only this accepted authorization
+                        # owns its proposal's fills, never the preceding trial call.
+                        self._proposals[alias] = cid if alias not in self._proposals else None
                 else:
                     plan = None
             elif held or action in ("CANCEL", "MANAGE"):
@@ -462,7 +569,7 @@ class DecisionIndex:
                 # can be cancelled before even its first fill. A flat WAIT,
                 # however, must never inherit the previous round's direction.
                 plan, side, leverage = self._plan
-        detail = _RESULTS[action] if success else stale or fail
+                approach = self._approach
         if issue := _reply_error(result):
             reason, detail = issue
         if success and condition:
@@ -486,6 +593,9 @@ class DecisionIndex:
             side,
             leverage,
             None if code == "INTERRUPTED" else result.get("delay_ms"),
+            stage=stage,
+            approach=approach,
+            conditional=bool(condition and success),
         )
         self._bill(row, result)
 
@@ -531,7 +641,7 @@ class DecisionIndex:
         if isinstance(old, _Row):
             row = replace(old, at=at, success=complete, reason=reason, result=result)
         else:
-            row = _Row(rid, at, "周期复盘", "REVIEW", complete, reason, result)
+            row = _Row(rid, at, "周期复盘", "REVIEW", complete, reason, result, stage="REVIEW")
             self._wanted[rid] = None
             self._lookup.add(rid)
         if note:

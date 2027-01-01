@@ -44,13 +44,22 @@ def _envelope(row, text, data):
 
 def expand(payload):
     """Return the exact chain input. Reject damaged streams and stale index keys."""
+    return expand_record(payload)[0]
+
+
+def expand_record(payload):
+    """Return the original text and any JSON already parsed to verify an archive.
+
+    Leave plain text unparsed so callers can check the chain and skip records
+    before a history boundary without decoding those frames.
+    """
     check(isinstance(payload, str), _ERROR)
     if '"_fly_log"' not in payload:
-        return payload
+        return payload, None
     try:
         item = json.loads(payload)
         if "_fly_log" not in item:
-            return payload
+            return payload, item
         data = item["_fly_log"]["body"]
         check(len(data) <= 2 * _MAX_BYTES, _ERROR)
         compressed = b64decode(data, validate=True)
@@ -62,7 +71,7 @@ def expand(payload):
         row = json.loads(text)
         check(isinstance(row, dict) and "_fly_log" not in row, _ERROR)
         check(_envelope(row, text, data) == payload, _ERROR)
-        return text
+        return text, row
     except (KeyError, TypeError, ValueError, RecursionError, zlib.error) as exc:
         raise ValueError(_ERROR) from exc
 

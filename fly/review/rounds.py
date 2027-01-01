@@ -4,6 +4,7 @@ from collections import defaultdict
 from decimal import localcontext
 
 from fly.decision.wire import ENTRY_REFERENCES, valid_entry_reference
+from fly.ledger import round_prices
 from fly.precision import CONTEXT, ZERO
 from fly.state import State
 from .opportunities import INTRADAY_LINES
@@ -103,6 +104,32 @@ def _additions(item, orders, seeded, decisions):
     return dict(add_count=len(intents), add_decisions=commands, adverse_adds=item["adverse_adds"])
 
 
+def ledger_summary(rounds):
+    """Account facts for every closed round, separate from any comparison sample."""
+    closed = [r for r in rounds if not r["seeded"] and r["closed_ms"] is not None]
+    examples = []
+    for row in closed[-6:]:
+        fact = {k: row[k] for k in (
+            "side", "opened_ms", "closed_ms", "exit_reason", "net_usd", "fees_usd",
+            "funding_usd", "uncertain", "add_count", "reduce_count",
+        )}
+        fact.update(row.get("prices", {}))
+        if row["uncertain"]:
+            entry = row.get("entry_context", {})
+            fact.update({k: entry[k] for k in ("initial_stop", "horizon_min", "basis_tf") if k in entry})
+            for key in ("entry_why", "invalid_if"):
+                if row.get(key):
+                    fact[key] = row[key][:100]
+        examples.append(fact)
+    with localcontext(CONTEXT):
+        return dict(
+            closed=len(closed), omitted=len(closed) - len(examples), examples=examples,
+            net_usd=sum((r["net_usd"] for r in closed), ZERO),
+            fees_usd=sum((r["fees_usd"] for r in closed), ZERO),
+            funding_usd=sum((r["funding_usd"] for r in closed), ZERO),
+        )
+
+
 def summarize_rounds(state: State, results, *, start_ms, end_ms, excursions) -> list[dict]:
     """Select closes in [start_ms, end_ms) and open inventory at the cut.
 
@@ -122,7 +149,7 @@ def summarize_rounds(state: State, results, *, start_ms, end_ms, excursions) -> 
         return []
 
     openings = {
-        r["command_id"]: r
+        r.get("entry_command_id", r["command_id"]): r
         for r in results
         if r["at_ms"] < end_ms and r["action"] == "OPEN" and r["outcome"] == "APPROVED"
     }
@@ -178,6 +205,7 @@ def summarize_rounds(state: State, results, *, start_ms, end_ms, excursions) -> 
                     cross_window=start < start_ms,
                     held_ms=(end_ms if stop is None else stop) - start,
                     net_usd=net,
+                    **({"prices": round_prices(trades)} if stop is not None and not seeded else {}),
                     fees_usd=fees,
                     funding_usd=paid,
                     mfe_usd=obs.get("mfe_usd") if sampled else None,

@@ -13,19 +13,21 @@ from fly.market.model import canonical, digest
 from fly.market.paper import _observe, _Round
 from fly.model import check, integer
 from fly.precision import CONTEXT, ZERO
+from . import waves
 from .counterfactual import ExitProbe, funding_complete
 from .evidence import activity_summary, adoption, comparison_issue, holding_cases, pair_summary
 from .exit_horizons import ExitHorizons
 from .opportunities import OpportunityProbe
+from .proposals import PlanProbe, supplement
 from .ranges import summarize_ranges
-from .rounds import summarize_rounds
+from .rounds import ledger_summary, summarize_rounds
 
 HOUR = 3_600_000
 DAY = 24 * HOUR
 BEIJING = 8 * HOUR
 _ORDER_LIMITS = frozenset(
     "ADVERSE_LIMIT ADVERSE_PACE ADD_LIMIT ADD_NOT_ALLOWED ADD_PATH_CHANGED EXPOSURE_LIMIT FIRST_LIMIT "
-    "INCREASE_BLOCKED MARGIN_SHORTFALL PROFIT_DILUTION PROFIT_FLOOR PROFIT_REQUIRED "
+    "INCREASE_BLOCKED PLAN_INVALID PLAN_UNKNOWN MARGIN_SHORTFALL PROFIT_DILUTION PROFIT_FLOOR PROFIT_REQUIRED "
     "PROFIT_UNKNOWN REDUCE_LIMIT RISK_BUDGET RISK_CAP STOP_CONFLICT STOP_MARGIN".split()
 )
 
@@ -152,6 +154,10 @@ def _trace(log, batch, now, frames, results, state, start):
             issued_ms=now,
             model=log["model"],
         )
+        if frame.get("proposal_id"):
+            dispatched["proposal_id"] = frame["proposal_id"]
+        if visible := waves.visible(frame):
+            dispatched["wave_view"] = visible
         if (now >= start and not frame["held"] and "OPEN" in dispatched["actions"]
                 and "watch" in log.get("wake", {}).get("reasons", ())):
             dispatched["entry_watch"] = {}
@@ -206,11 +212,28 @@ def _trace(log, batch, now, frames, results, state, start):
         opening = row["action"] == "OPEN" and row["outcome"] == "APPROVED"
         if now >= start or opening:
             result = dict(frame | row, at_ms=now, batch=batch)
+            trial = log.get("planning") if frame.get("proposal_id") else None
+            if trial:
+                check(trial["id"] == frame["proposal_id"], "REVIEW_PROPOSAL_MISMATCH")
+                result["planning_attempt"] = trial["attempt"]
+                if trial.get("issue"):
+                    code = trial["issue"]["reason"]
+                    if (isinstance(code, str) and code.isascii() and code.isupper()
+                            and code.replace("_", "").isalnum() and len(code) <= 64):
+                        result["planning_issue"] = code
+            if (view := result.pop("wave_view", None)) and not supplement(result):
+                result["wave"] = waves.decision(view, result, trial)
+            if frame.get("holding") and (notes := row.get("notes")) and notes.get("continuation"):
+                result["continuation"] = notes["continuation"]
             if opening and state.plan and state.config.strategy:
                 # A cut may replay the approval from an already filled plan.
                 # Its start equity and risk settings stay fixed until settlement
                 # (only venue tiers can change). Never use the later cash balance.
                 order = state.orders.get(cid)
+                if not order and frame.get("proposal_id"):
+                    order = state.orders.get("p1." + frame["proposal_id"])
+                    if order:
+                        result["entry_command_id"] = order.command_id
                 if (order and order.opening and order.plan_id == state.plan.plan_id
                         and order.config_version == frame["config_version"]):
                     cfg = state.config
@@ -238,7 +261,7 @@ def _decisions(rows, current_hash):
             previous = None
             continue
         segment["accepted"] += 1
-        if row["action"] != "WAIT":
+        if row["action"] != "WAIT" or supplement(row):
             previous = None
             continue
         held = row["held"]
@@ -318,11 +341,13 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
     probe = ExitProbe(start_ms=start)
     horizons = ExitHorizons(start)
     opportunities = OpportunityProbe(start, end)
+    plans = PlanProbe(start)
     rested = set()
     order_limits = Counter()
     aborted_plans = {}
     tp_failures, expiry_failures = defaultdict(Counter), {}
     watch_wakes = 0
+    program_events = Counter()
     before = state = None
     first = through = None
     offset = 0
@@ -377,6 +402,8 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
                 before = state
                 continue
             opportunities.observe(state, group, dispatched)
+            program_events.update(item["code"] for item in log.get("checks", ()))
+            plans.observe(old, state, records)
             if "strategy_changed" not in log:
                 horizons.observe(log, now)
             rested.update(r["order_id"] for r in records if r["kind"] == "RESTING")
@@ -457,27 +484,30 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
         closed = [
             r for r in state.rounds if start <= r["closed_ms"] < end and r["plan_id"] != state.seed_plan
         ]
+        missing = set()
         if closed:
             known = {r["settlement_ms"] for r in state.funding}
             opening_role = {}
             for f in state.fills:
                 opening_role.setdefault(f["plan_id"], f["role"])
-            missing = sum(
-                not funding_complete(
+            missing = {
+                r["plan_id"] for r in closed if not funding_complete(
                     r["opened_ms"], r["closed_ms"], opening_role.get(r["plan_id"]), known
                 )
-                for r in closed
-            )
+            }
             if missing:
-                stats["missing_funding_rounds"] = missing
+                stats["missing_funding_rounds"] = len(missing)
         # Distinguish decisions, orders, fill fragments and completed rounds.
         # Include fills from earlier authorizations but never from a later cut.
         window_fills = [f for f in state.fills if start <= f["time_ms"] < end]
         opened = {r["command_id"] for r in rows
                   if r["action"] == "OPEN" and r["outcome"] in ("APPROVED", "ACCEPTED")}
-        filled = {state.orders[f["order_id"]].decision_id for f in window_fills}
+        filled = {o.decision_id for f in window_fills
+                  if (o := state.orders[f["order_id"]]).opening or o.action == "OPEN"}
+        filled.update(r["command_id"] for r in rows if r["action"] == "OPEN" and r.get("proposal_id") in filled)
         open_rejected = sum(r["action"] == "OPEN" and r["outcome"] == "REJECTED" for r in rows)
         stats["activity"] = dict(
+            orders=sum(o.created_ms >= start for o in state.orders.values()),
             open_approved=len(opened), open_filled=len(opened & filled), open_rejected=open_rejected,
             fills=len(window_fills), filled_orders=len({f["order_id"] for f in window_fills}),
             volume_btc=sum((f["qty"] for f in window_fills), ZERO),
@@ -486,6 +516,11 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
             excluded_closed=sum(r["uncertain"] and not r["seeded"] and r["closed_ms"] is not None
                                 for r in rounds),
         )
+        plan_cases = plans.finish(state, rows, rounds, stats, missing_funding=missing)
+        if program_events:
+            stats.setdefault("planning", {})["program_events"] = dict(program_events)
+        if closed:
+            stats["ledger"] = ledger_summary(rounds)
         stats.update(
             partial=first > start or bool(interruptions),
             interruptions=interruptions,
@@ -524,6 +559,7 @@ def window(store, *, hours=12, end_ms=None, preview=False, start_ms=None):
                     **({"activity_summary": activity_summary(stats, evidence["summary"])}
                        if trader in STRATEGIES else {}),
                     entry_cases=evidence["cases"],
+                    **({"plan_cases": plan_cases} if plan_cases else {}),
                     **({"candidate_history": chains} if (chains := _candidate_history(rows)) else {}),
                     rounds=rounds,
                     waits=waits,

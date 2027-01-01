@@ -65,6 +65,12 @@ class Plan:
     leverage: int | None = None
     # Only while Mark is missing. A bounded run of independent HL quotes.
     mark_gap_evidence: dict | None = None
+    # Independent of order progress. Only an accepted new increase can
+    # reauthorize an unknown round. An invalid round is exit-only for life.
+    validity: str = "valid"
+    validity_command_id: str | None = None
+    # Only an admitted proposal.1 owns future, explicitly scoped orders.
+    mandate: dict | None = None
 
     def margin_leverage(self, config):
         return config.leverage if self.leverage is None else Decimal(self.leverage)

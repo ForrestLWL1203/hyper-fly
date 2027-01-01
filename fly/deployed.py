@@ -57,6 +57,7 @@ def _ledger(root):
                 "INCOMPLETE_FLATTEN",
             )
         runtime = store.decision_checkpoint()["runtime"]
+        check(not runtime.get("plan_clock", {}).get("baseline"), "OFFLINE_BASELINE_ONLY")
         return state.config.strategy, state.mode, runtime.get("rejected_credential")
 
 

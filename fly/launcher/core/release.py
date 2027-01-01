@@ -139,7 +139,10 @@ def _policy(ex, cfg, unit, rel):
     """
     if not rel:
         return 0
-    probe = "from fly import model; print(getattr(model, 'CURRENT_POSITION_POLICY', 0))"
+    probe = (
+        "from fly import model; "
+        "print(getattr(model, 'LEDGER_REVISION', getattr(model, 'CURRENT_POSITION_POLICY', 0)))"
+    )
     result = check(
         ex,
         f"cd {cfg.app_dir}/{unit}/{rel} && .venv/bin/python -EsSB -c {_q(probe)}",
@@ -253,7 +256,7 @@ def stage(ex, cfg, unit, emit, *, source=None):
         )
     else:
         probe = (
-            "import fly.deployed,websockets; from fly.decision.context import Texts; "
+            "import fly.deployed,fly.runtime.mode,websockets; from fly.decision.context import Texts; "
             "from fly.strategies import STRATEGIES; [Texts.read(trader=s) for s in STRATEGIES]"
         )
     check(

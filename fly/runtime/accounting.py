@@ -8,6 +8,52 @@ from fly.models.budget import _MONEY, _add, _finish, _stats, _usage
 from fly.models.catalog import KEYS
 
 
+def usage_window(costs, *, session, trader, start_ms, end_ms):
+    """Count each dispatch once by its primary purpose, independent of the decision log.
+
+    A merged notification's other roles are descriptive only. Unknown receipts
+    consume a conservative budget amount, never counted as measured spending.
+    No matching tags means no evidence, not a zero-cost session.
+    """
+    if costs is None:
+        return None
+    dimensions = ("trader", "purpose", "attempt", "provider", "model", "thinking", "currency")
+    counts = ("requests", "billed", "in_flight", "denied", "not_sent", "unknown",
+              "input_tokens", "output_tokens", "failed", "retries")
+    charges = ("usage_cost", "unknown_cost", "reserved")
+    groups, currencies = {}, {}
+    with localcontext(_MONEY):
+        for row in costs.attributed_calls(session=session, trader=trader, start_ms=start_ms, end_ms=end_ms):
+            key = tuple(row[name] for name in dimensions)
+            if key not in groups:
+                groups[key] = dict(_stats(), failed=0, retries=0, roles={})
+            group = groups[key]
+            _add(group, row)
+            if row["reason"] is not None or row["status"] == "NOT_SENT":
+                continue
+            group["failed"] += row["cost"] is not None and row["status"] != "CANDIDATE"
+            group["retries"] += row["attempt"] > 1
+            for role in row["roles"]:
+                group["roles"][role] = group["roles"].get(role, 0) + 1
+        if not groups:
+            return None
+        breakdown = []
+        for key, stats in sorted(groups.items()):
+            _finish(stats)
+            stats["billed"] = stats["requests"] - stats["in_flight"]
+            group = dict(zip(dimensions, key))
+            group.update({name: stats[name] for name in (*counts, *charges, "roles")})
+            breakdown.append(group)
+            by_currency = currencies.setdefault(group["currency"], dict.fromkeys(charges, Decimal(0)))
+            for name in charges:
+                by_currency[name] += Decimal(group[name])
+        return dict(
+            {name: sum(row[name] for row in breakdown) for name in counts},
+            groups=breakdown,
+            currencies={unit: {k: _amount(v) for k, v in sums.items()} for unit, sums in currencies.items()},
+        )
+
+
 def billing_fields(receipt):
     """Only export billing metadata. The paper loop owns the decision and its timing."""
     if receipt is None:

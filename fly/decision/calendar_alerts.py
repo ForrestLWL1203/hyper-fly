@@ -68,10 +68,10 @@ def _advice(phase):
     if phase == "ENDED":
         return "解除不代表盘口稳定。重新评估趋势与净收益空间，盘口用于执行和风控，其他风控仍生效"
     if phase == "IMMINENT":
-        return "临近事件，持仓评估减仓、提前退出及撤增险挂单。空仓可等待。WAIT不撤单"
+        return "临近事件，持仓评估减仓、提前退出及撤增险挂单。空仓可等待。计划有效时WAIT不撤单"
     if phase == "OBSERVING":
-        return "警惕跳价和反抽，仍可止盈止损。空仓不急于抢反转。WAIT不撤单"
-    return "持仓评估跨事件风险及未成委托，空仓谨慎追价。WAIT不撤单"
+        return "警惕跳价和反抽，仍可止盈止损。空仓不急于抢反转。计划有效时WAIT不撤单"
+    return "持仓评估跨事件风险及未成委托，空仓谨慎追价。计划有效时WAIT不撤单"
 
 
 class CalendarAlerts:

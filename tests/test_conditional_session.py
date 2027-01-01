@@ -147,8 +147,9 @@ class ConditionalLiveTests(_EntrySession):
         self.assertTrue(self.worker.requests[-1]["held"])
         self.finish(300132)
 
-    def test_no_approval_loop_on_timer_and_expiry_releases_the_deferred_timer(self):
+    def test_authorization_expires_on_time_without_immediate_reapproval(self):
         oid = self.arm(trigger=dict(zone=["48040", "48060"], ttl_ms=181000), next_min=3)
+        self.assertEqual(self.actor.log["result"]["notes"]["requested_minutes"], 3)
         for at in range(3000, 180001, 3000):
             self.advance(at + 1, *tick(at, 48000))
         self.advance(180011)
@@ -156,9 +157,15 @@ class ConditionalLiveTests(_EntrySession):
         self.advance(181011, *tick(181010, 48040))
         self.assert_flat()
         self.assertEqual(self.actor.state.orders[oid].reason, "TRIGGER_EXPIRED")
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 900010)
+        for at in range(183000, 900001, 3000):
+            self.advance(at + 1, *tick(at, 48040))
+        self.assert_flat()
+        self.advance(900011)
         self.assertEqual(len(self.worker.requests), 2)
         self.assertEqual(self.actor.log["wake"]["reasons"], ["SCHEDULED"])
-        self.finish(181012)
+        self.finish(900012)
 
     def test_saved_limits_leave_authorized_trigger_and_stop_on_the_original_profile(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "account"

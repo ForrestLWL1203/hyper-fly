@@ -86,7 +86,15 @@ def _encode(value):
             del data["exit_book_after_ms"]
         if cls is Plan and value.mark_gap_evidence is None:
             del data["mark_gap_evidence"]
+        if cls is Plan and value.validity == "valid":
+            del data["validity"]  # Keep pre-guard checkpoint digests unchanged.
+        if cls is Plan and value.validity_command_id is None:
+            del data["validity_command_id"]
         if cls is Plan:
+            # Policy 11 also exists without proposal authorization. Never
+            # change a historical digest or infer authority from a version.
+            if value.mandate is None:
+                del data["mandate"]
             for field in ("adjustment", "ladder", "restored", "trim", "position_policy"):
                 if not getattr(value, field):
                     del data[field]
@@ -141,7 +149,8 @@ def _decode(value):
         if cls is Plan:
             data = {"ladder": None, "adjustment": None, "restored": ["decimal", "0"],
                     "trim": None, "position_policy": 0, "increase_cut_ms": None,
-                    "exit_book_after_ms": None, "mark_gap_evidence": None, **data}
+                    "exit_book_after_ms": None, "mark_gap_evidence": None,
+                    "validity": "valid", "validity_command_id": None, "mandate": None, **data}
         names = {f.name for f in fields(cls)}
         extensions = _EXTENSIONS.get(Config if cls is JournalConfig else cls, set())
         if set(data) == names or set(data) == names - extensions:
@@ -527,6 +536,14 @@ class Store:
             check(version in (_VERSION, 2) and tables == expected, "UNKNOWN_SCHEMA")
             if not self.readonly:
                 configure_connection(self.db)
+        if self.compact and not self.readonly:
+            # Install on writer open, including existing ledgers. A dashboard
+            # can then reconcile delayed adjustments in batch order without
+            # walking the intervening stream of unrelated market events.
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS plan_receipts ON events(batch,ordinal) "
+                "WHERE kind IN ('PLAN_APPLIED','PLAN_ABORTED')"
+            )
 
     def close(self):
         if self.db is not None:
@@ -945,13 +962,14 @@ class Store:
         return None
 
     def decision_log(self, *, after_batch=0):
-        from .runtime.log_archive import expand
+        from .runtime.log_archive import expand_record
 
         check(self.session_mode, "NOT_DECISION_SESSION")
         for batch, payload in self.db.execute(
             "SELECT batch,payload FROM decision_log WHERE batch>? ORDER BY batch", (after_batch,)
         ):
-            yield batch, json.loads(expand(payload))
+            text, item = expand_record(payload)
+            yield batch, item if item is not None else json.loads(text)
 
     def _persist(self, events, state, records, packed=None):
         if packed is None:

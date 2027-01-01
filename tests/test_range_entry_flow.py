@@ -12,7 +12,7 @@ from fly.strategies import payload
 from fly.wake import WakeScheduler
 from tests.market.test_paper import T, book, mark, stream, trade
 from tests.test_decision_checkpoint import restart
-from tests.test_decision_order_plan import PLAN
+from tests.test_decision_order_plan import PLAN, maker
 from tests.test_runtime_session import Controlled
 
 
@@ -33,6 +33,178 @@ class RangeEntryFlowTests(TestCase):
     def pulse(self, *times):
         for at in times:
             self.actor.pulse(T + at)
+
+    def held_target(self, *, watch=True):
+        self.feed(mark(0), book(0))
+        self.pulse(1)
+        self.worker.answer("OPEN", plan=dict(PLAN, take_profit=dict(limit_px="49000")))
+        self.pulse(10, 111, 211)
+        self.assertEqual(len(self.worker.requests), 2)
+        if watch:
+            self.worker.answer("WAIT", held=True, next_min=10,
+                               watch=[dict(metric="mark", operator=">=", value="48985")])
+        else:
+            self.worker.answer("WAIT", held=True, next_min=3)
+        self.pulse(220, 221)
+        if watch:
+            self.assertEqual(self.actor.log["result"]["notes"]["watch_skipped"], {"take_profit": 1})
+            self.assertFalse(self.actor.watch.conditions)
+            self.assertIn("定时复核时决定是否调整止盈", self.worker.requests[-1]["messages"][-1]["content"])
+        for at in range(3_000, 180_001, 3_000):
+            self.feed(book(at), mark(at))
+        self.pulse(180221)
+
+    def test_only_target_fill_calls_model_and_memory_survives_a_wait(self):
+        self.held_target()
+        self.feed(mark(181000, "48985"), book(181000, "48984", "48986"))
+        self.pulse(181001)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 600220)
+        self.actor.scheduler = restart(self.actor.scheduler)
+        buy = trade(184000, "tp", "2", "49001")
+        buy[2]["side"] = "BUY"
+        self.feed(book(183999, "48999", "49001"), mark(184000, "49000"), buy)
+        self.pulse(184001)
+        self.assertFalse(self.db.state.account.qty)
+        self.assertEqual(self.actor.log["deferred"]["reasons"], ["ALO_FILLED"])
+        self.feed(book(184002, "48999", "49001"))
+        self.pulse(184003)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertFalse(self.worker.cancelled)
+        self.assertNotIn("watch", self.actor.log["wake"]["reasons"])
+        self.worker.answer("WAIT", next_min=30)
+        self.pulse(184010, 184011)
+        for at in range(187000, 1984001, 3000):
+            self.feed(mark(at, "49000"), book(at, "48999", "49001"))
+        self.pulse(1984011)
+        self.assertEqual(len(self.worker.requests), 4)
+        for request in self.worker.requests[-2:]:
+            line = request["messages"][-1]["content"]
+            self.assertIn("上轮多仓止盈", line)
+            self.assertIn("48001→49000", line)
+            self.assertIn("全程手续费", line)
+            self.assertIn("账本净", line)
+        self.assertTrue(self.db.verify())
+
+    def test_unfilled_target_approach_and_retreat_wait_for_scheduled_review(self):
+        self.held_target()
+        self.feed(mark(181000, "48985"), book(181000, "48999", "49001"))
+        self.pulse(181001)
+        scheduler = restart(self.actor.scheduler)
+        urgent = scheduler.observe(self.db.state, [], external=[dict(reason="CALENDAR")])
+        self.assertEqual(urgent["reasons"], ["CALENDAR"])
+        self.actor.scheduler = restart(self.actor.scheduler)
+        # Two distinct retreating books used to trigger ALO_NEAR_MISS.
+        self.feed(book(181100, "48940", "48942"), book(181200, "48939", "48941"))
+        for at in range(184000, 600001, 3000):
+            self.feed(mark(at, "48986"), book(at, "48984", "48986"))
+        self.pulse(600219)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 600220)
+        self.assertEqual(self.db.state.live()[0].status, "RESTING")
+        self.pulse(600221)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["SCHEDULED"])
+        self.assertTrue(self.db.verify())
+
+    def test_final_target_waits_for_remaining_add_cancel_receipt_across_restart(self):
+        self.feed(mark(0), book(0))
+        self.pulse(1)
+        self.worker.answer("OPEN", plan=dict(PLAN, take_profit=dict(limit_px="49000")))
+        self.pulse(10, 111, 211)
+        self.worker.answer("ADD", held=True, **maker(47800))
+        self.pulse(220, 321)
+        self.assertEqual(len(self.db.state.live()), 2)
+        buy = trade(400, "tp", "2", "49001")
+        buy[2]["side"] = "BUY"
+        self.feed(book(399, "48999", "49001"), mark(400, "49000"), buy, book(401, "48999", "49001"))
+        self.pulse(401, 402)
+        self.assertFalse(self.db.state.account.qty)
+        self.assertEqual(self.db.state.live()[0].status, "CANCEL_PENDING")
+        self.assertEqual(len(self.worker.requests), 2)
+        self.actor.scheduler = restart(self.actor.scheduler)
+        self.pulse(431, 550)
+        self.assertFalse(self.db.state.plan or self.db.state.live())
+        self.assertEqual(len(self.worker.requests), 3)
+        self.assertFalse(self.worker.cancelled)
+        self.assertIn("上轮多仓止盈", self.worker.requests[-1]["messages"][-1]["content"])
+        self.assertIn("OPEN", self.worker.requests[-1]["actions"])
+        self.assertTrue(self.db.verify())
+
+    def test_second_unchanged_scheduled_hold_uses_longer_timer(self):
+        self.held_target(watch=False)
+        self.assertEqual(len(self.worker.requests), 3)
+        self.worker.answer("WAIT", held=True, next_min=3)
+        self.pulse(180230, 180231)
+        self.assertEqual(self.actor.log["result"]["next_min"], 10)
+        self.assertEqual(self.actor.log["result"]["notes"]["requested_minutes"], 3)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 780230)
+        self.assertEqual(self.db.state.plan.stop, 47500)
+        self.assertTrue(self.db.verify())
+
+    def test_target_filter_keeps_independent_conditions_and_ignores_inactive_targets(self):
+        self.held_target()
+        state = replace(self.db.state, now=T + 181000)
+        target, = state.live()
+        hit = dict(watch_id="near", reason="watch", venue="hl", metric="mark",
+                   operator=">=", observed="48985", threshold="48985", recv_ms=state.now)
+        for updates, order in (
+            ({"operator": "<="}, target),
+            ({"metric": "spread_bps"}, target),
+            ({"threshold": "48900"}, target),
+            ({}, replace(target, reason="QUEUE_PAUSED")),
+            ({}, replace(target, status="CANCEL_PENDING")),
+            ({}, replace(target, origin="AI", limit_px=D("47999"))),
+        ):
+            scheduler = restart(self.actor.scheduler)
+            current = replace(state, orders={**state.orders, order.order_id: order})
+            result = scheduler.observe(current, [], conditions=[dict(hit, **updates)])
+            self.assertEqual(result["reasons"], ["watch"])
+
+    def test_target_hits_filtered_on_restart_price_overshoot_and_mixed_watches(self):
+        self.held_target()
+        state = replace(self.db.state, now=T + 181000)
+        target, = state.live()
+        hit = dict(watch_id="near", reason="watch", venue="hl", metric="mark",
+                   operator=">=", observed="49100", threshold="48985", recv_ms=state.now)
+        checkpoint = self.actor.scheduler.to_dict()
+        checkpoint["conditions"] = [["decision", hit]]
+        old = WakeScheduler.from_dict(dict(checkpoint, target_due=state.now + 15000))
+        self.assertFalse(old.to_dict()["conditions"])
+        self.assertEqual(old.next_due_ms, T + 600220)
+        for order in (target, replace(target, origin="TP_LADDER", qty=D("0.005")),
+                      replace(target, origin="REPLACE"), replace(target, origin="AI"),
+                      replace(target, status="PARTIAL", filled=D("0.002"))):
+            scheduler = WakeScheduler.from_dict(checkpoint)
+            current = replace(state, orders={**state.orders, order.order_id: order})
+            self.assertIsNone(scheduler.observe(current, []))
+            self.assertEqual(scheduler.next_due_ms, T + 600220)
+            self.assertFalse(scheduler.to_dict()["conditions"])
+        independent = dict(hit, watch_id="other", metric="spread_bps", threshold="2")
+        result = restart(self.actor.scheduler).observe(state, [], conditions=[hit, independent])
+        self.assertEqual(result["observations"], [independent])
+
+    def test_short_target_ignores_falling_prices_but_keeps_adverse_wake(self):
+        self.held_target()
+        state = self.db.state
+        order, = state.live()
+        short = replace(order, limit_px=D("47000"), side=1)
+        state = replace(state, now=T + 181000, account=replace(state.account, qty=-state.account.qty),
+                        plan=replace(state.plan, side=-1), orders={order.order_id: short})
+        hit = dict(watch_id="near", reason="watch", venue="hl", metric="mid",
+                   operator="<=", observed="47010", threshold="47010", recv_ms=state.now)
+        scheduler = restart(self.actor.scheduler)
+        self.assertIsNone(scheduler.observe(state, [], conditions=[hit]))
+        self.assertEqual(scheduler.next_due_ms, T + 600220)
+        adverse = dict(hit, operator=">=", threshold="48100", observed="48101")
+        self.assertEqual(scheduler.observe(state, [], conditions=[adverse])["observations"], [adverse])
+
+    def test_unknown_or_invalid_plan_never_extends_the_management_timer(self):
+        self.held_target(watch=False)
+        self.worker.answer("WAIT", held=True, next_min=3, plan_state="unknown")
+        self.pulse(180230, 180231)
+        self.assertEqual(self.actor.log["result"]["next_min"], 3)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 360230)
 
     def ioc(self):
         self.feed(mark(0), book(0))

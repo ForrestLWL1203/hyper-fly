@@ -87,7 +87,7 @@ def _last_attempt(db, session):
 
 
 def last_attempt(out, session):
-    """Recover both the consumed evidence cut and the actual billing cooldown after a crash."""
+    """Recover the duplicate-send fence and billing cooldown, independent of review success."""
     path = _path(out)
     if not path.is_file():
         return (0, 0)
@@ -111,7 +111,9 @@ def hybrid_preview(out, cadence=None):
                 saved = read_preferences(root).review
             review = saved or read_options(out, cp["recorder"]["session"]).review
             cadence = review.cadence()
-        last, claimed = last_attempt(out, cp["recorder"]["session"])
+        session = cp["recorder"]["session"]
+        attempt, claimed = last_attempt(out, session)
+        last = (latest(out, session) or {}).get("end_ms", 0)
         applied = cp.get("runtime", {}).get("review", {}).get("processed_end_ms", 0)
         skipped = cp.get("runtime", {}).get("observations", {}).get("skipped_ms", 0)
         origin = max(next(store.history())[0].recv_ms, last, applied, skipped)
@@ -119,6 +121,8 @@ def hybrid_preview(out, cadence=None):
         progress = cadence.progress(store.state, start=origin, claimed_ms=claimed)
         brief = window(store, hours=cadence.hours, start_ms=start, preview=True)
     brief["schedule"] = cadence.details("PREVIEW")
+    if start < attempt:
+        brief["schedule"]["unreviewed_end_ms"] = attempt
     if start > origin:
         brief["schedule"]["omitted_before_ms"] = start
         brief["stats"]["partial"] = True
@@ -140,7 +144,7 @@ def _last(out, session, *, before=None):
         return db.execute(query + " ORDER BY end_ms DESC LIMIT 1", params).fetchone()
 
 
-def prepare(out, *, hours=12, end_ms=None, preview=False, start_ms=None, schedule=None):
+def prepare(out, *, hours=12, end_ms=None, preview=False, start_ms=None, schedule=None, billing=None):
     with ReviewReader(Path(out) / "paper.sqlite") as store:
         brief = window(store, hours=hours, end_ms=end_ms, preview=preview, start_ms=start_ms)
     if schedule is not None:
@@ -148,6 +152,18 @@ def prepare(out, *, hours=12, end_ms=None, preview=False, start_ms=None, schedul
         brief["schedule"] = schedule
         if "omitted_before_ms" in schedule:
             brief["stats"]["partial"] = True
+    if billing:
+        # Pin the original budget, never attribute another trader's calls or
+        # infer a zero cost from an old, unlabelled receipt.
+        from fly.models.budget import Budget
+        from fly.runtime.accounting import usage_window
+
+        path, identity = billing
+        with Budget(path, expected_identity=identity, readonly=True) as costs:
+            usage = usage_window(costs, session=brief["session"], trader=brief.get("strategy") or "baseline",
+                                 start_ms=brief["start_ms"], end_ms=brief["end_ms"])
+        if usage:
+            brief["model_usage"] = usage
     return _prepare_brief(out, brief)
 
 
@@ -205,7 +221,8 @@ def _prepare_brief(out, brief):
         previous["version"] = prior["versions"][0] if len(prior["versions"]) == 1 else None
     stats = brief["stats"]
     skip = None
-    observations = stats["accepted"] or brief["rounds"] or stats.get("activity", {}).get("open_rejected")
+    observations = (stats["accepted"] or brief["rounds"] or stats.get("activity", {}).get("open_rejected")
+                    or brief.get("plan_cases"))
     if not brief["current_style"] or not observations:
         skip = "NO_OBSERVATIONS"
     elif (
@@ -235,7 +252,7 @@ def validate(prepared, raw):
     if "strategy" in brief:
         check(request["binding"].get("strategy") == brief["strategy"], "WRONG_REVIEW_STRATEGY")
     reply = parse_reply(raw, review_id=request["id"])
-    if brief.get("activity_summary") and reply["action"] != "KEEP":
+    if brief.get("activity_summary") and (reply["action"] != "KEEP" or "planning" in brief["stats"]):
         check(not insufficient_evidence(reply["evidence"], traded=brief["stats"]["activity"]["fills"]),
               "INVALID_REVIEW_NOTE")
     if reply["assessment"] != "UNVERIFIED":
@@ -248,7 +265,7 @@ def validate(prepared, raw):
 
 
 def claim(out, prepared, *, applied_end, now_ms=None, retired=None):
-    """Durably consume this window before HTTP. Never retry uncertain prior sends."""
+    """Fence this send before HTTP. Only a completed review consumes evidence."""
     brief, request = prepared["brief"], prepared["request"]
     check(request and not brief["preview"], "NO_REVIEW_AUTHORITY")
     session, end = brief["session"], brief["end_ms"]
@@ -271,7 +288,13 @@ def claim(out, prepared, *, applied_end, now_ms=None, retired=None):
             if latest[0] >= end:
                 return False
             if latest[0] > brief.get("start_ms", end):
-                return False
+                schedule = brief.get("schedule") or {}
+                # Only a strictly later hybrid window may carry failed evidence.
+                # Compare under the write lock against both durable cursors.
+                if (schedule.get("mode") != "hybrid"
+                        or schedule.get("unreviewed_end_ms") != latest[0]
+                        or (prev and prev[0] > brief["start_ms"])):
+                    return False
             if schedule := brief.get("schedule"):
                 if now < latest[1] + schedule["min_hours"] * HOUR:
                     return False

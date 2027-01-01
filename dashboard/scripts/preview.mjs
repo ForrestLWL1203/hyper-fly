@@ -35,29 +35,34 @@ function positionRow(p) {
 function positionDetail({detail}) {
   return {
     inventory:"demo", ...(detail.fills.length ? pick(detail, "realized fees funding") : {}),
-    orders: detail.orders.map(o => pick(o, "id action price qty filled at execution cancelable")),
-    fills: detail.fills.map(f => pick(f, "action at qty requested price role fee pnl decisionId cancelled")),
+    orders: detail.orders.map(o => pick(o, "id action price qty filled at execution cancelable cancelling submitting condition expires")),
+    fills: detail.fills.map(f => pick(f, "id action at qty requested price role fee pnl decisionId cancelled")),
   };
 }
 
 function decisionRow(d) {
   const action = d.action === "WAIT" && d.side ? "HOLD" : d.action;
-  const symbol = ["WAIT", "REVIEW", "ERROR"].includes(action) ? null : "BTC";
-  const row = {...pick(d, "id trigger side leverage tokens latency"), at:d.time, action, ...(symbol?{symbol}:{}), success:!isIssue(d)};
+  const symbol = ["WAIT", "SKIP", "REVIEW", "ERROR", "PREVIEW", "REVISE", "ACK"].includes(action) ? null : "BTC";
+  const success = action === "SKIP" ? null : !isIssue(d);
+  const row = {...pick(d, "id stage trigger method conditional side leverage tokens latency"), at:d.time, action, ...(symbol?{symbol}:{}), success};
   return row;
 }
 
 function decisionDetail(d, positions) {
   const row = decisionRow(d);
   const results = {
-    HOLD:"保持已有仓位，未提交新指令。", WAIT:"继续观察，未提交新指令。",
+    HOLD:"保持已有仓位，未提交新指令。",
+    WAIT:d.stage==="CLOSE"?"已反馈上一回合结果，暂不开启新仓。":"继续观察，未提交新指令。",
+    ACK:"已反馈平仓结果，本次未申请开仓。",
+    PREVIEW:"仅核算成本与风险，尚未授权交易。", REVISE:"本轮允许补充一次，尚未授权交易。",
     PROTECT:"已更新止损条件。", CANCEL:"已受理撤单指令。",
-    OPEN:"已受理开仓指令。", ADD:"已受理加仓指令。",
+    OPEN:d.conditional?d.detail:"已受理开仓指令。", ADD:"已受理加仓指令。",
     REDUCE:"已受理减仓指令。", CLOSE:"已受理平仓指令。",
     REVIEW:d.outcome + "交易准则。" + (d.after || ""),
   };
   return {
-    ...pick(row, "at trigger action symbol side leverage success tokens latency"), ...pick(d, "model inputTokens outputTokens reason"),
+    ...pick(row, "at stage trigger method conditional action symbol side leverage tokens latency"), success:row.success,
+    ...pick(d, "model inputTokens outputTokens reason basis horizonMin"),
     result: row.success ? results[row.action] : d.detail || d.outcome,
     ...(positions.some(p => p.id === d.planId) ? {positionId:d.planId} : {}),
   };
@@ -105,8 +110,10 @@ export function demoApi(data = createDemo()) {
       case "/demo-api/decisions": {
         const rows = data.decisions.slice(0, 100).filter(d => recent(d.time) && (!q.has("until") || d.time < Number(q.get("until"))));
         return page(rows, q, {
-          all:() => true, trades:d => !["WAIT","ERROR","REVIEW"].includes(d.action),
-          WAIT:d => d.action === "WAIT", REVIEW:d => d.action === "REVIEW", issues:isIssue,
+          all:() => true, trades:d => ["OPEN","CLOSE","REDUCE","ADD","PROTECT","CANCEL","MANAGE"].includes(d.action),
+          WAIT:d => ["WAIT","SKIP","ACK"].includes(d.action), REVIEW:d => d.action === "REVIEW", issues:isIssue,
+          PLAN:d => d.stage==="PLAN", HOLD:d => d.stage==="HOLD", CLOSE:d => d.stage==="CLOSE",
+          SKIP:d => d.action==="SKIP",
         }, 20, d => ({...decisionRow(d), summary:d.reason.length <= 24 ? d.reason : d.reason.slice(0,23) + "…"}));
       }
       case "/demo-api/decision": {

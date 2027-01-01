@@ -3,7 +3,7 @@ import test from "node:test";
 import {simulateManual} from "./fixtureActions.mjs";
 import {createDemo} from "../scripts/fixtures.mjs";
 import {demoPosition} from "../scripts/fixtures.mjs";
-import {fillProgress, positionStatus} from "../src/positionData.js";
+import {fillProgress, orderRows, orderStatus, positionStatus} from "../src/positionData.js";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
 
@@ -24,7 +24,7 @@ test("fill progress distinguishes tiny partials from zero or complete execution"
   }
 });
 
-test("one entry filled twice is one row, separate from active orders and the stop", () => {
+test("orders and aggregate executions share a single activity list, excluding the program stop", () => {
   const [p] = createDemo("aggressive", now).positions;
   const {detail, pending, progress, stop} = demoPosition(p);
   assert.equal(pending, 2);
@@ -32,6 +32,9 @@ test("one entry filled twice is one row, separate from active orders and the sto
   assert.equal(progress, undefined);
   assert.deepEqual(detail.orders.map(o => o.action), ["ADD", "TP"]);
   assert.deepEqual(detail.fills.map(f => f.action), ["REDUCE", "ADD", "OPEN"]);
+  const rows = orderRows(detail);
+  assert.deepEqual(rows.map(({order, fill}) => (order ?? fill).action), ["ADD", "TP", "REDUCE", "ADD", "OPEN"]);
+  assert.deepEqual(rows.map(({order, fill}) => orderStatus(order, fill)), ["挂单中", "挂单中", "已成交", "已成交", "已成交"]);
   const entry = detail.fills.at(-1);
   assert.equal(entry.qty, 0.04);
   assert.equal(entry.requested, entry.qty);
@@ -64,6 +67,22 @@ test("unfilled entry has zero exposure, cancelling its remainder preserves origi
   const [entry] = row.detail.fills;
   assert.equal(entry.cancelled, true);
   assert.equal(fillProgress(entry.qty, entry.requested).label, "40%");
+  assert.equal(orderStatus(null, entry), "余量已撤");
+});
+
+test("a live remainder joins only its own fills, even at identical prices and times", () => {
+  const order = {id:"a", at:12, price:"49000", qty:"0.10000", filled:"0.04000", cancelable:true};
+  const other = {...order, id:"b", filled:0, at:10};
+  const fill = {id:"a", at:15, qty:"0.04", requested:"0.1", price:"48999", fee:"0.50", decisionId:"d1"};
+  const completed = {...fill, id:"c", qty:"0.1"};
+  const rows = orderRows({orders:[other, order], fills:[completed, fill]});
+  assert.deepEqual(rows, [{order,fill}, {order:other}, {fill:completed}]);
+  assert.equal(orderStatus(rows[0].order, rows[0].fill), "部分成交");
+  assert.equal(orderStatus({...order, cancelling:true}, fill), "撤单中");
+  assert.equal(orderStatus({...other, condition:"≥ 49000"}), "待触发");
+  assert.equal(orderStatus({...other, submitting:true}), "提交中");
+  assert.equal(orderStatus(null, completed), "已成交");
+  assert.equal(orderRows({orders:[order], fills:[{...fill, id:undefined}]}).length, 2);
 });
 
 test("a manual close has its own action and no AI decision link", () => {

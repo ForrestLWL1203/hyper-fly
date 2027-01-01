@@ -67,21 +67,28 @@ class InvalidNote(ValueError):
     def __init__(self, reason):
         super().__init__("INVALID_REVIEW_NOTE")
         self.reason = reason
+        self.field = "guidance"
 
 
-def _note(text, *, limit=80):
+def _note(text, *, limit=160):
     terms = _TERMS if limit is None else _REPORT_TERMS
+    if type(text) is not str:
+        raise InvalidNote("NOTE_TYPE")
+    if limit is not None:
+        if len(text) > limit:
+            raise InvalidNote("NOTE_TOO_LONG")
+        # Only reports may use these separators. Apply all checks to the
+        # normalized punctuation so a separator cannot conceal an instruction.
+        text = text.translate(str.maketrans("×|｜;~±", "·；；；～＋"))
     # Shared hygiene for notes and guidance. No external URLs, code or role delimiters.
-    check(
-        type(text) is str
-        and (limit is None or len(text) <= limit)
-        and re.fullmatch(
+    if not (
+        re.fullmatch(
             r"[\u4e00-\u9fffA-Za-z0-9 ，。；、！？（）()＋－+.,/%％$¥：:“”‘’—·～→≥≤‰-]+", text
         )
         and re.search(r"[\u4e00-\u9fff]", text)
-        and not _UNSAFE.search(text),
-        "INVALID_REVIEW_NOTE",
-    )
+        and not _UNSAFE.search(text)
+    ):
+        raise InvalidNote("NOTE_FORMAT")
     if any(word.upper() not in terms for word in re.findall("[a-zA-Z]+", text)):
         raise InvalidNote("UNKNOWN_TERM")
     compact = text.replace(" ", "")
@@ -112,10 +119,16 @@ def parse_reply(raw: str, *, review_id: str, count=None) -> dict:
         row["assessment"] in ("UNVERIFIED", "IMPROVED", "MIXED", "WORSE"), "INVALID_REVIEW_ASSESSMENT"
     )
     check(row["action"] in ("KEEP", "TRY", "REVERT"), "INVALID_REVIEW_ACTION")
-    _note(row["evidence"])
-    _note(row["check"])
+    for field in ("evidence", "check"):
+        try:
+            _note(row[field])
+        except InvalidNote as exc:
+            exc.field = field
+            raise
     if row["action"] == "TRY":
         style_for(row["guidance"], count=count)
     else:
+        if isinstance(row["guidance"], str) and not row["guidance"].strip():
+            row["guidance"] = None
         check(row["guidance"] is None, "INVALID_REVIEW_GUIDANCE")
     return row

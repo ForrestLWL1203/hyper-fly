@@ -3,11 +3,13 @@
 from collections import Counter
 import re
 
+from fly.market.model import canonical
 from fly.market.reviews import STRATEGY_WATCH_METRICS, WATCH_CHECKS, idle_price, validate_watch
 from fly.model import MANAGEMENT_FIELDS, NestedFieldError, check, validate_entry_trigger, validate_management
 from fly.precision import decimal, positive
 from fly.strategies import STRATEGIES
 from .field_issue import FieldError, check_fields, nested_error
+from .mandate_management import continuation
 from .response import direct_exit, inspect_reply
 from .ranges import validate_range
 
@@ -35,6 +37,7 @@ _UNSAFE = re.compile(
     r"|<\||</?(?:system|assistant|user|tool)\b|\x60{3}",
     re.IGNORECASE,
 )
+_SECRET_KEY = re.compile(r'"(?:api[_-]?key|password|secret|access[_-]?token)"\s*:', re.IGNORECASE)
 
 
 def valid_entry_reference(key, value):
@@ -250,6 +253,11 @@ def decode(choice, item) -> dict:
     check(status == "CANDIDATE", status)
     check(isinstance(obj.get("id"), str) and obj["id"].strip(), "WRONG_ID")
     action = obj["action"]
+    if item.get("proposal_id"):
+        raw = canonical(obj)
+        check(not _UNSAFE.search(raw) and not _SECRET_KEY.search(raw), "INVALID_TEXT")
+        # Never let an unvalidated draft masquerade as a decoded order.
+        return {k: obj[k] for k in ("id", "action", "ttl_ms") if k in obj}
     immediate = direct_exit(item, obj)
     # Optional self-report for later review. A malformed value carries no
     # evidence and must never block a valid order or be echoed into the ledger.
@@ -260,6 +268,9 @@ def decode(choice, item) -> dict:
     allowed = {"id", "action", "why", "next_min", "watch", "style_use", "review_vote"}
     if item.get("held"):
         allowed.add("plan_state")
+    managed = item.get("management")
+    if managed and managed["reason"] == "HORIZON":
+        allowed.add("continuation")
     if immediate:
         allowed.add("review")
     if action != "WAIT":
@@ -315,7 +326,25 @@ def decode(choice, item) -> dict:
         _trade_fields(obj, allowed, item)
     else:
         raise ValueError("NOT_ALLOWED")
+    # A management annotation cannot block a valid reduction or protective exit.
+    # It is never merged with a command, continuation, or ordinary structure ref.
+    wave = None
+    wave_issue = None
+    if managed and "wave" in obj and "wave_refs" in managed:
+        from .wave_evidence import validate_management_use
+        use = obj.pop("wave")
+        try:
+            validate_management_use(use, managed["wave_refs"], action)
+            wave = use
+        except ValueError as exc:
+            wave_issue = str(exc)
     check_fields(obj, allowed)
+    if wave:
+        obj["wave"] = wave
+    elif wave_issue:
+        obj["wave_issue"] = wave_issue
+    if managed and managed["reason"] == "HORIZON":
+        continuation(obj, managed)
     for field in ("order_id", "replaces_order_id"):
         if field in obj:
             name = obj[field]

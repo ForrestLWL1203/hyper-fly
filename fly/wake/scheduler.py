@@ -2,14 +2,15 @@
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from decimal import localcontext
 
 from fly.conditional import in_transit_until
 from fly.market.model import canonical, digest
 from fly.market.reviews import MARKET_SHOCKS, PRICE_METRICS, WATCH_CHECKS, idle_price, priority
 from fly.model import check, identifier, integer, keys
-from fly.precision import decimal, positive
+from fly.precision import CONTEXT, decimal, positive
 from fly.replay import load_json
-from .orders import OrderWatch
+from .orders import OrderWatch, working_target
 from .preview import chase_preview
 
 MINUTE = 60_000
@@ -20,6 +21,25 @@ _IOC_RESULTS = ("EXIT_INCOMPLETE", "ENTRY_MISSED")
 _EXIT_GAPS = (5_000, 30_000, 3 * MINUTE)
 _ENTRY_GAPS = (30_000, 3 * MINUTE, 3 * MINUTE)
 _TARGET_ACK_MS = 1_000
+_TP_NEAR_BPS = 5
+
+
+def target_reminder(state, item):
+    """Filter by the requested level, even if a print jumps over the target."""
+    qty = state.account.qty
+    if (not qty or not state.config.strategy or item.get("metric") not in PRICE_METRICS
+            or item.get("operator") != (">=" if qty > 0 else "<=")
+            or item.get("path") or item.get("check")):
+        return False
+    level = item.get("threshold", item.get("value"))
+    if level is None:
+        return False
+    with localcontext(CONTEXT):
+        px = decimal(level)
+        return any(
+            abs(px - order.limit_px) * 10_000 <= order.limit_px * _TP_NEAR_BPS
+            for order in state.live() if working_target(state, order)
+        )
 
 
 def idle_account(state):
@@ -200,7 +220,7 @@ class WakeScheduler:
             data,
             "version policy orders now cursor scheduled earliest conditions jump after_cancel external_seen",
             # Accept and discard the retired strategy alert windows on restore.
-            "reference_only ioc entry shock position_window idle_wait recent_levels price_review price_until",
+            "reference_only ioc entry shock position_window idle_wait recent_levels price_review price_until target_due",
         )
         check(integer(data["version"]) == 1, "INVALID_WAKE_VERSION")
         result = cls(WakePolicy.parse(data["policy"]))
@@ -297,6 +317,10 @@ class WakeScheduler:
                                                  and hit["check"] in WATCH_CHECKS)),
                       "INVALID_WAKE_CONDITION")
                 positive(hit.get("threshold"))
+        if "target_due" in data:
+            # The former TP grace timer only held target reminders. Retire
+            # those hits without touching the ordinary review reservation.
+            result._conditions.clear()
         return result
 
     def _advance(self, now):
@@ -482,6 +506,22 @@ class WakeScheduler:
                 self._reference_only = reference
                 events.append(hit)
         self._cursor = cursor
+        if (state.config.strategy and state.plan and state.plan.exit_reason == "FLAT"
+                and not state.account.qty and state.fills
+                and state.orders[state.fills[-1]["order_id"]].can_rest):
+            # Only cancellation receipts remain. A timer or a pending price
+            # hit for this position must not race the settled fill report.
+            self.disarm()
+        elif self._conditions and state.config.strategy and not self.idle_wait:
+            # Include previously queued hits and watches armed before the
+            # target became active. Never transfer a closing watch to flat.
+            if not state.account.qty and any(r["kind"] == "ROUND_CLOSED" for r in records):
+                self._conditions.clear()
+            elif state.account.qty and (conditions or hits or events or now >= self._earliest):
+                self._conditions = {
+                    key: hit for key, hit in self._conditions.items()
+                    if not target_reminder(state, hit)
+                }
         if any(item["reason"] == "STOP_RESULT" for item in events):
             # A hit for the former position is not an entry candidate. The
             # new flat review still merges independent events on this cut.

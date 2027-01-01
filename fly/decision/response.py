@@ -69,7 +69,7 @@ class _TimerLiteral(str):
 
 def reply_json(item, text):
     """Keep strict replay semantics except for one non-trading timer literal."""
-    if not _held_timer(item):
+    if not (_held_timer(item) or item.get("management")):
         return load_json(text)
     literals = []
 
@@ -120,11 +120,25 @@ def inspect_reply(item, choice, *, expired=False, exit_defaults=None, timer_note
         obj = reply_json(item, text)
     except (ValueError, RecursionError):
         return "NOT_JSON", None
-    if not isinstance(obj, dict) or obj.get("id") != item["id"]:
+    expected = item.get("proposal_id") or item["id"]
+    if not isinstance(obj, dict) or obj.get("id") != expected:
         return "WRONG_ID", None
     action = obj.get("action")
     if not isinstance(action, str) or action not in item["actions"] or item.get("blocked"):
         return "NOT_ALLOWED", None
+    if item.get("proposal_id"):
+        # The actor binds the full proposal to the original cut, including a
+        # possible correction. The gateway only needs envelope and expiry.
+        if action != "WAIT" and (type(obj.get("ttl_ms")) is not int or obj["ttl_ms"] <= 0):
+            return "MISSING_TTL", None
+        return "CANDIDATE", obj
+    if item.get("management"):
+        # A valid reduction or exit must not be lost to obsolete reminders.
+        # These fields have no scheduling authority in a managed round.
+        obj.pop("watch", None)
+        obj.pop("next_min", None)
+        if action == "CANCEL":
+            obj.pop("review_after_cancel", None)
     if "trigger" in obj and not (
         action == "OPEN" and item.get("strategy") and item.get("execution_plan") == 1
         and item.get("single_entry") and item.get("held") is False and item.get("entry_trigger") == 1

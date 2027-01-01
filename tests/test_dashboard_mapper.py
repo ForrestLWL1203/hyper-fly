@@ -59,6 +59,32 @@ class DashboardContracts(TestCase):
         usage = self.index.usage(t + 66)
         self.assertEqual((usage["count"], usage["reviews"], usage["monthTokens"]), (131, 1, 130))
 
+    def test_recent_categories_merge_late_reviews_once_and_restore_displaced_rows(self):
+        self.index._plan_mode = True
+        t = self.row.at
+        for i in range(1, 1001):
+            self.index._put(replace(self.row, id=f"d-{i:064x}", at=t + i, stage="PLAN", success=True))
+        for i in range(200):
+            self.index._put(replace(self.row, id=f"review-{i+2000:064x}", at=t + i,
+                                    action="REVIEW", stage="REVIEW", success=True))
+        self.assertEqual(self.index.page("PLAN")["total"], 100)
+        self.assertEqual(self.index.page("REVIEW")["total"], 0)
+        self.assertEqual(self.index.usage(t)["reviews"], 200)
+        review = replace(self.row, id="review-" + "b" * 64, at=t + 1100, action="REVIEW", stage="REVIEW")
+        self.index._put(review)
+        self.assertEqual(self.index.page("PLAN")["total"], 99)
+        self.assertEqual(self.index.page("issues")["rows"][0]["id"], review.id)
+        categories = self.index._keys
+        self.assertTrue(all(len(keys) <= 100 for keys in categories.values()))
+        self.index._put(replace(review, tokens_in=11))
+        self.assertEqual(self.index.page("REVIEW")["rows"][0]["tokens"], 11)
+        self.assertIs(self.index._keys, categories)
+        self.index._put(replace(review, at=t + 500, tokens_in=11))
+        self.assertEqual(self.index.page("PLAN", 5)["rows"][-1]["at"], t + 901)
+        self.assertFalse(self.index.page("issues")["rows"])
+        self.assertEqual(self.index.usage(t)["reviews"], 201)
+        self.assertEqual(self.index.usage(t)["monthTokens"], 11)
+
     def test_late_empty_bills_do_not_displace_the_oldest_visible_decision(self):
         t = self.row.at
         for i in range(1, 100):
@@ -67,7 +93,7 @@ class DashboardContracts(TestCase):
         version = self.index.version
         cid = "d-" + "b" * 64
         rid = "review-" + "c" * 64
-        self.index._pending = (cid, t + 100, "条件触发", True, "deepseek", 1, "", False)
+        self.index._pending = (cid, t + 100, "条件触发", True, "deepseek", 1, "", False, None, False)
         self.index._finish(None, 1, dict(
             command_id=cid, snapshot_id=cid[2:], model="deepseek", snapshot_ms=t + 100,
             reason="EMPTY", outcome="REJECTED", billing_status="NO_RECEIPT",
@@ -172,10 +198,14 @@ class DashboardContracts(TestCase):
             dict(accountVersion=7, pending=1, position=dict(side="LONG", qty=1)),
         )
         payload = tagged(
-            orders=[tagged(id="c", action="ADD", cancelable=False)],
+            orders=[
+                tagged(id="c", action="ADD", cancelable=False, cancelling=True),
+                tagged(id="d", action="TP", cancelable=False, cancelling="NEVER_SEND", submitting=1),
+                tagged(id="e", action="OPEN", cancelable=True, submitting=True),
+            ],
             fills=[
-                tagged(id="NEVER_SEND", qty=1, decisionId=self.row.id),
-                tagged(qty=2, decisionId="no-longer-retained"),
+                tagged(id="c", qty=1, decisionId=self.row.id, commandId="NEVER_SEND"),
+                tagged(id="b", qty=2, decisionId="no-longer-retained", fillId="NEVER_SEND"),
             ],
             realized=0,
         )
@@ -185,8 +215,12 @@ class DashboardContracts(TestCase):
             detail,
             dict(
                 inventory="i",
-                orders=[dict(action="ADD", id="c", cancelable=False)],
-                fills=[dict(qty=1, decisionId="a" * 12), dict(qty=2)],
+                orders=[
+                    dict(action="ADD", id="c", cancelable=False, cancelling=True),
+                    dict(action="TP", id="d", cancelable=False),
+                    dict(action="OPEN", id="e", cancelable=True, submitting=True),
+                ],
+                fills=[dict(id="c", qty=1, decisionId="a" * 12), dict(id="b", qty=2)],
                 realized=0,
             ),
         )

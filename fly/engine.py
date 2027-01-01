@@ -10,6 +10,7 @@ from dataclasses import asdict
 from decimal import localcontext
 
 from . import add_guard as pace, conditional, execution_plan, managed, matching
+from . import mandate, plan_adds, plan_targets
 from .ledger import Account, apply_fill, apply_funding
 from .model import (
     MANUAL_ACTIONS, ORDER_WORKSPACE, STRATEGY_FIELDS, Config, Event, check, keys, supports_policy,
@@ -21,7 +22,8 @@ from .protection import protection_request, trim_ready
 from .risk import assess, closes_at_loss, exposure_band
 from .state import State
 
-PRIORITY = {"CANCEL": 0, "STALE": 1, "EXPIRY": 2, "GUARD": 3, "ARRIVE": 4, "REPLAN": 5}
+PRIORITY = {"CANCEL": 0, "STALE": 1, "EXPIRY": 2, "GUARD": 3, "ARRIVE": 4, "REPLAN": 5,
+            "MANDATE_ADD": 6, "MANDATE_BAR": 2, "MANDATE_EXIT": 2, "MANDATE_HORIZON": 6}
 MARK_GAP_MIN_BOOKS = 3
 MARK_GAP_CONFIRM_MS = 2000
 
@@ -154,7 +156,7 @@ class Reducer:
 
     def handle(self, event):
         s, p, kind = self.s, event.payload, event.kind
-        s.seq = event.seq
+        previous_seq, s.seq = s.seq, event.seq
         key = _identity(event)
         if key and key in s.identities:
             if s.identities[key] != identity_payload(p):
@@ -177,7 +179,7 @@ class Reducer:
                              and (s.book_ms <= s.trade_ms or "Trade" in s.gaps))
             if transitioning:
                 s.plan.exit_book_after_ms = s.now if "Trade" in s.gaps else s.trade_ms
-            self.command(p)
+            self.command(p, previous_seq)
             if transitioning and s.plan and s.plan.position_policy < 5:
                 # Rejection cannot change the legacy checkpoint or its policy.
                 s.plan.exit_book_after_ms = None
@@ -196,6 +198,13 @@ class Reducer:
             self.change_strategy(p)
         elif kind == "Control" and p["action"] in MANUAL_ACTIONS.values():
             self.manual(p)
+        elif kind == "Control" and p["action"] == "REVIEW_EXPIRED":
+            plan = s.plan
+            if (plan and plan.plan_id == p["plan_id"] and plan.mandate and s.account.qty
+                    and plan.mandate.get("horizon_due") and not plan.exit_reason
+                    and plan.validity == "valid"):
+                self.record("MANDATE_REVIEW_EXPIRED", plan_id=plan.plan_id)
+                self.freeze_plan(dict(plan_state="unknown", command_id=plan.mandate["proposal"]["id"]))
         elif kind == "Control":
             self.control(p["action"])
         elif kind == "Receipt":
@@ -275,6 +284,8 @@ class Reducer:
             for slots in s.queues.values():
                 for slot in slots:
                     slot["uncertain"] = True
+        if s.plan and s.plan.mandate:
+            self.freeze_plan(dict(plan_state="unknown", command_id=s.plan.mandate["proposal"]["id"]))
         self.invalidate_authorizations(preserve_targets=True)
         self.record("GAP", stream=stream)
         if s.plan:
@@ -492,6 +503,7 @@ class Reducer:
             # Keep the operator's mode, the position stop and reduce-only exits.
             if action == "PAUSE" and s.mode not in ("STOPPING", "STOPPED"):
                 s.mode = "PAUSED"
+            self.revoke_mandate(action)
             if action == "MODEL_OFFLINE" and not any(
                 not o.reduce_only and (o.active or (o.reason == "EXPIRY" and o.fallback_px))
                 for o in s.orders.values()
@@ -525,6 +537,7 @@ class Reducer:
         if decimal(p["cumulative_qty"]) != o.filled:
             s.receipts[o.order_id] = p
             self.record("RECONCILING", order_id=o.order_id)
+            self.revoke_mandate("RECONCILING")
             for item in s.live():
                 if (not item.reduce_only or item.origin == "EXPIRY") and item.status != "CANCEL_PENDING":
                     self.cancel(item, "RECONCILING")
@@ -561,10 +574,41 @@ class Reducer:
             if order.active or order.reason == "EXPIRY":
                 order.fallback_px = None
 
+    def revoke_mandate(self, reason):
+        plan = self.s.plan
+        if not plan or not plan.mandate or plan.mandate["revoked"]:
+            return
+        plan.mandate["revoked"] = reason
+        self.s.timers.pop("MANDATE_ADD/" + plan.plan_id, None)
+        self.record("MANDATE_REVOKED", plan_id=plan.plan_id, reason=reason,
+                    decision_id=plan.mandate["proposal"]["id"], **mandate.revision(self, plan))
+        self.dirty = True
+        for o in self.s.live():
+            if not o.reduce_only and o.status != "CANCEL_PENDING":
+                self.cancel(o, reason)
+
     def cancel_increases(self, reason):
+        self.revoke_mandate(reason)
         for o in self.s.live():
             if not o.reduce_only:
                 self.cancel(o, reason)
+
+    def freeze_plan(self, p):
+        """Retire unfilled risk even when the accompanying order was vetoed."""
+        plan = self.s.plan
+        prior = plan.validity
+        if prior != "invalid":
+            plan.validity = p["plan_state"]
+        reason = "PLAN_" + plan.validity.upper()
+        if prior != plan.validity:
+            plan.validity_command_id = p["command_id"]
+            self.record("PLAN_VALIDITY", command_id=p["command_id"], plan_id=plan.plan_id,
+                        previous=prior, validity=plan.validity, **mandate.revision(self, plan))
+            plan.increase_cut_ms = self.s.now
+            self.dirty = True
+        execution_plan.abort(self, reason, increases_only=True)
+        self.invalidate_authorizations(increases_only=True)
+        self.cancel_increases(reason)
 
     def begin_reduction(self, reason="IMMEDIATE_REDUCE"):
         """Revoke every increase, including delayed ones, before reducing risk.
@@ -580,6 +624,12 @@ class Reducer:
     def cancel(self, o, reason):
         if not o.active:
             return
+        if self.s.plan and self.s.plan.mandate and o.status != "CANCEL_PENDING":
+            plan_targets.on_cancel(self, o, reason)
+            if (not o.reduce_only and not self.s.plan.mandate["revoked"]
+                    and reason in ("USER", "MANUAL_CANCEL")):
+                self.revoke_mandate(reason)
+                return
         if reason not in ("EXPIRY", "ENTRY_TIMEOUT"):
             o.fallback_px = None
         if o.status == "CANCEL_PENDING":
@@ -609,6 +659,10 @@ class Reducer:
         self.record("CANCEL_REQUEST", order_id=o.order_id, reason=reason)
 
     def finish(self, o, reason):
+        if self.s.plan and self.s.plan.mandate:
+            if o.opening and self.s.plan.started_ms is None:
+                self.s.plan.mandate["entry_reason"] = reason
+            plan_targets.on_finish(self, o, reason)
         if o.active:
             o.cancel(reason)
         if self.s.queues:
@@ -637,8 +691,9 @@ class Reducer:
             )
         )
 
-    def command(self, p):
+    def command(self, p, previous_seq):
         s, cid, action = self.s, p["command_id"], p["action"]
+        revoke = False
         # A pre-upgrade checkpoint may still hold an expired mandate even
         # though the cancellation has settled. Reconcile before price checks.
         self.retire_expired_tp()
@@ -648,12 +703,24 @@ class Reducer:
                 "STALE_DECISION",
             )
             check(p["valid_until_ms"] > s.now, "EXPIRED")
-            if "trigger" in p:
+            if ("trigger" in p or "plan_state" in p or "revoke_only" in p
+                    or (action == "OPEN" and "mandate" in p["plan"])):
                 validate_command(p)
             if self.dirty and (p.get("position_policy") or (s.plan and s.plan.position_policy)):
                 # The version increments at group commit. A preceding fill in
                 # this millisecond has already invalidated the old snapshot.
                 check(not execution_plan.increases(p, s), "STALE_DECISION")
+            if "plan_state" in p:
+                check(s.config.strategy and s.account.qty and s.plan and p["plan_id"] == s.plan.plan_id,
+                      "PLAN_MISMATCH")
+                check(not self.dirty, "STALE_DECISION")
+                revoke = p["plan_state"] != "valid"
+            if s.plan and (p.get("revoke_only") or execution_plan.increases(p, s)):
+                if revoke:
+                    self.freeze_plan(p)
+                    revoke = False
+                execution_plan.check_increase(s, p)
+                check(not s.plan.mandate, "MANDATE_LOCKED")
             if action == "WAIT":
                 self.record("WAIT", command_id=cid)
                 return
@@ -710,6 +777,9 @@ class Reducer:
                 check(s.fresh("Mark"), "STALE_MARK")
                 check(s.plan is None and not s.account.qty, "ROUND_ACTIVE")
                 plan = Plan.open(p, s.config, s.account.cash)
+                if "mandate" in p["plan"]:
+                    from .decision.authorization import admit
+                    plan.mandate = admit(s, p, previous_seq)
                 if supports_policy(p, 9):
                     # Different order/intent IDs may represent the same entry
                     # after an empty IOC. Never reprice its margin mandate.
@@ -737,6 +807,7 @@ class Reducer:
                     check("stop_mark_px" not in p and "min_profit_usd" not in p, "LEGACY_PROTECTION")
                 else:
                     plan = deepcopy(plan)
+                    plan.validity = "valid"  # Commit only on successful admission.
                     if "stop_mark_px" in p:
                         plan = managed.tightened(s, plan, p["stop_mark_px"])
             orders = build_orders(p, s.config, plan, s.now)
@@ -776,9 +847,20 @@ class Reducer:
         except ValueError as exc:
             self.record("REJECTED", command_id=cid, reason=str(exc))
             return
+        finally:
+            # Explicit cancels and exits must see their original targets.
+            # Finish the cut before timers or another command can run.
+            if revoke:
+                self.freeze_plan(p)
 
-    def commit_plan(self, plan):
+    def commit_plan(self, plan, *, command_id=None):
         prior = self.s.plan
+        if prior and prior.validity != plan.validity:
+            check(command_id and prior.validity == "unknown" and plan.validity == "valid",
+                  "BAD_PLAN_STATE")
+            plan.validity_command_id = command_id
+            self.record("PLAN_VALIDITY", command_id=command_id, plan_id=plan.plan_id,
+                        previous=prior.validity, validity=plan.validity)
         if prior and self.s.config.strategy and prior.stop != plan.stop:
             self.recheck_protection = True
             self.record(
@@ -787,6 +869,7 @@ class Reducer:
                 prior_stop=prior.stop,
                 stop=plan.stop,
                 protection_version=plan.protection_version,
+                **mandate.revision(self, plan),
             )
         if plan.trim and plan.triggered(decimal(plan.trim["mark_px"])):
             plan.trim = None
@@ -878,6 +961,7 @@ class Reducer:
                     self.record("REJECTED", command_id=cid, reason="LOSS_EXIT_BLOCKED")
                     return False
         else:
+            check(plan.validity == "valid", "PLAN_" + plan.validity.upper())
             check(s.fresh("Mark"), "STALE_MARK")
             check(s.band == "NORMAL", "EXPOSURE_LIMIT")
             if len(orders) > 1 and orders[0].action == "OPEN":
@@ -917,8 +1001,12 @@ class Reducer:
         if policy and s.config.strategy:
             plan.position_policy = max(plan.position_policy, policy)
         self.record("APPROVED", command_id=cid, reason=reason, risk=details)
-        self.commit_plan(plan)
+        first_authorization = s.plan is None and plan.mandate is not None
+        self.commit_plan(plan, command_id=cid)
+        if first_authorization:
+            mandate.accepted(self, cid)
         if immediate:
+            self.revoke_mandate("IMMEDIATE_CLOSE")
             # Since v8 a full IOC supersedes increases, not existing resting
             # exits. Their fills count before arrival. Only actual execution
             # can shrink the remaining targets, without losing queue priority.
@@ -974,7 +1062,7 @@ class Reducer:
             "INVALID_REPLACEMENT",
         )
         check(not any(x.parent == old_id for x in s.orders.values()), "ALREADY_REPLACED")
-        if policy or (s.plan and s.plan.position_policy):
+        if policy or (s.plan and (s.plan.position_policy or s.plan.validity_command_id)):
             check(not execution_plan.retired(s, prior), "ENTRY_REDUCED")
         if o.action == "ADD" and s.plan and s.plan.single_entry:
             check(prior.intent_id != s.plan.primary_intent, "INVALID_REPLACEMENT")
@@ -1019,6 +1107,8 @@ class Reducer:
             return
         qty = positive(p["qty"])
         check(quantize_size(qty, s.config.sz_decimals) == qty, "INVALID_TRADE_SIZE")
+        if s.plan and s.plan.mandate:
+            mandate.trade(self, px)
         conditional.on_trade(self, px, p.get("flow5"))
         executions = matching.match_trade(s.queues, s.orders, side, px, qty, s.trade_ms)
         # A single sweep may fill several legs after an intervening add
@@ -1095,6 +1185,8 @@ class Reducer:
             s.last_guard = ""
         if plan.started_ms is None:
             plan.started_ms = s.now
+            if plan.mandate:
+                mandate.first_fill(self)
             plan.first_fill_px = px
             plan.primary_intent = o.intent_id
             if not s.config.strategy:
@@ -1129,6 +1221,8 @@ class Reducer:
         )
         s.fills.append(row)
         self.log.append(dict(kind="FILL", **row))
+        if plan.mandate:
+            plan_targets.on_fill(self, o, qty)
         self.dirty = True
         if o.reduce_only and plan.trim:
             # One common reduction target. Maker fills, manual reductions and
@@ -1157,6 +1251,8 @@ class Reducer:
             return
         try:
             check(s.now < o.valid_until_ms, "EXPIRED")
+            if not o.reduce_only:
+                check(s.plan.validity == "valid", "AUTH_REVOKED")
             if o.trigger and not conditional.ready(self, o):
                 return
             if conditional.wait_for_consumed_book(self, o):
@@ -1225,6 +1321,11 @@ class Reducer:
                     managed.validate_profit(s, s.plan, s.live())
                 if conditional.wait_for_quote(self, o):
                     return
+                if s.plan.mandate:
+                    check(not s.plan.mandate["revoked"], "AUTH_REVOKED")
+                    if o.opening and s.plan.started_ms is None:
+                        from .decision.authorization import recheck
+                        recheck(s)
             o.accepted_ms, o.accepted_seq = s.now, s.next_serial()
             if o.can_rest:
                 check("Trade" not in s.gaps, "TRADE_GAP")
@@ -1325,7 +1426,11 @@ class Reducer:
                 continue
             if other.remaining <= available:
                 available -= other.remaining
-            elif reason == "IMMEDIATE_CLOSE" and available and other.can_rest:
+            elif available and other.can_rest and (
+                reason == "IMMEDIATE_CLOSE" or (
+                    reason == "IMMEDIATE_REDUCE" and s.plan.mandate and other.origin == "TP_LADDER"
+                )
+            ):
                 # Simulated reduce-only amendment. Keep filled quantity, FIFO,
                 # deadline and identity. Never offer the clipped part as a
                 # canceled quantity that can later be replaced.
@@ -1397,6 +1502,9 @@ class Reducer:
             until = o.fallback_until
             if complete:
                 check(not s.plan.uncertain, "RECONCILING")
+                if s.plan.mandate:
+                    check(not s.plan.mandate["revoked"], "AUTH_REVOKED")
+                    price = o.limit_px  # proposal.1 never pays beyond the authorized entry
                 price = self.entry_price(o, price)
                 until = s.now + s.config.order_latency_ms + 1
                 if o.fallback_until:
@@ -1463,6 +1571,9 @@ class Reducer:
     def refresh_tp(self):
         s, plan = self.s, self.s.plan
         self.retire_expired_tp()
+        if plan and plan.mandate:
+            plan_targets.refresh(self)
+            return
         if plan and plan.ladder:
             execution_plan.attach(self)
             return
@@ -1610,6 +1721,8 @@ class Reducer:
                     **self.trigger_evidence(),
                 )
                 self.dirty = True
+        if plan.mandate:
+            mandate.guard(self)
         if self.recheck_protection and s.config.strategy and s.account.qty and not plan.exit_reason:
             # Only booked changes and a new protection price can impair this
             # admission test. Floating losses alone never create a second stop.
@@ -1629,6 +1742,7 @@ class Reducer:
                 # The selected mark trigger no longer precedes maintenance.
                 plan.exit_reason = "PROTECTION_LOST"
         if plan.exit_reason:
+            self.revoke_mandate(plan.exit_reason)
             plan.tp_refresh = False
             if plan.trim:
                 self.trim_cleared(plan.trim, plan.exit_reason)
@@ -1732,6 +1846,8 @@ class Reducer:
                     )
                 s.rounds.append(closed)
                 self.record("ROUND_CLOSED", **closed)
+            if plan.mandate:
+                mandate.ended(self)
             s.plan = None
             s.last_guard = ""
             s.band = "NORMAL"
@@ -1751,6 +1867,8 @@ class Reducer:
             self.dirty = True
         elif not plan.trim_pending:
             self.refresh_tp()
+            if plan.mandate and not plan.exit_reason:
+                plan_adds.advance(self)
 
     def trim_tag(self):
         # A partial IOC must await a distinct depth snapshot. Mark updates
@@ -1839,6 +1957,8 @@ class Reducer:
             del s.timers[kind + "/" + owner]
             if kind == "GUARD":
                 self.protect(trim=owner == "trim")
+            elif kind in mandate.TIMERS:
+                mandate.timer(self, kind, owner)
             elif kind == "REPLAN":
                 execution_plan.activate(self, owner)
             elif kind == "STALE":
@@ -1887,6 +2007,8 @@ def check_state(s):
     check(
         type(s.execution_version) is int and s.execution_version in (1, 2), "INVALID_EXECUTION_VERSION"
     )
+    if s.plan and s.plan.mandate is not None:
+        mandate.check_owner(s)
     a = s.account
     check(a.cash == a.initial_cash + a.realized - a.fees + a.funding, "CASH_MISMATCH")
     check(bool(a.qty) == bool(a.cost) and a.cost >= 0, "COST_MISMATCH")
@@ -1907,6 +2029,12 @@ def check_state(s):
             "STOP_ANCHOR_CHANGED",
         )
     check(not s.live() or s.plan, "ORPHAN_ORDER")
+    if s.plan and s.plan.validity != "valid":
+        check(s.plan.validity in ("invalid", "unknown") and s.plan.validity_command_id
+              and s.plan.increase_cut_ms is not None,
+              "BAD_PLAN_STATE")
+        check(all(o.reduce_only or o.status == "CANCEL_PENDING" for o in s.live()),
+              "FROZEN_INCREASE")
     for order in s.orders.values():
         if order.trigger and order.active:
             check(order.status == "PENDING" and order.action == "OPEN" and order.execution == "IOC"

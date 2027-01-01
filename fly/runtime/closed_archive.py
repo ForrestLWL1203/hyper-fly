@@ -72,13 +72,20 @@ def _decode(page):
         raise ValueError("CORRUPT_CLOSED_ARCHIVE") from None
 
 
-def rows(db, table):
-    """Yield only archived tuples, with the same column order as SELECT *."""
-    check(table in _TABLES, "INVALID_ARCHIVE_TABLE")
+def pages(db):
+    """Stream one verified (orders, fills) pair per archived round."""
     if not _installed(db):
         return
     for page in db.execute(f"SELECT {_COLUMNS} FROM closed_archive ORDER BY ordinal"):
-        yield from _decode(page)[_TABLES.index(table)]
+        yield _decode(page)
+
+
+def rows(db, table):
+    """Yield only archived tuples, with the same column order as SELECT *."""
+    check(table in _TABLES, "INVALID_ARCHIVE_TABLE")
+    index = _TABLES.index(table)
+    for page in pages(db):
+        yield from page[index]
 
 
 def _state(db, batch, cp):

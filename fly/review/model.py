@@ -10,7 +10,7 @@ from fly import diagnostics
 from fly.decision.wire import _UNSAFE
 from fly.market.model import canonical, digest
 from fly.model import check, integer
-from fly.models import adapters, transport
+from fly.models import adapters, reply_archive, transport
 from fly.models.budget import Budget
 from fly.models.catalog import KEYS, Profile
 from fly.models.gateway import _sensitive, utc_ms
@@ -22,13 +22,14 @@ from .protocol import InvalidNote, parse_reply
 def review_profile(profile: Profile) -> Profile:
     """Review has its own deadline and completion space, including hidden reasoning."""
     mode = profile.with_modes().review_mode
+    deep = profile.provider == "deepseek" and mode == "max"
     return replace(
         profile,
         thinking=mode,
         review_thinking=mode,
-        timeout_ms=90_000,
+        timeout_ms=180_000 if deep else 90_000,
         min_output_tokens=max(2048, profile.min_output_tokens),
-        output_tokens=min(8192 + profile.tolerance, profile.output_tokens),
+        output_tokens=min((16_384 if deep else 8192) + profile.tolerance, profile.output_tokens),
     )
 
 
@@ -59,10 +60,13 @@ def _validate(request, profile, secrets):
     rid, messages, binding = request["id"], request["messages"], request["binding"]
     check(type(binding) is dict, "INVALID_REVIEW_BINDING")
     strategy = binding.get("strategy")
-    system = prompt.template(strategy)
+    wave = binding.get("wave") is True
+    system = prompt.template(strategy, wave=wave)
     fields = {"schema", "brief", "previous", "template_hash"}
     if strategy is not None:
         fields.add("strategy")
+    if wave:
+        fields.add("wave")
     check(
         type(rid) is str
         and re.fullmatch("[0-9a-f]{64}", rid)
@@ -126,33 +130,41 @@ def _validate(request, profile, secrets):
 
 def _interpret(rid, choice, usage, limit, secrets):
     if usage is None:
-        return "INVALID_USAGE", None
+        return "INVALID_USAGE", None, None
     if choice is None:
-        return "INVALID_RESPONSE", None
+        return "INVALID_RESPONSE", None, None
     if choice["finish_reason"] != "stop":
-        return "TRUNCATED", None
+        return "TRUNCATED", None, None
     text = choice["message"]["content"]
     if not text.strip():
-        return "EMPTY", None
+        return "EMPTY", None, None
     # Use the provider's visible count when available. Without a breakdown,
     # conservatively count UTF-8 bytes instead of charging thoughts to the JSON cap.
     total, reasoning = usage["output_tokens"], usage["reasoning_tokens"]
     visible = total - reasoning if reasoning is not None else len(text.encode())
     cap = prompt.MAX_OUTPUT if reasoning is not None else prompt.MAX_VISIBLE_BYTES
     if total > limit or visible > cap:
-        return "OUTPUT_TOO_LARGE", None
+        return "OUTPUT_TOO_LARGE", None, None
     if not total or not visible:
-        return "INVALID_USAGE", None
+        return "INVALID_USAGE", None, None
     try:
         result = parse_reply(text, review_id=rid)
     except InvalidNote as exc:
         diagnostics.emit("REVIEW_NOTE_REJECTED", "WARNING", snapshot_id=rid, reason=exc.reason)
-        return "INVALID_REPLY", None
-    except ValueError:
-        return "INVALID_REPLY", None
+        return "INVALID_REPLY", None, f"{exc.field.upper()}_{exc.reason}"
+    except ValueError as exc:
+        # Never surface untrusted payloads or arbitrary exception messages.
+        code = str(exc)
+        if code not in {
+            "INVALID_REVIEW_JSON", "INVALID_REVIEW_FIELDS", "WRONG_REVIEW_ID",
+            "INVALID_REVIEW_ASSESSMENT", "INVALID_REVIEW_ACTION", "INVALID_REVIEW_GUIDANCE",
+            "INVALID_STYLE", "UNSAFE_STYLE", "STYLE_TOO_LONG",
+        }:
+            code = "REVIEW_VALIDATION_FAILED"
+        return "INVALID_REPLY", None, code
     if _sensitive(text, secrets) or _sensitive(canonical(result), secrets):
-        return "INVALID_REPLY", None
-    return "CANDIDATE", result
+        return "INVALID_REPLY", None, "SENSITIVE_REPLY"
+    return "CANDIDATE", result, None
 
 
 def call(
@@ -164,6 +176,7 @@ def call(
     call_limit=None,
     now_ms=None,
     cancelled=None,
+    attribution=None,
 ) -> tuple[dict | None, dict]:
     """Send a finalized window once. The caller separately decides whether it can be applied."""
     now = utc_ms() if now_ms is None else integer(now_ms)
@@ -191,13 +204,14 @@ def call(
         input_price=prices.input,
         cached_price=prices.cached,
         output_price=prices.output,
+        **({"attribution": attribution} if attribution else {}),
     )
     meta = dict(snapshot_id=request["id"], source=profile.provider, currency=profile.currency)
     if not reservation["allowed"]:
         diagnostics.emit("REVIEW_MODEL_BLOCKED", "WARNING", **meta, reason=reservation["reason"])
         return None, budget.receipt(request_id)
     diagnostics.emit("REVIEW_MODEL_RESERVED", **meta, maximum=reservation["maximum"])
-    result = usage = None
+    result = usage = choice = issue = None
     try:
         limit = reservation["limit"]
         endpoint = _endpoint(profile, request["messages"], limit - profile.tolerance)
@@ -207,7 +221,7 @@ def call(
         status, data = transport.post(profile.provider, endpoint, key, profile.timeout_ms - elapsed)
         if status == "OK":
             choice, usage = adapters.parse(profile.provider, data)
-            status, result = _interpret(request["id"], choice, usage, limit, secrets)
+            status, result, issue = _interpret(request["id"], choice, usage, limit, secrets)
         elapsed = (monotonic_ns() - start) // 1_000_000
         if elapsed >= profile.timeout_ms:
             status = "REPLY_TIMEOUT"
@@ -222,6 +236,13 @@ def call(
         )
         raise
     receipt = budget.settle(request_id, usage=usage, status=status, latency_ms=elapsed)
+    if issue:
+        diagnostics.emit("REVIEW_REPLY_REJECTED", "WARNING", snapshot_id=request["id"], reason=issue)
+    if choice and choice["finish_reason"] == "stop":
+        reply_archive.record(
+            budget, request_id, now, receipt["status"], issue, None, choice,
+            lambda text: _sensitive(text, secrets),
+        )
     valid = receipt["status"] == "CANDIDATE" and not receipt["unknown"] and not receipt["overrun"]
     diagnostics.emit(
         "REVIEW_MODEL_RESULT",

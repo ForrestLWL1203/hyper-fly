@@ -1,6 +1,7 @@
 """Exercise projection against real paper sessions, with offline market and model fixtures."""
 
 import asyncio
+from base64 import b64encode
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -11,17 +12,18 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+import zlib
 
 from fly.dashboard import mapper
 from fly.dashboard.board import Board
-from fly.dashboard.decision_index import DecisionIndex
+from fly.dashboard.decision_index import DecisionIndex, _Row
 from fly.dashboard.decisions import _display_result, _record, _usage_totals, collect
 from fly.decision.recorder import Recorder
 from fly.models.budget import Budget
 from fly.models.catalog import KEYS, load
 from fly.review import history
 from fly.runtime import paired
-from fly.runtime.log_archive import expand
+from fly.runtime.log_archive import _envelope, expand_record
 from fly.store import Store, _digest, _json, _pack, _unpack
 from tests.market.test_paper import gap, stream
 from tests.test_model_adapters import reply
@@ -130,7 +132,7 @@ class DecisionFeedTests(TestCase):
         with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
             feed(pair, T)
             wait(pair, T)
-            with patch("fly.dashboard.decision_index.expand", wraps=expand) as decode:
+            with patch("fly.dashboard.decision_index.expand_record", wraps=expand_record) as decode:
                 self.assertEqual(self.refresh()["total"], 1)
                 self.assertTrue(decode.called)
                 version = self.index.version
@@ -154,6 +156,64 @@ class DecisionFeedTests(TestCase):
         self.assertIsNone(self.index.detail("invalid"))
         self.index = DecisionIndex()
         self.assertEqual(self.refresh(), first)
+
+    def test_plan_refresh_seeks_past_history_and_pages_need_no_sql(self):
+        db = self.enterContext(closing(sqlite3.connect(":memory:")))
+        db.execute("CREATE TABLE batches (id INTEGER PRIMARY KEY, recv_ms INTEGER)")
+        db.execute("INSERT INTO batches VALUES(1,?)", (T,))
+        db.execute("CREATE TABLE decision_log (batch INTEGER PRIMARY KEY, payload TEXT, chain TEXT)")
+        cp = dict(recorder=dict(session="s"), runtime=dict(binding={}, plan_clock={}))
+        head = ""
+
+        def append(i):
+            nonlocal head
+            key = f"{i:064x}"
+            req = dict(request_id="d-" + key, model="mock",
+                       frame=dict(session="s", snapshot_hash=key, held=False, config_version=1),
+                       wake=dict(at_ms=T + i, purpose="PLAN", reasons=["SCHEDULED"]))
+            reply = dict(result=dict(command_id=req["request_id"], snapshot_id=key,
+                                     snapshot_ms=T + i, model="mock", action="WAIT", outcome="ACCEPTED"))
+            for batch, item in ((2 * i - 1, req), (2 * i, reply)):
+                raw = _json(item)
+                head = _digest(_json([head, batch, raw]))
+                body = raw
+                if batch == 1:
+                    body = _envelope(item, raw, b64encode(zlib.compress(raw.encode())).decode())
+                db.execute("INSERT INTO decision_log VALUES(?,?,?)", (batch, body, head))
+            return _json(req)
+
+        first = append(1)
+        with patch("json.loads", wraps=json.loads) as decode:
+            self.index.refresh(db, cp, self.root)
+            self.assertEqual(sum(call.args[0] == first for call in decode.call_args_list), 1)
+        old = self.index.page()["rows"][0]["id"]
+        for i in range(2, 1001):
+            append(i)
+        self.index.refresh(db, cp, self.root)
+        append(1001)
+        db.execute("PRAGMA query_only=ON")
+        statements = []
+        db.set_trace_callback(statements.append)
+        db.set_progress_handler(lambda: 1, 1000)
+        try:
+            with patch("fly.dashboard.decision_index.expand_record", wraps=expand_record) as decode:
+                self.index.refresh(db, cp, self.root)
+                self.index.refresh(db, cp, self.root)
+                self.assertEqual(decode.call_count, 2)
+            selects = [s for s in statements if "FROM decision_log" in s]
+            self.assertTrue(selects)
+            for sql in selects:
+                plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql))
+                self.assertIn("SEARCH decision_log USING INTEGER PRIMARY KEY", plan)
+                self.assertNotIn("TEMP B-TREE", plan)
+            statements.clear()
+            self.assertEqual(self.index.page("PLAN", 5)["rows"][-1]["at"], T + 902)
+            self.assertEqual(self.index.usage(T)["count"], 1001)
+            self.assertEqual(self.index.detail(self.index.link(old))["id"], old)
+            self.assertFalse(statements)
+        finally:
+            db.set_progress_handler(None, 0)
+            db.set_trace_callback(None)
 
     def test_hold_is_bound_to_the_short_plan_and_flat_wait_has_no_side(self):
         with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
@@ -196,12 +256,13 @@ class DecisionFeedTests(TestCase):
         self.assertEqual([r["leverage"] for r in (closed, held, opened)], ["3", "3", "3"])
         self.assertEqual(self.index.detail(held["id"])["positionId"], opened["id"])
 
-    def test_late_billing_and_review_failures_without_a_new_paper_commit(self):
+    def _unbilled_rejection(self, reason, **fields):
         db = self.enterContext(closing(sqlite3.connect(":memory:")))
         db.execute("CREATE TABLE batches (id INTEGER PRIMARY KEY, recv_ms INTEGER)")
         db.execute("INSERT INTO batches VALUES(1,?)", (T,))
         db.execute("CREATE TABLE decision_log (batch INTEGER PRIMARY KEY, payload TEXT, chain TEXT)")
-        key, cid, rid = "a" * 64, "d-" + "a" * 64, "review-" + "b" * 64
+        db.execute("CREATE TABLE events (batch INTEGER, kind TEXT, payload BLOB)")
+        key, cid = "a" * 64, "d-" + "a" * 64
         frame = dict(held=False, config_version=1, session="s", snapshot_hash=key)
         request = dict(
             request_id=cid, frame=frame, model="deepseek", wake=dict(at_ms=T, reasons=["STARTUP"])
@@ -212,14 +273,20 @@ class DecisionFeedTests(TestCase):
             snapshot_ms=T,
             model="deepseek",
             outcome="REJECTED",
-            reason="REPLY_TIMEOUT",
+            reason=reason,
             billing_status="NO_RECEIPT",
+            **fields,
         )
         chain = ""
         for n, raw in enumerate((_json(request), _json(dict(result=result))), 1):
             chain = _digest(_json([chain, n, raw]))
             db.execute("INSERT INTO decision_log VALUES(?,?,?)", (n, raw, chain))
         db.execute("PRAGMA query_only=ON")
+        return db, cid
+
+    def test_late_billing_and_review_failures_without_a_new_paper_commit(self):
+        db, cid = self._unbilled_rejection("REPLY_TIMEOUT")
+        rid = "review-" + "b" * 64
         with Budget(self.root / "costs.sqlite") as costs:
             cp = dict(recorder=dict(session="s"), runtime=dict(binding=dict(budget_id=costs.identity)))
             self.index.refresh(db, cp, self.root)
@@ -455,6 +522,42 @@ class DecisionFeedTests(TestCase):
             self.assertEqual((legacy["action"], legacy["outcome"]), ("WAIT", "未执行"))
             self.assertEqual(legacy["detail"], detail["result"])
 
+    def test_delayed_adjustment_seeks_only_receipts_even_on_an_upgraded_ledger(self):
+        path = self.root.parent / "receipts.sqlite"
+        with Store(path, compact=True) as store:
+            store.db.execute("DROP INDEX plan_receipts")
+        with Store(path, readonly=True) as reader:
+            self.assertNotIn("plan_receipts", [r[1] for r in reader.db.execute("PRAGMA index_list(events)")])
+        with Store(path, compact=True) as store:
+            db = store.db
+            db.execute("BEGIN")
+            db.executemany("INSERT INTO batches VALUES(?,1,'','','')", ((i,) for i in range(1, 10002)))
+            db.execute("INSERT INTO events SELECT id,0,'FILL','irrelevant' FROM batches")
+            for ordinal, kind in enumerate(("PLAN_APPLIED", "PLAN_ABORTED"), 1):
+                cid = f"d-{ordinal:064x}"
+                self.index._put(_Row(cid, T, "持仓管理", "MANAGE", True, "调仓", "已受理", stage="HOLD"))
+                self.index._adjustments[cid] = 1
+                event = _pack(dict(kind=kind, command_id=cid, reason="CANCEL_UNCONFIRMED"))
+                db.execute("INSERT INTO events VALUES(10000,?,?,?)", (ordinal, kind, event))
+            self.assertEqual(self.index.page("issues")["total"], 0)
+            statements = []
+            db.set_trace_callback(statements.append)
+            # Abort regressions that walk even a fraction of the unrelated events.
+            db.set_progress_handler(lambda: 1, 1000)
+            try:
+                self.index._settle_adjustments(db)
+            finally:
+                db.set_progress_handler(None, 0)
+                db.set_trace_callback(None)
+            query, = (s for s in statements if "FROM events" in s)
+            plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + query))
+            self.assertIn("SEARCH events USING INDEX plan_receipts", plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+            self.assertFalse(self.index._adjustments)
+            failed, = self.index.page("issues")["rows"]
+            self.assertEqual(failed["id"], f"d-{2:064x}")
+            db.rollback()
+
     def test_old_gap_requires_positive_unmixed_evidence_in_the_result_batch(self):
         previous = dict(outcome="REJECTED", reason="STALE_REQUEST", action=None)
         with Store(self.root.parent / "events.sqlite") as store:
@@ -480,17 +583,82 @@ class DecisionFeedTests(TestCase):
                 self.assertIs(_display_result(db, 1, previous), previous)
             db.rollback()
 
-    def test_other_stale_requests_do_not_assume_account_changes(self):
+    def test_superseded_decision_is_skipped_without_assuming_which_event_replaced_it(self):
         with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
             feed(pair, T)
             for actor in pair.sessions.values():
                 actor.worker.answer(error="STALE_REQUEST")
             pair.pulse(T + 10)
             pair.pulse(T + 11)
+            result = pair.sessions[FAST].log["result"]
+            self.assertEqual((result["outcome"], result["reason"]), ("REJECTED", "STALE_REQUEST"))
+            self.assertFalse(pair.sessions[FAST].state.orders)
             pair.close(T + 12)
         page = self.refresh()
-        self.assertEqual(page["counts"]["issues"], 1)
-        self.assertEqual(page["rows"][0]["summary"], "决策已被新状态或事件取代")
+        self.assertEqual(page["counts"], dict(all=1, WAIT=1, REVIEW=0, trades=0, issues=0))
+        self.assertEqual(self.index.page("WAIT")["rows"], page["rows"])
+        self.assertFalse(self.index.page("issues")["rows"])
+        [row] = mapper.decisions(page, self.index)["rows"]
+        detail = mapper.decision(self.index.detail(row["id"]), {})
+        for item in (row, detail):
+            self.assertEqual(item["action"], "SKIP")
+            self.assertIsNone(item["success"])
+            self.assertTrue(item.keys().isdisjoint({"positionId", "symbol", "side", "leverage"}))
+        self.assertEqual(row["summary"], "决策已被新状态或事件取代")
+        self.assertEqual(detail["reason"], row["summary"])
+        self.assertNotIn("原计划", detail["result"])
+        self.assertIn("未提交交易指令", detail["result"])
+        [legacy] = self.read(FAST)["decisions"]
+        self.assertEqual((legacy["action"], legacy["outcome"]), ("SKIP", "未执行"))
+        self.assertEqual((legacy["reason"], legacy["detail"]), (detail["reason"], detail["result"]))
+        self.assertEqual(self.index.usage(T)["count"], 1)
+        rebuilt = Board(self.root, strategy=FAST)
+        self.assertEqual(rebuilt.get("decisions", {"kind": "WAIT"})["rows"], [row])
+        self.assertEqual(rebuilt.get("decision", {"id": row["id"]}), detail)
+
+    def test_late_bill_preserves_skipped_intent_without_creating_a_position(self):
+        db, cid = self._unbilled_rejection("STALE_REQUEST", action="OPEN", notes={"why": "回踩后企稳"})
+        with Budget(self.root / "costs.sqlite") as costs:
+            cp = dict(recorder=dict(session="s"), runtime=dict(binding=dict(budget_id=costs.identity)))
+            self.index.refresh(db, cp, self.root)
+            self.assertIsNone(self.index.detail(cid)["tokens"])
+            claim(costs, cid, now=T, daily_limit="1")
+            bill(costs, cid)
+            self.index.refresh(db, cp, self.root)
+            detail = self.index.detail(cid)
+            self.assertEqual(detail["action"], "SKIP")
+            self.assertIsNone(detail["success"])
+            self.assertIsNone(detail["positionId"])
+            self.assertIn("原计划开仓", detail["result"])
+            self.assertIn("回踩后企稳", detail["result"])
+            self.assertEqual(detail["tokens"], 1500)
+            self.assertEqual(self.index.usage(T)["monthTokens"], 1500)
+            self.assertEqual(self.index.page()["counts"], dict(all=1, WAIT=1, REVIEW=0, trades=0, issues=0))
+
+    def test_invalid_wait_interval_remains_a_failure_and_requires_field_evidence(self):
+        with paired.open_pair(self.root, worker_factory=local, start_ms=T) as pair:
+            feed(pair, T)
+            for actor in pair.sessions.values():
+                actor.worker.answer(error="REPLY_SCHEDULE")
+            worker = pair.sessions[FAST].worker
+            worker.ready = replace(worker.ready, field_issue="WAIT:invalid:next_min")
+            pair.pulse(T + 10)
+            pair.pulse(T + 11)
+            pair.close(T + 12)
+        for strategy in (FAST, SLOW):
+            page = self.refresh(strategy)
+            self.assertEqual(page["counts"], dict(all=1, WAIT=0, REVIEW=0, trades=0, issues=1))
+            [row] = self.index.page("issues")["rows"]
+            self.assertIs(row["success"], False)
+            self.assertEqual(row["action"], "ERROR")
+            detail = self.index.detail(row["id"])
+            self.assertEqual("WAIT.next_min" in detail["reason"], strategy == FAST)
+            if strategy == FAST:
+                self.assertIn("复核间隔无效", detail["reason"])
+                self.assertIn("等待安排未生效", detail["result"])
+            [legacy] = self.read(strategy)["decisions"]
+            self.assertEqual(legacy["outcome"], "已拒绝")
+            self.assertEqual((legacy["reason"], legacy["detail"]), (detail["reason"], detail["result"]))
 
     def test_reviews_join_activated_style_and_exact_cost_without_provider_payload(self):
         def settle(pair, now):

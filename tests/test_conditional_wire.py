@@ -105,7 +105,8 @@ class ConditionalWireTests(_EntrySession):
                 self.assertEqual(decision.command["valid_until_ms"], T + 5000)
                 self.assertEqual(decision.command["plan"], plan)
                 self.assertEqual(decision.watch, [])
-                self.assertEqual(decision.next_min, 5)
+                self.assertEqual(decision.next_min, 15)
+                self.assertEqual(decision.notes["requested_minutes"], 5)
 
     def test_conditional_budget_is_implicit_only_on_new_frames(self):
         self.start()

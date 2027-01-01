@@ -89,7 +89,7 @@ def preview(state) -> str:
         not cfg.strategy or not plan or not account.qty or not plan.adverse
         or state.mode != "RUNNING" or state.frozen or state.band != "NORMAL"
         or state.receipts or plan.adjustment or plan.protection_hold or plan.exit_reason
-        or plan.trim_pending
+        or plan.trim_pending or plan.validity == "invalid"
         or not state.fresh("Mark") or not state.fresh("Book")
     ):
         return ""

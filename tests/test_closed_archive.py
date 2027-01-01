@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from fly.runtime import closed_archive as archive
-from fly.runtime import totals
+from fly.runtime import compact_state, totals
 from fly.store import Store, _pack
 from tests import test_review_window as fixture
 from tests.market.test_paper import SCRIPT, T, settlement, stream
@@ -91,6 +91,42 @@ class ClosedArchiveTests(unittest.TestCase):
         with Store(a.path, readonly=True) as replay:
             self.assertEqual(_pack(replay.state), _pack(a.db.state))
             self.assertTrue(replay.verify())
+
+    def test_compact_restore_scans_and_decodes_each_page_once(self):
+        self.prepare(count=2, action="OPEN")
+        before = self.a.db.state
+        payload = self.db.execute("SELECT payload FROM checkpoint WHERE id=1").fetchone()[0]
+        self.assertTrue(compact_state.is_compact(payload))
+        self.assertEqual(self.maintain(), 2)
+        self.assertEqual(len(self.rows("orders")), 1)
+        statements = []
+        self.db.set_trace_callback(statements.append)
+        try:
+            with patch.object(archive, "_decode", wraps=archive._decode) as decode:
+                restored = compact_state.unpack(self.db, payload)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertEqual(sum("FROM closed_archive" in s for s in statements), 1)
+        self.assertEqual([call.args[0][0] for call in decode.call_args_list], [0, 1])
+        self.assertEqual(list(restored.orders), list(before.orders))
+        self.assertEqual(_pack(restored), _pack(before))
+        Store._check_ledger(restored)
+
+    def test_compact_restore_rejects_duplicates_between_archived_and_live_rows(self):
+        self.prepare()
+        payload = compact_state.pack(self.a.db.state)
+        self.assertEqual(self.maintain(), 1)
+        for table in ("orders", "fills"):
+            with self.subTest(table=table):
+                row = next(archive.rows(self.db, table))
+                self.db.execute("SAVEPOINT duplicate")
+                try:
+                    self.db.execute(f"INSERT INTO {table} VALUES({','.join('?' * len(row))})", row)
+                    with self.assertRaisesRegex(ValueError, "CORRUPT_CHECKPOINT"):
+                        compact_state.unpack(self.db, payload)
+                finally:
+                    self.db.execute("ROLLBACK TO duplicate")
+                    self.db.execute("RELEASE duplicate")
 
     def test_latest_clock_confirmed_cut_inflight_and_age(self):
         self.prepare(action=None)

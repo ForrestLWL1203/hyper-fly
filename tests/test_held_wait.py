@@ -35,7 +35,7 @@ class HeldWaitTests(TestCase):
         self.assertIn("WAIT的next_min=15..60", idle)
         self.assertNotIn("通常30分钟", held)
         self.assertIn("next_min=3..15", held)
-        self.assertIn('"next_min":5', held)
+        self.assertIn('"next_min":15', held)
         self.assertNotIn("held_wait_timer", self.s.opening)
         self.assertEqual(self.item["template_hash"], self.s.opening["template_hash"])
 

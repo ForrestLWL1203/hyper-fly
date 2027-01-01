@@ -40,6 +40,9 @@ def _checkpoint(cp, event, batch):
     rt.pop("stop_flattened", None)
     rt.pop("handoff", None)
     rt.pop("paused_since", None)
+    if "plan_clock" in rt:
+        # A completed strategy's evidence and close notice cannot authorize another style.
+        rt["plan_clock"] = {}
     # The last acknowledged batch is the one immediately *before* the
     # StrategyChanged event. Its notice persists until a fresh decision
     # acknowledges it, even across a crash or an unanswered prompt.
@@ -82,6 +85,7 @@ def switch_strategy(root: Path, strategy: str, *, now: int, paused: bool) -> int
         cp = store.decision_checkpoint()
         rt = cp.get("runtime", {})
         check(cp.get("sources") == "live" and cp["now"] == state.now, "NO_LIVE_SESSION")
+        check(not rt.get("plan_clock", {}).get("baseline"), "BASELINE_LOCKED")
         check(not cp["in_flight"], "STRATEGY_REQUEST_IN_FLIGHT")
         previous = state.config.strategy
         check(previous and previous == rt.get("trader"), "STRATEGY_MISMATCH")

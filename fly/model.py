@@ -8,7 +8,10 @@ from .precision import CONTEXT, ZERO, decimal, lot, positive
 from .strategies import STRATEGIES
 
 # Commands retain their admission and matching semantics during journal replay.
-CURRENT_POSITION_POLICY = 10
+CURRENT_POSITION_POLICY = 11
+# Readers must also understand proposal.1 mandates and REVIEW_EXPIRED.
+# This is a release compatibility fence, never a new accepted command policy.
+LEDGER_REVISION = 12
 MODEL_REQUEST_BYTES = 256 * 1024
 # Keep half the model envelope for facts/history and allow 512 bytes per
 # uncompressed working order, including its references and pending receipt.
@@ -240,6 +243,16 @@ def validate_entry_trigger(trigger):
 
 def validate_command(p):
     base = "command_id decision_id account_version config_version snapshot_id valid_until_ms action"
+    # Guarded decisions can also manage rounds opened under an older order
+    # policy. Their explicit state is always bound to the observed round.
+    if "plan_state" in p:
+        check(p.get("action") != "OPEN" and "plan_id" in p
+              and p["plan_state"] in ("valid", "unknown", "invalid"), "BAD_PLAN_STATE")
+        base += " plan_state plan_id"
+    if "revoke_only" in p:
+        check(p["revoke_only"] is True and p.get("action") in ("ADD", "MANAGE")
+              and p.get("plan_state") in ("invalid", "unknown"), "BAD_PLAN_STATE")
+        base += " revoke_only"
     keys(
         p,
         base,
@@ -252,6 +265,9 @@ def validate_command(p):
     for name in ("account_version", "config_version", "valid_until_ms"):
         integer(p[name])
     action = p["action"]
+    if "revoke_only" in p:
+        keys(p, base)
+        return
     if "position_policy" in p:
         check(supports_policy(p), "INVALID_POSITION_POLICY")
     if action == "MANAGE":
@@ -309,7 +325,12 @@ def validate_command(p):
         check(p.get("direction") in ("LONG", "SHORT"), "INVALID_DIRECTION")
         plan = p.get("plan")
         if supports_policy(p, 10):
-            keys(plan, "stop_mark_px", "take_profit take_profits")
+            if isinstance(plan, dict) and "mandate" in plan:
+                from .decision.authorization import validate_envelope
+                keys(plan, "stop_mark_px mandate")
+                validate_envelope(p)
+            else:
+                keys(plan, "stop_mark_px", "take_profit take_profits")
         else:
             keys(plan, "allow_adverse_add max_added_qty", "take_profit take_profits stop_mark_px risk_usd")
             check(
@@ -448,6 +469,9 @@ class Event:
                 check(p["conflict"] is True and p["active"], "INVALID_CONFLICT")
         elif kind == "Control" and p.get("action") in MANUAL_ACTIONS.values():
             validate_manual(p)
+        elif kind == "Control" and p.get("action") == "REVIEW_EXPIRED":
+            keys(p, "action plan_id")
+            identifier(p["plan_id"])
         elif kind == "Control":
             keys(p, "action")
             check(

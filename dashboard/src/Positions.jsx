@@ -1,14 +1,15 @@
-import React, {Fragment, useRef} from "react";
+import React, {Fragment, useMemo} from "react";
 import {FiArrowUpRight, FiChevronRight, FiShield} from "react-icons/fi";
 import {Chip, Contract, Info, Pnl, Side} from "./shared";
 import {actionColors, labels, money, orderType, price, quantity, stamp} from "./data";
-import {fillProgress, positionStatus} from "./positionData.js";
+import {fillProgress, orderRows, orderStatus, positionStatus} from "./positionData.js";
 import "./positions.css";
 
 const statusColors = {held:"green", pending:"amber", closed:"gray", exiting:"orange"};
 
-function Columns({widths}) {
-  return <colgroup>{widths.map((width, i) => <col key={i} style={{width: width + "%"}}/>)}</colgroup>;
+function Columns({widths, phone}) {
+  return <colgroup>{widths.map((width, i) => <col key={i}
+    style={{"--col-width":width + "%", "--phone-width":phone[i] + "%"}}/>)}</colgroup>;
 }
 
 function Tag({action, resting}) {
@@ -18,13 +19,12 @@ function Tag({action, resting}) {
   </Chip>;
 }
 
-function Progress({filled, requested, cancelled}) {
+function Progress({filled, requested}) {
   const ratio = fillProgress(filled, requested);
   if (!ratio) return <span className="muted">—</span>;
   return <span className="pos-progress" title={quantity(filled) + " / " + quantity(requested) + " BTC"}>
     <progress max="100" value={ratio.percentage} aria-label="成交进度" aria-valuetext={ratio.label}/>
     <span className={ratio.percentage === 100 ? "positive" : ""}>{ratio.label}</span>
-    {cancelled && ratio.percentage < 100 && <small>余量已撤</small>}
   </span>;
 }
 
@@ -48,107 +48,94 @@ function Protection({p}) {
   </span>;
 }
 
-function Cancel({p, order, ask, locked}) {
-  return <button className="link negative" disabled={locked || !order.cancelable}
-    title={!order.cancelable ? "当前委托不可撤销" : undefined}
-    onClick={() => ask(p, order)}>撤单</button>;
+function OrderQuantity({order, fill}) {
+  const filled = order?.filled ?? fill.qty;
+  const requested = order?.qty ?? fill.requested;
+  const partial = Number(filled) > 0 && Number(filled) < Number(requested);
+  return <div className="pos-size">
+    <span>{quantity(filled)}{(order || partial) && <span className="muted"> / {quantity(requested)}</span>}</span>
+    {partial && <div className="pos-remainder">
+      <Progress filled={filled} requested={requested}/>
+      {order && <small>剩 {quantity(requested - filled)}</small>}
+    </div>}
+  </div>;
 }
 
-function Orders({p, orders, ask, locked}) {
-  const pending = orders.find(o => o.condition);
+function OrderLine({p, order, fill, ask, locked, showDecision}) {
+  const status = orderStatus(order, fill);
+  const cancel = order?.cancelable && !order.cancelling;
+  const decision = fill?.decisionId;
+  return <tr className={order ? "working" : undefined}>
+    <td><Tag action={fill?.action ?? order.action} resting={!!order}/></td>
+    <td><span className="pos-state">{status}</span></td>
+    <td><div className="pos-pair">
+      {order && <span><small>委</small>{price(order.price)}</span>}
+      {fill && <span><small>均</small>{price(fill.price)}</span>}
+    </div></td>
+    <td><OrderQuantity order={order} fill={fill}/></td>
+    <td><div className="pos-pair">
+      {order && <span>{order.condition ? "触发后 IOC" : order.execution}</span>}
+      {fill && <span>{orderType(fill.role)}</span>}
+    </div></td>
+    <td className="pos-fee">{money(fill?.fee)}</td>
+    <td>{fill ? <Pnl v={fill.pnl}/> : "—"}</td>
+    <td className="pos-when"><div className="pos-pair">
+      {order && <span>{fill && <small>委</small>}{stamp(order.at,"full")}</span>}
+      {fill && <span>{order && <small>成</small>}{stamp(fill.at,"full")}</span>}
+    </div></td>
+    <td><div className="pos-actions">
+      {decision && <button className="link" aria-label="查看关联决策"
+        onClick={() => showDecision(decision)}>决策<FiArrowUpRight size={13}/></button>}
+      {cancel && <button className="link negative" disabled={locked}
+        onClick={() => ask(p, order)}>撤单</button>}
+      {!decision && !cancel && "—"}
+    </div></td>
+  </tr>;
+}
+
+function OrderTable({p, detail, ...props}) {
+  const rows = useMemo(() => orderRows(detail), [detail]);
   return <>
     <div className="pos-heading">
-      <b>活动委托</b>
-      {pending && <span className="muted">本地待触发 · HL 成交价{pending.condition} · {stamp(pending.expires,"full")} 到期</span>}
+      <b>订单明细</b>
       <Protection p={p}/>
-    </div>
-    <table className="pos-lines pos-orders" aria-label="活动委托">
-      <Columns widths={[14,8,11,14,16,14,14,9]}/>
-      <thead><tr>
-        <th>委托时间</th><th>类型</th><th>委托价</th><th>已成交 / 委托量 ({p.symbol})</th>
-        <th>成交进度</th><th>剩余数量 ({p.symbol})</th><th>执行方式</th><th>操作</th>
-      </tr></thead>
-      <tbody>{orders.map(o => <tr key={o.id}>
-        <td className="pos-when">{stamp(o.at,"full")}</td>
-        <td className="pos-kind"><Tag action={o.action} resting/></td>
-        <td className="pos-value">{price(o.price)}</td>
-        <td className="pos-fill-qty">
-          {quantity(o.filled)}
-          <span className="muted"> / {quantity(o.qty)}</span>
-        </td>
-        <td className="pos-rate"><Progress filled={o.filled} requested={o.qty}/></td>
-        <td className="pos-left">
-          {quantity(o.qty - o.filled)}
-        </td>
-        <td className="pos-execution" title={o.execution === "GTC" ? "限价内立即吃单，余量挂单。按每次实际成交方式计费。" : undefined}>{o.condition ? "触发后 IOC" : orderType(o.execution)}</td>
-        <td className="pos-command"><Cancel {...{p,order:o,ask,locked}}/></td>
-      </tr>)}</tbody>
-    </table>
-  </>;
-}
-
-function Fills({p, detail, showDecision}) {
-  return <>
-    <div className="pos-heading">
-      <b>成交明细</b>
-      {!detail.orders.length && <Protection p={p}/>}
-      <span className="pos-totals">
+      {!!detail.fills.length && <span className="pos-totals">
         <span>已实现 <Pnl v={detail.realized}/></span>
         <span>手续费 {money(detail.fees)}</span><span>资金费 {money(detail.funding,true)}</span>
-      </span>
+      </span>}
     </div>
-    <table className="pos-lines pos-fills" aria-label="成交明细">
-      <Columns widths={[14,8,11,14,16,9,8,11,9]}/>
+    {detail.orders.filter(o => o.condition).map(o =>
+      <div key={o.id} className="pos-condition">触发条件 · HL 成交价{o.condition} · {stamp(o.expires,"full")} 到期</div>)}
+    <table className="pos-lines" aria-label="订单明细">
+      <Columns widths={[8,9,13,16,11,9,11,14,9]} phone={[6.6,6.4,9.3,12.2,15,14,11,15,10.5]}/>
       <thead><tr>
-        <th>成交时间</th><th>操作</th><th>成交均价</th><th>成交量 ({p.symbol})</th><th>成交进度</th>
-        <th>成交方式</th><th>手续费</th><th>净盈亏变动</th><th>关联决策</th>
+        <th>类型</th><th>状态</th><th><span className="pos-long">委托价 / 成交均价</span><span className="pos-short">价格</span></th>
+        <th>已成交 / 委托量<span className="pos-long"> ({p.symbol})</span></th><th>执行方式</th>
+        <th>手续费</th><th>净盈亏变动</th><th>委托 / 成交时间</th><th>操作</th>
       </tr></thead>
-      <tbody>{detail.fills.map((f,i) => <tr key={f.at+"-"+i}>
-        <td className="pos-when">{stamp(f.at,"full")}</td>
-        <td className="pos-kind"><Tag action={f.action}/></td>
-        <td className="pos-value">{price(f.price)}</td>
-        <td className="pos-fill-qty">{quantity(f.qty)}</td>
-        <td className="pos-rate"><Progress filled={f.qty} requested={f.requested} cancelled={f.cancelled}/></td>
-        <td className="pos-execution">{orderType(f.role)}</td>
-        <td className="pos-fee">{money(f.fee)}</td>
-        <td className="pos-net"><Pnl v={f.pnl}/></td>
-        <td className="pos-command">
-          {f.decisionId ? <button className="link" aria-label="查看关联决策"
-            onClick={() => showDecision(f.decisionId)}>查看<FiArrowUpRight size={13}/></button> : "—"}
-        </td>
-      </tr>)}</tbody>
+      <tbody>{rows.map(({order, fill}, i) =>
+        <OrderLine key={order?.id ?? fill.id ?? i} {...{p,order,fill,...props}}/>)}</tbody>
     </table>
   </>;
 }
 
-function Details({p, detail, detailError, retryDetail, ...props}) {
+function Details({detail, detailError, retryDetail, ...props}) {
   if (detailError) return <div className="pos-info" role="alert">
     {detailError}{retryDetail && <button className="link" onClick={retryDetail}>重试</button>}
   </div>;
   if (!detail) return <div className="pos-info" role="status">正在读取明细…</div>;
   if (!detail.orders.length && !detail.fills.length) return <div className="pos-info">暂无委托或成交明细</div>;
-  return <>
-    {!!detail.orders.length && <Orders orders={detail.orders} p={p} {...props}/>}
-    {!!detail.fills.length && <Fills detail={detail} p={p} showDecision={props.showDecision}/>}
-  </>;
+  return <OrderTable detail={detail} {...props}/>;
 }
 
-function RowAction({p, show, shown, detail, ask, locked}) {
+function RowAction({p, show, shown, ask, locked}) {
   if (p.status === "held") return <button className="link negative" disabled={locked || p.price == null}
     title={p.price == null ? "暂无有效标记价" : undefined} onClick={() => ask(p)}>平仓</button>;
-  if (p.status === "pending" && shown && detail?.orders.length === 1) {
-    return <Cancel p={p} order={detail.orders[0]} ask={ask} locked={locked}/>;
-  }
   return <button className="link" onClick={show}>{shown ? "收起" : "详情"}</button>;
 }
 
 function Position({p, shown, toggle, ...props}) {
-  const details = useRef(null);
   const show = () => toggle(p.id);
-  const showOrders = () => {
-    if (!shown) show();
-    else details.current?.scrollIntoView({block:"nearest"});
-  };
   const closed = p.status === "closed", pending = p.status === "pending";
   return <Fragment>
     <tr className={"main-row position-row" + (shown ? " expanded" : "")}
@@ -166,13 +153,9 @@ function Position({p, shown, toggle, ...props}) {
       </td>
       <td className="pos-price"><b>{price(p.price)}</b></td>
       <td className="pos-notional">{closed ? <span className="muted">—</span> : <b>{money(p.notional)}</b>}</td>
-      <td className="pos-associated">
-        {p.pending > 0 ? <button className="pos-count" aria-label={"查看 " + p.pending + " 笔关联挂单"}
-          onClick={showOrders}>{p.pending}</button> : <span className="muted">0</span>}
-      </td>
       <td className="pos-protect">
         {closed ? <span className="muted">—</span> : <span className="stack">
-          <span title={p.tp == null ? undefined : "多档止盈显示下一档，展开可查看活动委托。"}><small className="positive">盈</small>{p.tp == null ? "未设置" : price(p.tp)}</span>
+          <span title={p.tp == null ? undefined : "多档止盈显示下一档，展开可查看各档委托。"}><small className="positive">盈</small>{p.tp == null ? "未设置" : price(p.tp)}</span>
           <span><small className="negative">损</small>{price(p.stop)}</span>
         </span>}
       </td>
@@ -185,21 +168,22 @@ function Position({p, shown, toggle, ...props}) {
       </td>
       <td className="pos-action"><RowAction {...{p,show,shown,...props}}/></td>
     </tr>
-    {shown && <tr className="detail-row"><td colSpan={13}>
-      <div className="pos-detail" ref={details}><Details p={p} {...props}/></div>
+    {shown && <tr className="detail-row"><td colSpan={12}>
+      <div className="pos-detail"><Details p={p} {...props}/></div>
     </td></tr>}
   </Fragment>;
 }
 
 export function Positions({rows, expanded, ...props}) {
   return <table className="main-grid inventory" aria-label="持仓记录">
-    <Columns widths={[2.6,6,7.3,6.3,10,8.6,9,9.2,6.8,9.3,8,11.3,5]}/>
+    <Columns widths={[2.7,6.3,8,7,10,9.5,9.5,10,10,9,12,6]}
+      phone={[3,6.5,8,7.5,11.5,9.5,9,9.5,10,8.5,11,6]}/>
     <thead><tr>
       <th aria-label="展开"></th><th>合约</th><th>方向 / 杠杆</th><th>状态</th>
       <th>数量 (BTC)<Info text="持仓显示实际数量，已平仓显示累计入场量。开仓挂单未完成时，进度按已成交量与原委托量计算。"/></th>
       <th>委托 / 开仓均价</th><th>标记 / 平仓价</th>
       <th>名义敞口<Info text="按实际持仓数量和标记价计算。未成交的委托不计入。"/></th>
-      <th>关联挂单</th><th>止盈 / 止损</th>
+      <th>止盈 / 止损</th>
       <th>盈亏<Info text="持仓显示浮动盈亏，已平仓显示扣除手续费并计入资金费的回合净盈亏。"/></th>
       <th>开 / 平仓时间</th><th>操作</th>
     </tr></thead>

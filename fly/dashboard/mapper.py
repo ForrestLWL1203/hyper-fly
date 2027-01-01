@@ -151,10 +151,16 @@ def position(detail, index, inventory):
         row = pick(o, "id action at execution price qty filled cancelable")
         if o.get("condition"):
             row.update(pick(o, "condition expires"))
+        elif o.get("submitting") is True:
+            row["submitting"] = True
+        elif o.get("cancelling") is True:
+            row["cancelling"] = True
         orders.append(row)
     fills = []
     for f in detail["fills"]:
-        row = pick(f, "action at price qty requested role fee pnl")
+        # The same order may have executions and a live remainder. Only the
+        # order ID can safely join them, including equal-price ladder legs.
+        row = pick(f, "id action at price qty requested role fee pnl")
         if f.get("cancelled"):
             row["cancelled"] = True
         if cid := index.link(f.get("decisionId")):
@@ -166,13 +172,12 @@ def position(detail, index, inventory):
     return result
 
 
-_DECISION = "at trigger action symbol side leverage tokens latency"
+_DECISION = "at trigger stage action symbol side leverage method conditional tokens latency"
 
 
 def _decision_fields(source, fields):
     row = pick(source, _DECISION + fields)
-    # Explicit null means the engine skipped execution on stale quotes. It is
-    # distinct from both a completed WAIT and an unsuccessful instruction.
+    # Explicit null covers a superseded SKIP or a neutral unexecuted WAIT.
     if "success" in source and (source["success"] is None or type(source["success"]) is bool):
         row["success"] = source["success"]
     return row
@@ -184,7 +189,7 @@ def decisions(page, index):
         for source in page["rows"]
     ]
     result = dict(
-        rows=rows, page=page["page"], counts=pick(page["counts"], "all trades WAIT REVIEW issues")
+        rows=rows, page=page["page"], counts=pick(page["counts"], "all trades WAIT REVIEW issues PLAN HOLD CLOSE SKIP")
     )
     if page.get("until"):
         result["until"] = page["until"]
@@ -194,7 +199,7 @@ def decisions(page, index):
 def decision(item, positions):
     if not item:
         return None
-    result = _decision_fields(item, " reason result model inputTokens outputTokens")
+    result = _decision_fields(item, " reason result model inputTokens outputTokens basis horizonMin")
     if item.get("positionId") in positions:
         result["positionId"] = item["positionId"]
     return result

@@ -141,7 +141,10 @@ def _request(worker, prepared, out, applied, clock, retired):
         if retired.is_set():
             return None
         return model.call(
-            profile, prepared["request"], costs, call_limit=single, now_ms=now, cancelled=retired.is_set
+            profile, prepared["request"], costs, call_limit=single, now_ms=now,
+            cancelled=retired.is_set,
+            attribution=dict(session=prepared["brief"]["session"],
+                             trader=prepared["brief"].get("strategy") or "baseline", purpose="REVIEW"),
         )
 
 
@@ -155,7 +158,7 @@ class ReviewLoop:
         self.out, self.hours = out, hours
         self.cadence = cadence
         self.ask_ai, self.waiting = ask_ai, None
-        self.last_cut = self.claimed_ms = self.retry_after = 0
+        self.last_cut = self.attempt_cut = self.claimed_ms = self.retry_after = 0
         self.empty_at = None
         self.checked = self.mirrored = None
         self.loaded = False
@@ -207,7 +210,8 @@ class ReviewLoop:
         session = actor.recorder.session
         if not self.loaded:
             saved = await asyncio.to_thread(history.latest, self.out, session)
-            self.last_cut, self.claimed_ms = await asyncio.to_thread(
+            self.last_cut = saved["end_ms"] if saved else 0
+            self.attempt_cut, self.claimed_ms = await asyncio.to_thread(
                 history.last_attempt, self.out, session
             )
             if self._retired.is_set() or not _running(actor):
@@ -257,6 +261,8 @@ class ReviewLoop:
                 return
             state = actor.state
             end = state.now
+            if end <= self.attempt_cut:
+                return
             # The latest committed millisecond is deliberately excluded. Its
             # decisions, fills and closes only count after the clock advances.
             progress = (
@@ -271,6 +277,8 @@ class ReviewLoop:
                 return
             cutoff = max(start, end - 24 * HOUR)
             schedule = self.cadence.details(reason)
+            if cutoff < self.attempt_cut:
+                schedule["unreviewed_end_ms"] = self.attempt_cut
             if cutoff > start:
                 schedule["omitted_before_ms"] = cutoff
             options = dict(start_ms=cutoff, schedule=schedule)
@@ -279,11 +287,14 @@ class ReviewLoop:
             diagnostics.emit("REVIEW_DUE", reason=reason, time_ms=end)
         else:
             end = boundary(now, self.hours)
-            if self.checked == end or end <= self._start(actor) or actor.state.now < end:
+            if self.checked == end or end <= max(self._start(actor), self.attempt_cut) or actor.state.now < end:
                 return
             self.checked = end
         owner = _owner(actor)
 
+        settings = getattr(actor.worker, "review_settings", None)
+        if settings:
+            options["billing"] = settings[1:3]
         try:
             prepared = await asyncio.to_thread(
                 history.prepare, self.out, hours=self.hours, end_ms=end, **options
@@ -365,16 +376,28 @@ class ReviewLoop:
                 reason=receipt["status"] if not reply else "STALE_OR_NO_ROLLBACK",
             )
             return
-        await asyncio.to_thread(
-            history.commit, self.out, prepared, canonical(reply), now_ms=clock(), owner=owner
-        )
+        try:
+            await asyncio.to_thread(
+                history.commit, self.out, prepared, canonical(reply), now_ms=clock(), owner=owner
+            )
+        except ValueError as exc:
+            code = str(exc)
+            diagnostics.emit(
+                "REVIEW_NOT_APPLIED", "WARNING", snapshot_id=prepared["request"]["id"],
+                reason=code if code in {
+                    "REVIEW_NO_CHANGE", "INVALID_REVIEW_NOTE", "REVIEW_NOT_COMPARABLE",
+                    "FIXED_REVIEW_STRATEGY", "WRONG_REVIEW_STRATEGY", "STALE_REVIEW", "DUPLICATE_REVIEW",
+                } else "REVIEW_COMMIT_INVALID",
+            )
+            raise
         proposal = await asyncio.to_thread(history.latest, self.out, session)
         if proposal and active():
             actor.pending_review = proposal
             if self.cadence:
                 # Successful reviews consume their window even when the position
                 # remains open and the new prompt never reaches activation.
-                self.last_cut, self.claimed_ms = await asyncio.to_thread(
+                self.last_cut = proposal["end_ms"]
+                self.attempt_cut, self.claimed_ms = await asyncio.to_thread(
                     history.last_attempt, self.out, session
                 )
             self.loaded = True

@@ -5,7 +5,7 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation, localcontext
 
 from fly.add_guard import FRACTION, WINDOW_MS, allowance
-from fly.ledger import Account, value_account
+from fly.ledger import Account, round_prices, value_account
 from fly.margin import liquidation_price, max_leverage
 from fly.execution_plan import pending_change, restore_room
 from fly.matching import match_ioc
@@ -66,6 +66,8 @@ _REASONS = {
     "ADD_LIMIT": "超过加仓量",
     "ADD_NOT_ALLOWED": "加仓未授权",
     "PLAN_INVALID": "计划失效",
+    "PLAN_UNKNOWN": "计划依据待确认，已冻结增仓",
+    "MISSING_PLAN_STATE": "缺少明确的计划有效性判断",
     "EXPOSURE_LIMIT": "敞口超限",
     "MARGIN_SHORTFALL": "保证金不足",
     "MIN_NOTIONAL": "低于最小名义额",
@@ -484,6 +486,8 @@ def _protection(state, live, add_left, adverse_left, *, compact=False):
             text += f" 若按硬线成交余仓估净{_n(estimate, 6)}USD(含交易费，未计滑点和资金费)"
     if p.adjustment:
         text += " 组合调仓待撤妥并重验"
+    if p.mandate:
+        return text + (" 原计划增量已撤权" if p.mandate["revoked"] else " 仅原计划可增仓")
     if compact and p.ladder and (targets := remaining_targets(state, _n)):
         text += targets
     elif p.ladder and p.started_ms is None:
@@ -503,6 +507,10 @@ def _protection(state, live, add_left, adverse_left, *, compact=False):
         return text + " 防御减仓期间禁增仓"
     if state.config.strategy and pending_change(live):
         return text + " 待减仓或撤单确认，暂禁增仓"
+    if p.validity == "invalid":
+        return text + " 原计划失效，禁止增仓"
+    if p.validity == "unknown":
+        return text + " 增仓冻结，额度仅供重新授权试算"
     if p.dynamic_add:
         if state.manage_paused:
             text += " 禁独立加仓"
@@ -545,6 +553,8 @@ def _actions(state, available, reducible, add_left, risk, cancelable, adverse_le
         if a.qty:
             if (
                 increase
+                and not p.mandate
+                and p.validity != "invalid"
                 and not p.trim_pending
                 and not (state.config.strategy and pending_change(state.live()))
                 and not p.protection_hold
@@ -620,6 +630,12 @@ def _changes(state, records, refs):
         text = None
         if kind == "FILL" and row is groups[oid][-1]:
             text = _fills(state, state.orders[oid], ref, groups[oid])
+        elif kind == "PLAN_VALIDITY":
+            text = f"计划状态{row['previous']}→{row['validity']}"
+        elif kind == "MANDATE_BOUNDARY":
+            text = f"原计划边界触发 {code}" + (f" 观察价{_n(row['px'])}" if "px" in row else "")
+        elif kind == "MANDATE_REVOKED":
+            text = f"原计划增量已撤权 {code}"
         elif kind == "PLAN_ABORTED":
             text = f"调仓后续未下单({reason})，已撤及已收紧有效"
         elif kind == "PLAN_APPLIED":
@@ -714,6 +730,37 @@ def _reserves(state, live):
                 )
             )
     return result
+
+
+def _last_exit(state, last):
+    """Facts survive subsequent WAITs and expired entry authorizations."""
+    if not last.get("plan_id") or last["plan_id"] == state.seed_plan:
+        return None
+    trades = []
+    for fill in reversed(state.fills):
+        if fill["plan_id"] != last["plan_id"]:
+            break
+        trades.append(fill)
+    trades.reverse()
+    prices = round_prices(trades)
+    if not prices:
+        return None
+    final = state.orders[trades[-1]["order_id"]]
+    reason = last["reason"]
+    if reason == "FLAT":
+        reason = "TP" if final.origin in ("TP", "TP_LADDER") else final.usage or final.action
+    side = "多" if trades[0]["side"] > 0 else "空"
+    fees = sum((f["fee"] for f in trades), ZERO)
+    text = (
+        f"上轮{side}仓{_ACTION.get(reason, '退出')} 距今{(state.now - last['closed_ms']) // 60000}分钟"
+        f" 加权进出均价{_n(prices['entry_avg'], 6)}→{_n(prices['exit_avg'], 6)}"
+        f" 全程手续费{_n(fees)} 账本净{_n(last['net'])}USD"
+    )
+    if last.get("uncertain"):
+        text += "（行情有缺口，不作绩效比较）"
+    if reason == "TP":
+        text += " 同向重开说明新增依据，核算再次进出成本，勿机械追回"
+    return text
 
 
 def _last_stop(state):
@@ -853,7 +900,7 @@ def _contract_line(state, view):
     return text + f" 现仓强平标记价≈{_n(price, 2)} 距标记{_n(distance, 2)}%"
 
 
-def _strategy_lines(state, view, increases, item):
+def _strategy_lines(state, view, increases, item, strategy_since):
     cfg, a, p = state.config, state.account, state.plan
     trial = exit_estimate(state)
     closed = trial["closed_net"]
@@ -865,13 +912,14 @@ def _strategy_lines(state, view, increases, item):
     recent = [
         row for row in state.rounds[-3:]
         if type(row.get("closed_ms")) is int and 0 <= state.now - row["closed_ms"] <= 12 * 3_600_000
+        and row.get("opened_ms", 0) >= strategy_since
     ]
     if recent:
         text += " 12h内最近回合净(旧→新)" + "/".join(
             "未知" if row.get("uncertain", True) else _n(row.get("net"), 4) for row in recent
         )
         if any(row.get("uncertain", True) for row in recent):
-            text += " 未知表示已平有行情缺口，不能比较"
+            text += " 未知表示行情有缺口，不计绩效比较"
     if p:
         text += f" 回合起始{_n(p.start_equity)}"
         text += f" 首仓≤{_n(cfg.first_multiple)}倍即{_n(p.start_equity * cfg.first_multiple)}"
@@ -902,18 +950,25 @@ def _strategy_lines(state, view, increases, item):
         if not p.primary_intent and not a.qty:
             reserved += max(0, sum(o.opening for o in increases) - 1)
         used = len(p.adverse_intents)
-        adverse_left = max(0, cfg.adverse_limit - used - reserved) if p.adverse else 0
-        text += f" 已用{used} 预占{reserved} 可用{adverse_left}"
+        adverse_left = (max(0, cfg.adverse_limit - used - reserved)
+                        if p.adverse and p.validity != "invalid" else 0)
+        text += f" 已用{used} 预占{reserved}"
+        if not p.mandate:
+            text += f" 可用{adverse_left}"
     lines = [text]
     if not p:
-        if stop := _last_stop(state):
-            lines.append(stop)
+        if state.rounds and state.rounds[-1].get("opened_ms", 0) >= strategy_since:
+            if stop := _last_stop(state):
+                net = state.rounds[-1].get("net")
+                lines.append(stop + (f" 账本净{_n(net)}USD" if net is not None else ""))
+            elif recent and recent[-1] is state.rounds[-1] and (exit_line := _last_exit(state, recent[-1])):
+                lines.append(exit_line)
     elif a.qty:
         lines.append(_exit_lines(state, trial, item, view["unrealized"]))
         if p.trim:
             status = "执行中" if p.trim_pending else "待触发"
             lines.append(f"防御减仓{status} 标记{p.trim['mark_px']} 剩余{p.trim['qty']}BTC")
-        if p.adverse and adverse_left and not (p.exit_reason or p.trim_pending) and state.mode == "RUNNING":
+        if p.adverse and adverse_left and not (p.mandate or p.exit_reason or p.trim_pending) and state.mode == "RUNNING":
             pace = allowance(state, increases)
             lines.append(
                 f"近{WINDOW_MS // 60000}分钟逆势已成{_n(pace.filled)} 在途{_n(pace.pending)}"
@@ -948,7 +1003,7 @@ def _strategy_lines(state, view, increases, item):
     return lines, adverse_left
 
 
-def project(state: State, records, excursions=(), *, compact=False) -> dict:
+def project(state: State, records, excursions=(), *, compact=False, strategy_since=0) -> dict:
     """Project only current facts and the unacknowledged Store.records interval."""
     with localcontext(CONTEXT):
         cfg, a, p = state.config, state.account, state.plan
@@ -1025,7 +1080,7 @@ def project(state: State, records, excursions=(), *, compact=False) -> dict:
         adverse_left = None
         if cfg.strategy:
             increases = [o for o in possible if not o.reduce_only]
-            extra, adverse_left = _strategy_lines(state, view, increases, item)
+            extra, adverse_left = _strategy_lines(state, view, increases, item, strategy_since)
             lines.extend(extra)
         elif a.qty:
             lines.append(_performance(state, item, view["unrealized"]))

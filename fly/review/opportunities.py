@@ -6,6 +6,7 @@ from heapq import heappop, heappush
 
 from fly.market.reviews import WATCH_CHECKS
 from fly.precision import CONTEXT
+from .proposals import supplement
 
 
 _HORIZONS = {"after_15m_bps": 900_000, "after_1h_bps": 3_600_000}
@@ -213,9 +214,10 @@ class OpportunityProbe:
             rested_ms=last.accepted_ms,
             reason=last.reason,
         )
-        row = next((r for r in rows if r["command_id"] == cid), None)
+        row = next((r for r in reversed(rows) if r.get("proposal_id", r["command_id"]) == cid), None)
         if row:
             example["why"] = (row.get("notes") or {}).get("why")
+            cid = row["command_id"]
         example.update(self._samples.get(cid, {}))
         return example
 
@@ -240,7 +242,7 @@ class OpportunityProbe:
                 outcomes[row["action"] if accepted else "REJECTED"] += 1
             for step in (row.get("notes") or {}).get("candidates", ()):
                 revisions[step["status"]] += 1
-            if row["held"] or row["action"] != "WAIT" or not accepted:
+            if row["held"] or row["action"] != "WAIT" or not accepted or supplement(row):
                 continue
             actions = row.get("actions")
             if not actions:
@@ -277,6 +279,7 @@ class OpportunityProbe:
                 dict(
                     sample,
                     command_id=row["command_id"],
+                    **({"wave": row["wave"]} if "wave" in row else {}),
                     style_hash=row["style_hash"],
                     why=notes.get("why"),
                     review=notes.get("review"),

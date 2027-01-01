@@ -50,6 +50,10 @@ def _order(o, exiting):
         t = o.trigger
         row["condition"] = f"{trigger_path(t)} · 已达 {o.trigger_step}/{1 + len(t.get('then', ()))}"
         row["expires"] = o.created_ms + t["ttl_ms"]
+    elif o.status == "PENDING":
+        row["submitting"] = True
+    elif o.status == "CANCEL_PENDING":
+        row["cancelling"] = True
     return row
 
 

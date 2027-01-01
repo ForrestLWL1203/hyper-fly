@@ -22,6 +22,7 @@ test("preview pages match the small read contract and omit withdrawn entries", (
   const detail = api("/demo-api/position?id=" + page.rows[0].id);
   assert.equal(detail.orders.length, 2);
   assert.equal(detail.fills.length, 3);
+  assert.ok(detail.fills.every(f => f.id));
   assert.ok(detail.fills.every(f => !("source" in f) && !("note" in f)));
   const last = api("/demo-api/positions?page=99");
   assert.equal(last.page, 3);
@@ -65,6 +66,33 @@ test("preview filters and page jumps stay within the latest 100 decisions", () =
   assert.equal(last.rows.at(-1).id, "99");
   assert.equal(read("/demo-api/decisions?kind=trades").rows.length, 0);
   assert.equal(read("/demo-api/decisions?until=" + (now-99)).counts.all, 0);
+});
+
+test("four call stages share one window, outcomes remain independently filterable", () => {
+  const load = kind => api("/demo-api/decisions?kind=" + kind);
+  const {counts} = load("all");
+  const stages = ["PLAN","HOLD","CLOSE","REVIEW"];
+  assert.equal(stages.reduce((sum,k)=>sum+counts[k],0),counts.all);
+  for (const stage of stages) {
+    const {rows} = load(stage);
+    assert.ok(rows.length && rows.every(d=>d.stage===stage));
+  }
+  const trial = load("PLAN").rows.find(d=>d.action==="PREVIEW");
+  assert.equal(trial.method,"突破延续");
+  assert.equal(trial.horizonMin,undefined);
+  const quote = api("/demo-api/decision?id="+trial.id);
+  assert.equal(quote.positionId,undefined);
+  assert.equal(quote.horizonMin,180);
+  assert.match(quote.result,/尚未授权/);
+  const [skip] = load("SKIP").rows;
+  assert.equal(skip.success,null);
+  assert.equal(skip.action,"SKIP");
+  assert.equal(skip.symbol,undefined);
+  for (const group of ["issues","trades"]) assert.ok(!load(group).rows.some(d=>d.id===skip.id));
+  const detail = api("/demo-api/decision?id="+skip.id);
+  assert.equal(detail.success,null);
+  assert.match(detail.result,/未提交交易/);
+  assert.equal(detail.tokens,skip.tokens);
 });
 
 test("Vite preview middleware has no SSE, write, or live fallback", () => {

@@ -24,6 +24,16 @@ def parse(row, **kwargs):
 
 
 class ReviewProtocolTests(unittest.TestCase):
+    def test_report_punctuation_and_empty_non_revision_do_not_relax_guidance(self):
+        evidence = "已平2笔×0.1 BTC｜手续费偏高;波动±3BP " + "核对" * 50
+        for action in ("KEEP", "REVERT"):
+            row = dict(REVIEW, action=action, guidance=" ", evidence=evidence)
+            self.assertEqual(parse(row), dict(row, guidance=None))
+        with self.assertRaises(ValueError):
+            parse(dict(REVIEW, guidance=evidence))
+        with self.assertRaises(ValueError):
+            parse(dict(REVIEW, check="检查成交|开仓。"))
+
     def test_terms_match_fee_input_and_prohibitions_are_kept_verbatim(self):
         for text in (
             "结合maker/taker费用评估净收益。",
@@ -148,7 +158,7 @@ class ReviewProtocolTests(unittest.TestCase):
                     parse(dict(REVIEW, **{field: text}))
         for field in ("evidence", "check"):
             with self.assertRaisesRegex(ValueError, "^INVALID_REVIEW_NOTE$"):
-                parse(dict(REVIEW, **{field: "检查盘口" * 21}))
+                parse(dict(REVIEW, **{field: "检查盘口" * 41}))
 
     def test_guidance_rejects_overrides_injections_and_orders_anywhere(self):
         for text in (

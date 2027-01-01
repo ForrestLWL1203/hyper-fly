@@ -91,6 +91,8 @@ export function createDemo(strategy = 'aggressive', now = Date.now()) {
     const inputTokens = (review ? 3138 : 1736) + (i * 173) % 617;
     const outputTokens = (review ? 1182 : 289) + (i * 79) % 346;
     const row = {
+      stage: review ? 'REVIEW' : action === 'OPEN' || !p ? 'PLAN' : 'HOLD',
+      ...(p ? {method:p.method, basis:p.basis, horizonMin:p.horizonMin} : {}),
       id: prefix + '-D' + (4100 + i), time, action, trigger, outcome, reason,
       planId: p?.id ?? null, side: p?.side ?? null, qty: null, price: null,
       execution: null, stop: p?.stop ?? null, leverage: p?.leverage ?? null,
@@ -156,53 +158,39 @@ export function createDemo(strategy = 'aggressive', now = Date.now()) {
   if (fast) {
     // Two partial fills share the same initial intent. All amounts use the weighted entry.
     const p = position('held', 'LONG', ago(86), 87240, 0.075, 85420);
+    Object.assign(p, {method:'突破延续', basis:'4h', horizonMin:180});
+    decision(null, ago(87.4), '空仓定时规划', 'PREVIEW', '已完成', '突破前高后回踩，试算入场与加仓成本。',
+      {method:p.method, basis:p.basis, horizonMin:p.horizonMin});
     p.reason = '突破回踩后主动买盘恢复，分批建立多仓。';
-    const start = decision(p, ago(87.25), '价格提醒', 'OPEN', '已成交', p.reason,
+    const start = decision(p, ago(87.25), '补充同一份计划', 'OPEN', '已成交', p.reason,
       { qty: 0.04, price: 86520, execution: 'ALO', detail: '以 4 小时突破为依据，回踩跌破前低时退出。' });
     const initial = order(p, 'OPEN', 86520, 0.04, 'ALO', start);
     fill(p, initial, p.opened, 'AI', '首单部分成交', 0.025);
     fill(p, initial, p.opened + 6800, 'AI', '首单余量成交', 0.015);
-    decision(p, ago(73.25), '定时唤醒', 'WAIT', '已执行', '短时缩量，价格仍在突破位上方。', {
-      detail: '关注下一次回踩时买单能否继续承接。', nextMin: 12,
-    });
+    decision(p, p.opened + 1000, '首笔成交', 'WAIT', '已执行', '首仓成交，突破位仍有买盘承接。');
     p.stop = 87480;
-    const add = decision(p, ago(59.75), '成交放量', 'ADD', '已成交',
-      '主动买入放量，抬高保护价后加仓。', { qty: 0.05, price: 87816, execution: 'IOC' });
-    event(p, add.time + add.latency, 'PROTECT', '程序', '加仓前同步收紧保护', { price: p.stop, decisionId: add.id });
-    const addOrder = order(p, 'ADD', add.price, add.qty, add.execution, add);
-    fill(p, addOrder, addOrder.at, 'AI', '突破后顺势加仓');
-    const take = decision(p, ago(38.5), '价格提醒', 'REDUCE', '已成交',
-      '接近前高，追买放缓，先兑现部分利润。', { qty: 0.015, price: 88510, execution: 'IOC' });
-    const reduceOrder = order(p, 'REDUCE', take.price, take.qty, take.execution, take);
-    fill(p, reduceOrder, reduceOrder.at, 'AI', '部分止盈');
+    // Execution of an authorized leg is not another AI call.
+    event(p, ago(59.75), 'PROTECT', '程序', '加仓前同步收紧保护', {price:p.stop, decisionId:start.id});
+    const addOrder = order(p, 'ADD', 87816, 0.05, 'IOC', start, ago(59.74));
+    fill(p, addOrder, addOrder.at, '程序', '突破后顺势加仓');
+    const reduceOrder = order(p, 'REDUCE', 88510, 0.015, 'IOC', start, ago(38.5));
+    fill(p, reduceOrder, reduceOrder.at, '程序', '部分止盈');
     for (let at = Math.ceil(p.opened / HOUR) * HOUR; at <= now; at += HOUR) {
       settleFunding(p, at, at < addOrder.at ? 0.04 : at < reduceOrder.at ? 0.09 : 0.075);
     }
-    p.stop = 87860;
-    const protect = decision(p, ago(26.75), '定时唤醒', 'PROTECT', '已执行',
-      '回踩低点抬高，上移止损保护浮盈。', { detail: '标记价保护从 87,480 收紧至 87,860，覆盖剩余多仓。' });
+    p.stop = 88020;
+    const protect = decision(p, ago(26), '预设管理条件满足', 'PROTECT', '已执行',
+      '回踩低点抬高，上移止损保护浮盈。');
     event(p, protect.time + protect.latency, 'PROTECT', 'AI', '上移止损保护浮盈', { price: p.stop, decisionId: protect.id });
     p.tp = 89680;
-    const tp = decision(p, ago(18.25), '定时唤醒', 'CLOSE', '已挂单',
-      '前高附近卖单集中，在阻力下沿挂出止盈单。', { qty: p.qty, price: p.tp, execution: 'ALO' });
-    order(p, 'TP', p.tp, p.qty, 'ALO', tp, undefined, '挂单中');
-    p.stop = 88020;
-    const bid = decision(p, ago(7.25), '价格提醒', 'ADD', '已挂单',
-      '回踩时买盘仍有承接，在支撑上方等限价成交。', {
-        qty: 0.012, price: 88420, execution: 'ALO', nextMin: 6,
-        detail: '保护价已上移至 88,020。若买盘撤退且卖出加速，撤回加仓委托。',
-      });
-    order(p, 'ADD', bid.price, bid.qty, 'ALO', bid, undefined, '挂单中');
-    event(p, bid.time + bid.latency, 'PROTECT', '程序', '挂单前同步收紧保护', { price: p.stop, decisionId: bid.id });
-    decision(p, ago(1.25), '定时唤醒', 'WAIT', '已执行',
-      '主动买盘仍占优，维持多仓和现有委托。', {
-        detail: '近 15 分钟成交量较前一窗口增加 18%，上方卖压尚未突破。继续观察回踩时支撑能否守住。', nextMin: 8,
-      });
+    order(p, 'TP', p.tp, p.qty, 'ALO', start, ago(38.4), '挂单中');
+    order(p, 'ADD', 88420, 0.012, 'ALO', start, ago(7.25), '挂单中');
     p.pnl = round((MARK - p.entry) * p.qty);
   } else {
     const p = position('pending', 'SHORT', ago(6.2), 89180, 0.009, 90260);
+    Object.assign(p, {method:'区间交易', basis:'1h', horizonMin:60});
     p.reason = '反弹接近上方阻力，等待挂空成交。';
-    const d = decision(p, p.opened - 3800, '价格提醒', 'OPEN', '已挂单', p.reason, {
+    const d = decision(p, p.opened - 3800, '空仓定时规划', 'OPEN', '已挂单', p.reason, {
       qty: p.qty, price: p.entry, execution: 'ALO', nextMin: 8,
       detail: '卖盘在前高附近持续补量。若价格未触及限价，不主动追空。',
     });
@@ -218,53 +206,58 @@ export function createDemo(strategy = 'aggressive', now = Date.now()) {
     const cancelled = kind === 'CANCEL';
     const p = position(cancelled ? 'cancelled' : 'closed', side, opened, entry, qty, stop, cancelled ? null : exit);
     p.closed = opened + duration * MINUTE;
+    Object.assign(p, {method:['趋势回撤','区间交易','突破延续'][i%3], basis:i%2?'4h':'1h', horizonMin:duration+30});
     const method = cancelled || i % 3 !== 2 ? 'ALO' : 'IOC';
-    const d = decision(p, opened - (method === 'ALO' ? 51400 : 8000), '定时唤醒', 'OPEN',
-      cancelled ? '已撤单' : '已成交', reasons[side][i % 3], { qty, price: entry, execution: method });
+    const d = decision(p, opened - (method === 'ALO' ? 51400 : 8000), '空仓定时规划', 'OPEN',
+      cancelled ? '已撤单' : '已成交', reasons[side][i % 3], { qty, price: entry, execution: method,
+        ...(method==='IOC'?{conditional:true, detail:'已登记条件开仓，满足触发条件并通过风控后提交 IOC。'}:{}) });
     const o = order(p, 'OPEN', entry, qty, method, d, undefined, cancelled ? '已撤单' : '已成交');
     if (cancelled) {
       p.opened = o.at;
       p.reason = '价格偏离委托区间，撤回未成交限价单。';
-      const cancel = decision(p, p.closed - 8000, '挂单偏离', 'CANCEL', '已撤单', p.reason, { qty, price: entry });
-      event(p, p.closed, 'CANCEL', 'AI', '未成交，撤回全部数量', { orderId: o.id, decisionId: cancel.id });
+      event(p, p.closed, 'CANCEL', '程序', '未成交，撤回全部数量', {orderId:o.id, decisionId:d.id});
       return;
     }
     fill(p, o, opened, 'AI', '首笔开仓');
     for (let at = Math.ceil(opened / HOUR) * HOUR; at < p.closed; at += HOUR) settleFunding(p, at, qty);
-    decision(p, opened + 10 * MINUTE, '定时唤醒', 'WAIT', '已执行',
+    decision(p, opened + 1000, '首笔成交', 'WAIT', '已执行',
       sign === 1 ? '回踩未破支撑，保留原有多仓。' : '反弹未收复前低，继续持有空单。', { nextMin: 10 });
     const manual = i === 4;
     let intent = null;
     if (kind === 'TP') {
       p.tp = exit;
       p.reason = '限价止盈成交';
-      intent = decision(p, opened + 18 * MINUTE, '价格提醒', 'CLOSE', '已成交',
-        '价格靠近目标区间，挂限价单兑现收益。', { price: exit, qty, execution: 'ALO' });
+      intent = d;
     } else if (kind === 'STOP') {
       p.reason = '标记价触发保护止损';
-      decision(p, opened + 23 * MINUTE, '定时唤醒', 'WAIT', '已执行',
-        '短时波动加剧，暂不加仓，保留原止损。', { nextMin: 5 });
     } else if (manual) {
       p.reason = '手动平仓';
     } else {
       p.reason = sign * (exit - entry) > 0 ? '主动止盈' : '主动止损';
-      intent = decision(p, p.closed - 8000, '价格提醒', 'CLOSE', '已成交',
+      intent = decision(p, p.closed - 8000, '触及计划失效边界', 'CLOSE', '已成交',
         sign * (exit - entry) > 0 ? '动能衰减，市价兑现剩余收益。' : '成交方向反转，原入场依据失效，提前退出。',
         { price: exit, qty, execution: 'IOC' });
     }
     const close = order(p, kind === 'STOP' ? 'CLOSE' : kind, exit, qty, kind === 'TP' ? 'ALO' : 'IOC',
-      intent, intent ? undefined : p.closed - 100);
+      intent, kind === 'TP' ? opened + 100 : intent ? undefined : p.closed - 100);
     fill(p, close, p.closed, manual ? '手动' : kind === 'CLOSE' ? 'AI' : '程序', p.reason);
     if (kind === 'STOP') p.events.at(-1).action = 'STOP';
     p.pnl = p.realized;
+    const trigger = manual ? '手动平仓，仅反馈结果' :
+      (kind==='TP'?'止盈平仓':kind==='STOP'?'止损平仓':'减仓至零')+'，同步规划下一轮';
+    decision(null, p.closed + 3000, trigger, manual?'ACK':'WAIT', '已执行',
+      manual?'已记录人工平仓结果。':kind==='TP'?'原目标已兑现，尚无新的入场依据。':'原结构失效，暂不重开。',
+      {stage:'CLOSE'});
   });
 
   reviews.forEach(([before, after, reason], i) => {
     decision(null, ago([137, 7855, 15288][i]), '周期复盘', 'REVIEW', before === after ? '已保留' : '已更新', reason,
       { before, after, nextMin: null, detail: before === after ? '保留当前交易准则。' : '本次变更仅影响后续判断，仓位和风控上限保持不变。' });
   });
-  decision(null, ago(320), '定时唤醒', 'WAIT', '已执行', '买卖成交接近平衡，等待方向更明确。');
-  decision(null, ago(366), '定时唤醒', 'OPEN', '已拒绝', '突破后主动买量回升，尝试回踩做多。',
+  decision(null, ago(186.2), '重要日历事件临近', 'SKIP', '未执行', '决策已被新状态或事件取代',
+    { stage:'HOLD', detail: '旧决策已作废，未提交交易指令。' });
+  decision(null, ago(320), '指定周期已收盘', 'WAIT', '已执行', '买卖成交接近平衡，等待方向更明确。');
+  decision(null, ago(366), '空仓定时规划', 'OPEN', '已拒绝', '突破后主动买量回升，尝试回踩做多。',
     { side: 'LONG', qty: fast ? 0.072 : 0.018, price: 88296, stop: 87340, execution: 'ALO', leverage: 5,
       detail: '委托名义金额超过首仓上限，程序未提交订单。' });
 
@@ -312,7 +305,9 @@ export function isIssue(d) {
 
 // Only the Vite preview uses a raw journal.
 export function demoPosition(p) {
-  const orders = p.orders.filter(o => o.active).map(o => ({...o, cancelable: o.status !== "撤单中"}));
+  const orders = p.orders.filter(o => o.active).map(o => ({
+    ...o, cancelable: o.status !== "撤单中", cancelling: o.status === "撤单中" || undefined,
+  }));
   const all = new Map(p.orders.map(o => [o.id, o]));
   const fills = new Map();
   for (const e of p.events) {

@@ -1,25 +1,26 @@
 import React from "react";
 import {FiArrowUpRight,FiChevronRight} from "react-icons/fi";
 import {Action,Dialog,Side} from "./shared";
-import {decisionOutcome,number,seconds,stamp} from "./data";
+import {decisionOutcome,number,seconds,stages,stamp} from "./data";
 import {useResource} from "./useBoard";
 
 const time=ms=>ms==null?"—":new Date(Number(ms)+8*3600000).getUTCFullYear()+"/"+stamp(ms,"full");
 function outcome(d) {
-  const {label,color}=decisionOutcome(d.success);
+  const {label,color}=decisionOutcome(d.success,d);
   return <b className={color}>{label}</b>;
 }
 
-export function Decisions({rows,show}){
-  return <table className="main-grid logbook" aria-label="决策记录">
-    <thead><tr><th>决策时间</th><th>唤醒原因</th><th>AI 动作</th><th>标的</th><th>方向 / 杠杆</th>
-      <th className="basis">判断依据 / 复盘摘要</th><th>执行结果</th><th>Token</th><th>耗时</th><th>详情</th></tr></thead>
+export function Decisions({rows,planning,show}){
+  return <table className={"main-grid logbook"+(planning?" by-stage":"")} aria-label="决策记录">
+    <thead><tr><th>决策时间</th><th>{planning?"决策阶段":"唤醒原因"}</th><th>AI 动作</th>
+      <th>{planning?"交易方法":"标的"}</th><th>{planning?"合约 / 方向 / 杠杆":"方向 / 杠杆"}</th>
+      <th className="basis">判断依据 / 复盘摘要</th><th>处理结果</th><th>Token</th><th>耗时</th><th>详情</th></tr></thead>
     <tbody>{rows.map(d=><tr key={d.id} className="main-row" onClick={()=>show(d.id)}>
       <td className="log-time">{time(d.at)}</td>
-      <td className="log-trigger">{d.trigger}</td>
+      <td className="log-trigger">{planning?stages[d.stage]||"—":d.trigger}</td>
       <td className="log-action"><Action row={d}/></td>
-      <td className="log-symbol">{d.symbol?<b>{d.symbol}</b>:"—"}</td>
-      <td className="log-side"><Side side={d.side} leverage={d.leverage}/></td>
+      <td>{planning?d.method||"—":d.symbol||"—"}</td>
+      <td className="log-side">{planning&&d.symbol&&<b>{d.symbol}</b>}<Side side={d.side} leverage={d.leverage}/></td>
       <td className="basis">{d.summary||"—"}</td>
       <td className="log-result">{outcome(d)}</td>
       <td className="log-cost">{number(d.tokens)}</td>
@@ -38,12 +39,17 @@ export function DecisionDialog({id,close,goTo}){
   </>}>
     {error?<p role="alert">{error} <button className="link" onClick={refresh}>重试</button></p>:!d?<p>正在读取决策…</p>:<>
       <div className="dialog-meta log-info">
-        <Action row={d}/><span>{time(d.at)}</span><span>{d.trigger}</span>
+        <Action row={d}/><span>{time(d.at)}</span><span>{stages[d.stage]||d.trigger}</span>
         {d.symbol&&<><b>{d.symbol}</b><Side side={d.side} leverage={d.leverage}/></>}
         <span className="push">{outcome(d)}</span>
       </div>
-      <h3>{review?"复盘摘要":"判断依据"}</h3><p>{d.reason||"未记录判断依据"}</p>
-      <h3>执行结果</h3><p>{d.result||"—"}</p>
+      {d.stage&&!review&&<dl className="decision-context">
+        <dt>触发原因</dt><dd>{d.trigger}</dd>
+        {d.method&&<><dt>交易方法</dt><dd>{d.method} · 依据 {d.basis} · 计划持有 {d.horizonMin} 分钟</dd></>}
+      </dl>}
+      <h3>{review?"复盘摘要":d.action==="SKIP"?"跳过原因":d.action==="ERROR"?"失败原因":"判断依据"}</h3>
+      <p>{d.reason||"未记录判断依据"}</p>
+      <h3>处理结果</h3><p>{d.result||"—"}</p>
       <div className="kv costs">
         <div><small>模型</small><b>{d.model||"—"}</b></div>
         <div><small>Token</small><b>{number(d.tokens)}</b></div>

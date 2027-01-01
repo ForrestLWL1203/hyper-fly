@@ -52,6 +52,10 @@ def _args(argv):
         help="session directory (new unless --resume)",
     )
     cli.add_argument("--resume", action="store_true", help="recover this live paper ledger in place")
+    cli.add_argument("--plan-mode", action="store_true",
+                     help="use proposal.1 for a new strategy ledger (use fly.runtime.mode to migrate)")
+    cli.add_argument("--wave-mode", choices=("OFF", "RECORD", "ASSIST"),
+                     help="optional BTC wave evidence in plan mode (default OFF or resume saved mode)")
     run = cli.add_mutually_exclusive_group(required=True)
     run.add_argument("--duration", type=int, help="collection time in whole seconds")
     run.add_argument("--follow", action="store_true", help="run until SIGINT or SIGTERM")
@@ -364,6 +368,9 @@ def execute(args, *, controller=None):
             _resume_path(path)
         else:
             payload = payload or _payload(EXAMPLE)
+            check(not getattr(args, "plan_mode", False) or payload.get("strategy"), "PLAN_MODE_UNAVAILABLE")
+            check(getattr(args, "plan_mode", False) or getattr(args, "wave_mode", None) in (None, "OFF"),
+                  "WAVE_REQUIRES_PLAN_MODE")
             trader = args.trader or payload.get("strategy", "proactive")
             if payload.get("strategy"):
                 check(
@@ -443,6 +450,8 @@ def execute(args, *, controller=None):
                 trader=trader,
                 allow_mock=args.mock or protection_only,
                 recovery_close=controller.recovery_close() if controller else None,
+                plan_mode=getattr(args, "plan_mode", False),
+                wave_mode=getattr(args, "wave_mode", None),
             )
             session.costs_path = db if costs is not None else None
             session.protection_only = protection_only
@@ -527,6 +536,17 @@ def _error(exc):
         "INVALID_MODEL",
         "INVALID_INIT",
         "PROTOCOL_VERSION",
+        "PLAN_MODE_UNAVAILABLE",
+        "WAVE_REQUIRES_PLAN_MODE",
+        "INVALID_WAVE_MODE",
+        "OFFLINE_PLAN_SWITCH_REQUIRED",
+        "MODE_REQUIRES_STOPPED",
+        "MODE_REQUIRES_SETTLED",
+        "MODE_CONTROL_PENDING",
+        "MODE_REQUEST_IN_FLIGHT",
+        "MODE_RECOVERY_FAILED",
+        "BASELINE_LOCKED",
+        "OFFLINE_BASELINE_ONLY",
         "SCRIPT_STALENESS_EXCEEDS_MARKET_POLICY",
         "INVALID_STYLE",
         "UNSAFE_STYLE",

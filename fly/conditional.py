@@ -116,6 +116,16 @@ def needs_flow(s):
     return bool(o and o.awaiting_trigger and "min_flow_pct" in o.trigger)
 
 
+def _miss(r, order, reason, px):
+    """One diagnostic per cause, never one entry per market print."""
+    m = r.s.plan.mandate
+    if not m or reason in m.get("misses", []):
+        return
+    m.setdefault("misses", []).append(reason)
+    r.record("ENTRY_UNCONFIRMED", order_id=order.order_id, decision_id=order.decision_id,
+             trade_ms=r.s.trade_ms, observed=px, reason=reason)
+
+
 def on_trade(r, px, flow5=None):
     s = r.s
     o = _pending(s)
@@ -137,6 +147,12 @@ def on_trade(r, px, flow5=None):
     evidence = {}
     if "zone" in path:
         low, high = map(decimal, path["zone"])
+        m = s.plan.mandate
+        if m:
+            previous = m.get("last_print", m["context"]["last_trade"])
+            if previous and (decimal(previous) < low <= high < px or px < low <= high < decimal(previous)):
+                _miss(r, o, "ZONE_SKIPPED", px)
+            m["last_print"] = format(px, "f")
         if not low <= px <= high:
             return
         evidence["zone"] = path["zone"].copy()
@@ -149,10 +165,12 @@ def on_trade(r, px, flow5=None):
     if o.trigger_step == len(remaining) and "min_flow_pct" in path:
         # No rounding, interpolation or reuse of an earlier qualifying print.
         if flow5 is None:
+            _miss(r, o, "FLOW_UNAVAILABLE", px)
             return
         buy, sell = map(decimal, flow5)
         same = buy if o.side > 0 else sell
         if buy + sell <= 0 or same * 100 < path["min_flow_pct"] * (buy + sell):
+            _miss(r, o, "FLOW_BELOW_MIN", px)
             return
         evidence.update(flow5=flow5, min_flow_pct=path["min_flow_pct"])
     # One distinct, sequenced print per step. No interpolation between ticks.

@@ -3,8 +3,8 @@
 from copy import copy, deepcopy
 from dataclasses import replace
 
-from . import managed, matching
-from .model import ORDER_WORKSPACE, check, integer
+from . import managed, mandate, matching
+from .model import ORDER_WORKSPACE, check, integer, supports_policy
 from .orders import build_orders
 from .precision import ZERO, decimal, quantize_perp_price, quantize_size
 
@@ -61,12 +61,25 @@ def check_capacity(s, p, *, refs=None):
 
 
 def increases(p, state):
+    if p.get("revoke_only"):
+        return False  # No order payload. Do not gate the revocation on a fresh quote.
     if p.get("action") != "MANAGE":
         return p.get("action") in ("OPEN", "ADD")
     return bool(p.get("add")) or any(
         leg["order_id"] not in state.orders or not state.orders[leg["order_id"]].reduce_only
         for leg in p.get("replace", [])
     )
+
+
+def check_increase(s, p):
+    """A new positive judgment may authorize new risk, never resurrect an old intent."""
+    plan = s.plan
+    check(plan.validity != "invalid", "PLAN_INVALID")
+    if plan.validity == "unknown":
+        check(p.get("plan_state") == "valid", "PLAN_UNKNOWN")
+        check(not pending_change(s.live()), "INVENTORY_PENDING")
+    elif plan.position_policy >= 11 or supports_policy(p, 11):
+        check(p.get("plan_state") == "valid", "MISSING_PLAN_STATE")
 
 
 def exits_now(s, o):
@@ -109,6 +122,8 @@ def retired(s, prior):
 def _check(s, p):
     check(s.execution_version == 2 and s.config.strategy, "LEGACY_PROTECTION")
     check(s.plan and s.plan.plan_id == p["plan_id"], "PLAN_MISMATCH")
+    if increases(p, s):
+        check_increase(s, p)
     check(not s.plan.exit_reason, "EXIT_PENDING")
     check(not s.frozen and not s.receipts, "RECONCILING")
     check(s.config_version == p["config_version"], "STALE_DECISION")
@@ -146,6 +161,10 @@ def _candidate(r, p, *, preview):
             old.cancel("REPLAN")
     trial = type(r)(s)
     plan = deepcopy(s.plan)
+    if increases(p, s):
+        # Only the staged copy is eligible. Abort or failed checks leave the
+        # live round frozen until the whole command is installed.
+        plan.validity = "valid"
     if p.get("position_policy"):
         plan.position_policy = max(plan.position_policy, p["position_policy"])
     if preview and any(s.orders[oid].origin == "TP" for oid in _targets(p)):
@@ -202,11 +221,11 @@ def _candidate(r, p, *, preview):
 
 
 def _install(r, staged, plan, cid):
-    r.commit_plan(plan)
+    r.commit_plan(plan, command_id=cid)
     r.s.orders, r.s.timers = staged.orders, staged.timers
     if plan.position_policy and any(o.command_id == cid and exits_now(r.s, o) for o in r.s.live()):
         r.begin_reduction()
-    r.record("PLAN_APPLIED", command_id=cid, plan_id=plan.plan_id)
+    r.record("PLAN_APPLIED", command_id=cid, plan_id=plan.plan_id, **mandate.revision(r, plan))
     r.dirty = True
 
 
@@ -250,7 +269,7 @@ def manage(r, p):
         r.schedule("REPLAN", cid, at)
         r.record("PLAN_PENDING", plan_id=s.plan.plan_id, command_id=cid)
     else:
-        r.record("PLAN_APPLIED", plan_id=s.plan.plan_id, command_id=cid)
+        r.record("PLAN_APPLIED", plan_id=s.plan.plan_id, command_id=cid, **mandate.revision(r, s.plan))
 
 
 def abort(r, reason, *, increases_only=False):
