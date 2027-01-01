@@ -168,12 +168,28 @@ class WaitContextTests(_PlanSession):
     def test_prompt_respects_open_and_execution_permissions(self):
         frame = self.actor.plan_run.cut.frame
         prompt = messages(frame)[0]["content"]
-        for text in ("限价IOC", "GTC或ALO", "用trigger配IOC", "按分配数量加权"):
+        for text in ("限价IOC", "GTC或ALO", "用trigger配IOC", "按分配数量加权", "close_tf"):
             self.assertIn(text, prompt)
         limited = messages(dict(frame, alo=False, trigger=False))[0]["content"]
         self.assertNotIn("GTC或ALO", limited)
         self.assertNotIn("用trigger配IOC", limited)
+        self.assertNotIn("close_tf", limited)
         wait_only = messages(dict(frame, actions=["WAIT"], follow_up=True))[0]["content"]
         self.assertNotIn("给完整OPEN", wait_only)
         self.assertIn("上轮条件", wait_only)
+        self.actor.close(T + 5)
+
+    def test_ordered_path_distinguishes_close_then_retest_and_keeps_gap_slots(self):
+        candles = self.actor.market.venues["hl"].candles
+        bars = [[T + i * MINUTE, "100", "104", "97", "101", "2"] for i in range(31)]
+        bars[14][4] = "97"
+        bars[16][2] = "109"
+        bars[30][2] = "599"
+        candles.seed(dict(interval="1m", rows=bars[:22] + bars[23:]), T + 32 * MINUTE)
+        path = _range(candles, T + 440, T + 30 * MINUTE + 600)
+        self.assertIn("10=104/97/101 15=104/97/97 20=109/97/101 25=? 30=104/97/101", path)
+        self.assertNotIn("05=", path)
+        self.assertNotIn("599", path)
+        self.assertIn("未覆盖", path)
+        self.assertIn("同根内先后未知", path)
         self.actor.close(T + 5)

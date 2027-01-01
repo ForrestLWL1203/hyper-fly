@@ -152,7 +152,9 @@ class PlanProbe:
                 case["changes"].append({k: event[k] for k in (
                     "revision", "kind", "time_ms", "reason", "prior_stop", "stop", "validity", "evidence_seq"
                 ) if k in event})
-            if kind == "ENTRY_UNCONFIRMED":
+            if kind == "ENTRY_CLOSE_CHECK":
+                case["last_entry_close"] = {k: event[k] for k in ("end_ms", "observed", "matched")}
+            elif kind == "ENTRY_UNCONFIRMED":
                 case["missed"].append(event["reason"])
                 self._missed[event["reason"]] += 1
             elif kind == "MANDATE_BOUNDARY":
@@ -186,6 +188,8 @@ class PlanProbe:
             case.update(status=_status(order, remainder), reason=order.reason or None,
                         carried=order.created_ms < self.start, created_ms=order.created_ms,
                         triggered_ms=order.triggered_ms, filled_btc=order.filled + remainder)
+            if order.trigger and "close_tf" in order.trigger:
+                case["trigger_step"] = order.trigger_step
             if child and child.parent == order.order_id:
                 case["completion"] = dict(status=_status(child), filled_btc=remainder, reason=child.reason)
             reason = case["revoked"] or case.get("end_reason")

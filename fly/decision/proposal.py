@@ -162,7 +162,7 @@ def _entry(p, frame, state, market):
         _require(frame["trigger"], "trigger", "TRIGGER_UNAVAILABLE")
         _require(p["execution"] == "IOC", "execution", "TRIGGER_REQUIRES_IOC")
         try:
-            validate_entry_trigger(p["trigger"])
+            validate_entry_trigger(p["trigger"], mandate=True)
             _check_start(state, market, p["trigger"])
         except ValueError as exc:
             reason, _, key = str(exc).partition(":")
@@ -299,7 +299,8 @@ def conditions(p, resolved):
         invalidation["tf"] = p["structure_tf"]
     entry = dict(source="hl", mode="IMMEDIATE")
     if "trigger" in p:
-        entry.update(mode="TRADE", path=p["trigger"], cancel_on=["GAP", "EXPIRY", "INVALID"])
+        mode = "CLOSE_THEN_TRADE" if "close_tf" in p["trigger"] else "TRADE"
+        entry.update(mode=mode, path=p["trigger"], cancel_on=["GAP", "EXPIRY", "INVALID"])
     adds = []
     for index, leg in enumerate(p["adds"]):
         gate = dict(leg=index + 1, after="ENTRY_COMPLETE_WITH_FILLS", protection="CURRENT",

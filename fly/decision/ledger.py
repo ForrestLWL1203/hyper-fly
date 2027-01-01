@@ -307,6 +307,8 @@ def trigger_path(trigger):
             ("≥" if up == (i % 2 == 0) else "≤") + "$" + _n(price)
             for i, price in enumerate(prices)
         )
+        if "close_tf" in trigger:
+            path = trigger["close_tf"] + "收盘" + path.replace("→", "→逐笔", 1)
     pct = trigger.get("min_flow_pct")
     return path + (f" 且5m同向主动成交≥{pct}%" if type(pct) is int else "")
 

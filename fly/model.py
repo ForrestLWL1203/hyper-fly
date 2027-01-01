@@ -9,9 +9,9 @@ from .strategies import STRATEGIES
 
 # Commands retain their admission and matching semantics during journal replay.
 CURRENT_POSITION_POLICY = 11
-# Readers must also understand proposal.1 mandates and REVIEW_EXPIRED.
+# Readers must also understand proposal.1 mandates, including close-gated entries.
 # This is a release compatibility fence, never a new accepted command policy.
-LEDGER_REVISION = 12
+LEDGER_REVISION = 13
 MODEL_REQUEST_BYTES = 256 * 1024
 # Keep half the model envelope for facts/history and allow 512 bytes per
 # uncompressed working order, including its references and pending receipt.
@@ -211,13 +211,16 @@ def validate_management(p, *, range_validator=None, position_targets=False):
             check(field == "stop_mark_px" or "add" in p, "ADD_REQUIRED")
 
 
-def validate_entry_trigger(trigger):
+def validate_entry_trigger(trigger, *, mandate=False):
     """An explicit order mandate. A watch or a free text note is never one."""
     zone = isinstance(trigger, dict) and "zone" in trigger
     if zone:
         keys(trigger, "zone ttl_ms", "min_flow_pct")
     else:
-        keys(trigger, "operator value ttl_ms", "then min_flow_pct")
+        keys(trigger, "operator value ttl_ms", "then min_flow_pct" + (" close_tf" if mandate else ""))
+        if "close_tf" in trigger:
+            check(trigger["close_tf"] in ("5m", "15m", "1h") and "then" in trigger,
+                  "INVALID_ENTRY_TRIGGER:close_tf")
     if "min_flow_pct" in trigger:
         pct = trigger["min_flow_pct"]
         check(type(pct) is int and 1 <= pct <= 100, "INVALID_ENTRY_TRIGGER")
@@ -312,7 +315,9 @@ def validate_command(p):
             check(supports_policy(p, 4) and p.get("execution") == "IOC"
                   and not {"legs", "on_expiry", "rest_ttl_ms", "replaces_order_id"}.intersection(p),
                   "INVALID_ENTRY_TRIGGER")
-            validate_entry_trigger(p["trigger"])
+            validate_entry_trigger(p["trigger"], mandate=(
+                supports_policy(p, 11) and isinstance(p.get("plan"), dict) and "mandate" in p["plan"]
+            ))
             check("min_flow_pct" not in p["trigger"] or supports_policy(p, 8), "INVALID_ENTRY_TRIGGER")
             check("zone" not in p["trigger"] or supports_policy(p, 9), "INVALID_ENTRY_TRIGGER")
         if "complete_entry" in p:

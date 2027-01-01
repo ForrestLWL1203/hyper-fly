@@ -2,7 +2,8 @@
 
 from copy import deepcopy
 
-from .model import check, integer
+from .market.candles import WINDOW_MS
+from .model import check, integer, validate_entry_trigger
 from .precision import decimal, quantize_perp_price
 
 
@@ -11,6 +12,9 @@ QUOTE_GRACE_MS = 1_500
 
 def prepare(s, command, order, plan):
     trigger = command["trigger"]
+    if "close_tf" in trigger:
+        # Standalone cost projections can call prepare without the planner.
+        validate_entry_trigger(trigger, mandate=True)
     latency = s.config.order_latency_ms
     check(s.execution_version == 2 and s.config.strategy, "INVALID_ENTRY_TRIGGER")
     check("Trade" not in s.gaps and s.trade_ms >= 0
@@ -34,6 +38,9 @@ def prepare(s, command, order, plan):
     # past it, until the separate, non-renewable trigger deadline.
     check(trigger["ttl_ms"] > latency, "INVALID_TRIGGER_WINDOW")
     order.valid_until_ms = integer(s.now + trigger["ttl_ms"])
+    if "close_tf" in trigger:
+        width = WINDOW_MS[trigger["close_tf"]]
+        check((s.now // width + 1) * width + latency < order.valid_until_ms, "INVALID_TRIGGER_WINDOW")
     for target in plan.ladder or ([plan.tp] if plan.tp else []):
         integer(order.valid_until_ms + latency + target.get("rest_ttl_ms", 0) + s.config.cancel_latency_ms)
     order.trigger = deepcopy(trigger)
@@ -126,6 +133,42 @@ def _miss(r, order, reason, px):
              trade_ms=r.s.trade_ms, observed=px, reason=reason)
 
 
+def _close_step(r, order, px):
+    """Use distinct sequenced HL prints on opposite sides of a UTC boundary.
+
+    The first print of the next bar seals the last print of the prior one.
+    Only this new print can start the retest. Never read the candle cache,
+    replay a pre-admission price, or bridge a missing interval.
+    """
+    s, path = r.s, order.trigger
+    m = s.plan.mandate
+    width = WINDOW_MS[path["close_tf"]]
+    previous = m.get("entry_close")
+    last_ms = previous["ms"] if previous else order.created_ms
+    end = (last_ms // width + 1) * width
+    if s.trade_ms >= end:
+        # A quiet tape is not a disconnect. Real feed gaps revoke pending
+        # entries in the reducer. Never carry a close across an empty bar.
+        if not previous or s.trade_ms >= end + width:
+            _miss(r, order, "CLOSE_UNAVAILABLE", px)
+            r.cancel(order, "DATA_GAP")
+            return False
+        close, threshold = decimal(previous["px"]), decimal(path["value"])
+        hit = close >= threshold if path["operator"] == ">=" else close <= threshold
+        r.record("ENTRY_CLOSE_CHECK", order_id=order.order_id, decision_id=order.decision_id,
+                 tf=path["close_tf"], end_ms=end, trade_ms=last_ms, observed=close,
+                 threshold=threshold, matched=hit)
+        if hit:
+            del m["entry_close"]
+            order.trigger_step = 1
+            r.trigger_dirty = True
+            r.record("ENTRY_TRIGGER_STEP", order_id=order.order_id, step=1, trade_ms=last_ms,
+                     observed=close, threshold=threshold, close_tf=path["close_tf"], end_ms=end)
+            return True
+    m["entry_close"] = dict(ms=s.trade_ms, px=format(px, "f"))
+    return False
+
+
 def on_trade(r, px, flow5=None):
     s = r.s
     o = _pending(s)
@@ -143,6 +186,8 @@ def on_trade(r, px, flow5=None):
         r.cancel(o, "TRIGGER_EXPIRED")
         return
     path = o.trigger
+    if "close_tf" in path and not o.trigger_step and not _close_step(r, o, px):
+        return
     remaining = path.get("then", [])
     evidence = {}
     if "zone" in path:

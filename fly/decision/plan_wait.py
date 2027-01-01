@@ -83,13 +83,30 @@ def _range(candles, at, now):
     first = max((at + step - 1) // step * step, end - HOUR)
     if first >= end:
         return ""
-    bars = list(candles.closed_rows("1m", first, end))
+    bars = {row[0]: row for row in candles.closed_rows("1m", first, end)}
+    path = []
+    for start in range(first, end, step):
+        # Preserve the order of separate bars, never the order of their extrema.
+        parts = [bars.get(t) for t in range(start, start + step, MINUTE)]
+        minute = (start + step) // MINUTE % 60
+        if None in parts:
+            path.append(f"{minute:02d}=?")
+            continue
+        high = max(Decimal(bar[2]) for bar in parts)
+        low = min(Decimal(bar[3]) for bar in parts)
+        path.append(f"{minute:02d}={high:f}/{low:f}/{parts[-1][4]}")
     if len(bars) != (end - first) // MINUTE:
-        return "等待后HL已收5m区间缺测，不能推断是否触价。"
-    low = min(Decimal(bar[3]) for bar in bars)
-    high = max(Decimal(bar[2]) for bar in bars)
-    return (f"等待后HL完整5m区间[{first},{end}) 低/高/末收={low:f}/{high:f}/{bars[-1][4]}，"
-            "不能据此确认先后顺序或成交。")
+        summary = f"等待后HL已收5m区间[{first},{end}) 有缺测，缺段不能推断是否触价。"
+    else:
+        low = min(Decimal(bar[3]) for bar in bars.values())
+        high = max(Decimal(bar[2]) for bar in bars.values())
+        summary = f"等待后HL完整5m区间[{first},{end}) 低/高/末收={low:f}/{high:f}/{bars[end - MINUTE][4]}。"
+    if first > at:
+        summary += "快照至区间起点未覆盖。"
+    # The closing minute labels identify 15m and hourly boundaries without
+    # giving the planner individual minute prints or new executable anchors.
+    return (summary + "依次5m收盘分钟=高/低/收（?缺测） "
+            + " ".join(path) + "。同根内先后未知，不能证明成交。")
 
 
 def lines(waits, live, now):

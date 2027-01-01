@@ -108,7 +108,8 @@ def _card(group, row, limit, minimal=False):
     if group == "plan_cases":
         item = {k: row[k] for k in (
             "direction", "method", "basis_tf", "structure_tf", "horizon_min", "on_horizon",
-            "anchor", "limit_px", "stop_mark_px", "trigger", "qty", "ttl_ms", "targets",
+            "anchor", "limit_px", "stop_mark_px", "trigger", "trigger_step", "last_entry_close",
+            "qty", "ttl_ms", "targets",
             "invalidation", "filled_btc", "status", "revision", "held_ms", "early_exit", "adds",
             "exit_reason", "carried", "cross_window", "uncertain", "model", "protection_delay_ms",
             "completion", "missing_funding", "execution", "rest_ttl_ms", "repeat_if", "counter", "wave"
