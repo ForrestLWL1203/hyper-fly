@@ -3,9 +3,11 @@
 from copy import copy
 
 from fly.decision.missed_entry import missed_entry_line
+from fly.decision.wire import decode
 from tests.market.test_paper import T, book, mark
 from tests.test_conditional_session import tick
 from tests.test_decision_order_plan import PLAN
+from tests.test_decision_protocol import raw, reply
 from tests.test_entry_attention import _EntrySession
 
 
@@ -24,8 +26,8 @@ class MissedContextTests(_EntrySession):
         self.actor.pulse(T + 11)
         self.assertEqual(self.actor.log["result"]["outcome"], "APPROVED")
 
-    def miss(self):
-        self.open()
+    def miss(self, **fields):
+        self.open(**fields)
         self.feed(mark(50, "48004"), book(50, "48003", "48005"))
         self.actor.pulse(T + 111)
         self.assertEqual(len(self.worker.requests), 1)
@@ -60,6 +62,7 @@ class MissedContextTests(_EntrySession):
         self.feed(*tick(1800110, 48000))
         self.actor.pulse(T + 1800121)
         self.assertEqual(len(self.worker.requests), 3)
+        self.assertNotIn("retry", self.worker.requests[-1]["idle_wait"])
         self.assertNotIn("未成交原案", self.body())
         self.assertNotIn("退回整理区", self.body())
         self.assertFalse(self.db.state.fills or self.db.state.live())
@@ -106,3 +109,37 @@ class MissedContextTests(_EntrySession):
         self.assertNotIn("未成交原案", self.body())
         self.assertEqual(self.db.state.plan.stop, 47500)
         self.finish(112)
+
+    def test_same_direction_retries_use_original_leverage_and_plan_but_fresh_limit(self):
+        self.miss(leverage=10)
+        first, = self.db.state.orders.values()
+        item = self.worker.requests[-1]
+        self.assertEqual(item["idle_wait"]["retry"], {"direction": "LONG", "leverage": 10})
+        self.assertIn("锁定原杠杆10×", self.body())
+        proposal = reply(0, "OPEN", id=item["id"], plan=PLAN)["reply"]
+        del proposal["leverage"]
+        self.assertEqual(decode(raw(proposal), item)["leverage"], 10)
+        self.worker.answer("OPEN", plan=PLAN, limit_px="48009", leverage=2)
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 121)
+        self.assertEqual(self.actor.log["result"]["notes"]["retry_leverage"], dict(proposed=2, locked=10))
+        retry, = self.db.state.live()
+        self.assertNotEqual(retry.order_id, first.order_id)
+        self.assertEqual((retry.plan_id, retry.leverage, retry.limit_px), (first.plan_id, 10, 48009))
+        self.actor.pulse(T + 221)
+        self.assertEqual(len(self.db.state.fills), 1)
+        self.assertEqual(self.db.state.effective_leverage, 10)
+        self.assertIn("本回合10×", self.body())
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.finish(222)
+
+    def test_reversal_has_its_own_leverage(self):
+        self.miss(leverage=10)
+        first, = self.db.state.orders.values()
+        self.worker.answer("OPEN", direction="SHORT", leverage=2,
+                           plan=dict(PLAN, stop_mark_px="48500"), limit_px="48000")
+        self.actor.pulse(T + 120)
+        self.actor.pulse(T + 221)
+        self.assertNotEqual(self.db.state.plan.plan_id, first.plan_id)
+        self.assertEqual(self.db.state.effective_leverage, 2)
+        self.finish(222)

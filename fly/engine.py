@@ -710,6 +710,14 @@ class Reducer:
                 check(s.fresh("Mark"), "STALE_MARK")
                 check(s.plan is None and not s.account.qty, "ROUND_ACTIVE")
                 plan = Plan.open(p, s.config, s.account.cash)
+                if supports_policy(p, 9):
+                    # Different order/intent IDs may represent the same entry
+                    # after an empty IOC. Never reprice its margin mandate.
+                    for old in s.orders.values():
+                        if old.plan_id == plan.plan_id and old.opening:
+                            check(old.side == plan.side, "PLAN_MISMATCH")
+                            check((old.leverage or s.config.leverage) == plan.leverage,
+                                  "LEVERAGE_MISMATCH")
                 # Repricing a previously cancelled opening intent cannot
                 # enlarge its authorization, including across an upgrade.
                 if s.config.strategy and supports_policy(p, 5) and "replaces_order_id" in p:
@@ -1150,6 +1158,8 @@ class Reducer:
         try:
             check(s.now < o.valid_until_ms, "EXPIRED")
             if o.trigger and not conditional.ready(self, o):
+                return
+            if conditional.wait_for_consumed_book(self, o):
                 return
             if o.position_bound and o.origin in ("TP", "TP_LADDER"):
                 if reason := execution_plan.target_block(s):

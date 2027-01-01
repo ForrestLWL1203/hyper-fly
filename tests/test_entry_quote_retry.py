@@ -123,6 +123,26 @@ class EntryQuoteTests(TestCase):
         self.assertEqual(s.orders["replace"].reason, "IOC_REMAINDER")
         self.assertFalse(s.live() or s.fills)
 
+    def test_v9_revalidates_same_plan_leverage_even_with_a_different_command_id(self):
+        s, _ = tick(self.waiting(position_policy=9, leverage=10), 1120, book(1120, 48003, 48005))
+        for side, reason in (("LONG", "LEVERAGE_MISMATCH"), ("SHORT", "PLAN_MISMATCH")):
+            cmd = dict(self.command, position_policy=9, command_id="second", decision_id="second",
+                       direction=side, plan_id="entry", account_version=s.version)
+            rejected, rows = tick(s, 1140, ("Command", cmd))
+            self.assertEqual(rows[-1]["reason"], reason)
+            self.assertFalse(rejected.live() or rejected.plan or rejected.fills)
+
+    def test_consumed_quote_grace_is_bounded_exclusive_and_versioned(self):
+        for policy in (8, 9):
+            s, _ = self.arrive(trade(1110, 47999), position_policy=policy)
+            self.assertIsNone(s.book)
+            if policy == 9:
+                self.assertEqual(in_transit_until(s), 2610)
+                s, _ = tick(_unpack(_pack(s)), 1160, book(1160), trade(1160, 47999))
+                self.assertEqual(in_transit_until(s), 2610)
+                s, _ = tick(s, 2610, book(2610))
+            self.assertFalse(s.live() or s.fills)
+
     def test_old_command_and_explicit_leg_keep_their_one_shot_semantics(self):
         for explicit in (False, True):
             with self.subTest(explicit=explicit):

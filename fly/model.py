@@ -8,7 +8,7 @@ from .precision import CONTEXT, ZERO, decimal, lot, positive
 from .strategies import STRATEGIES
 
 # Commands retain their admission and matching semantics during journal replay.
-CURRENT_POSITION_POLICY = 8
+CURRENT_POSITION_POLICY = 9
 MODEL_REQUEST_BYTES = 256 * 1024
 # Keep half the model envelope for facts/history and allow 512 bytes per
 # uncompressed working order, including its references and pending receipt.
@@ -210,12 +210,21 @@ def validate_management(p, *, range_validator=None, position_targets=False):
 
 def validate_entry_trigger(trigger):
     """An explicit order mandate. A watch or a free text note is never one."""
-    keys(trigger, "operator value ttl_ms", "then min_flow_pct")
+    zone = isinstance(trigger, dict) and "zone" in trigger
+    if zone:
+        keys(trigger, "zone ttl_ms", "min_flow_pct")
+    else:
+        keys(trigger, "operator value ttl_ms", "then min_flow_pct")
     if "min_flow_pct" in trigger:
         pct = trigger["min_flow_pct"]
         check(type(pct) is int and 1 <= pct <= 100, "INVALID_ENTRY_TRIGGER")
-    check(trigger["operator"] in (">=", "<="), "INVALID_ENTRY_TRIGGER")
     check(60_000 <= integer(trigger["ttl_ms"]) <= 3_600_000, "INVALID_TRIGGER_WINDOW")
+    if zone:
+        bounds = trigger["zone"]
+        check(type(bounds) is list and len(bounds) == 2 and all(type(x) is str for x in bounds)
+              and positive(bounds[0]) < positive(bounds[1]), "INVALID_ENTRY_TRIGGER")
+        return
+    check(trigger["operator"] in (">=", "<="), "INVALID_ENTRY_TRIGGER")
     check(type(trigger["value"]) is str, "INVALID_ENTRY_TRIGGER")
     previous = positive(trigger["value"])
     if "then" in trigger:
@@ -288,6 +297,7 @@ def validate_command(p):
                   "INVALID_ENTRY_TRIGGER")
             validate_entry_trigger(p["trigger"])
             check("min_flow_pct" not in p["trigger"] or supports_policy(p, 8), "INVALID_ENTRY_TRIGGER")
+            check("zone" not in p["trigger"] or supports_policy(p, 9), "INVALID_ENTRY_TRIGGER")
         if "complete_entry" in p:
             check(p["complete_entry"] is True, "INVALID_ENTRY_POLICY")
             opt += " complete_entry"

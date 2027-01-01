@@ -53,6 +53,7 @@ PRICE_METRICS = frozenset(("price", "mid", "mark"))
 WATCH_CHECKS = {"flow": "主动成交", "depth": "盘口深度", "oi": "持仓量"}
 
 WATCH_SKIP_REASONS = (
+    ("timer_only", "空仓等待只定时，条件入场须用OPEN"),
     ("incomplete", "缺少方向或核对内容"),
     ("format", "提醒格式无效"),
     ("missing", "缺少价格条件字段"),

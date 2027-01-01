@@ -6,10 +6,11 @@ from fly.decision.wire import decode
 from fly.market.model import canonical
 from tests.market.test_paper import T, book, mark, trade
 from tests.test_decision_protocol import raw, reply
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_idle_wake import level
 
 
+@legacy_price_reviews
 class PriceReviewTests(_EntrySession):
     strategy = "aggressive"
 

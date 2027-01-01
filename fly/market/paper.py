@@ -47,10 +47,14 @@ class _Decision:
     price_cut: dict | None = None
     market_gap: bool = False
     book_wait_until: int | None = None
+    timer_only: bool = False
 
     def bind(self, state, cursor, ticket=None, *, market=None):
         self.outcome = "IN_FLIGHT"
-        if idle_account(state) and market is not None:
+        if ticket:
+            facts = ticket.frame.facts
+            self.timer_only = bool(facts.get("idle_wait", {}).get("timer_only"))
+        if not self.timer_only and idle_account(state) and market is not None:
             # A crossing during inference matters. A condition already true at
             # the original cut must first reset, even after a fresh WAIT.
             self.price_cut = {
@@ -59,7 +63,7 @@ class _Decision:
             }
         if self.fixture is not None:
             self.ticket = ticket
-            self.deadline = ticket.frame.facts["protocol"]["deadline_ms"]
+            self.deadline = facts["protocol"]["deadline_ms"]
             self.command.update(
                 command_id=ticket.command_id,
                 snapshot_id=ticket.snapshot_id,
@@ -122,7 +126,12 @@ class _Decision:
             self.watch = [c for c in self.watch if "then" not in c and "direction" not in c]
         scheduler.arm(state.now, next_min=self.next_min, after_cancel=oid, idle_wait=idle)
         inherited = set()
-        if idle and state.config.strategy and all("check" in c for c in self.watch):
+        if idle and self.timer_only:
+            # Do not carry an unreviewed opposite-side reminder across an
+            # upgrade. Legacy reminders never become trading authority.
+            self.watch = []
+            watch.replace({"conditions": []}, cursor)
+        elif idle and state.config.strategy and all("check" in c for c in self.watch):
             inherited = watch.renew(self.watch, cursor, self.at, self.notes)
             self.watch = watch.conditions
         else:

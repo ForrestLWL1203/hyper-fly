@@ -12,12 +12,13 @@ from tests.test_review_prompt import body as review_body
 from tests.market.test_paper import T, book, gap, mark, trade
 from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import raw, reply
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_model_adapters import COUNTS
 
 SHORT = dict(metric="price", operator=">=", value="49100", then=["49000"], direction="SHORT", check="flow")
 
 
+@legacy_price_reviews
 class PathTests(_EntrySession):
     strategy = "aggressive"
 

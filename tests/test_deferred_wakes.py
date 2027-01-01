@@ -5,7 +5,7 @@ from unittest.mock import patch
 from fly.runtime.session import LiveSession
 from fly.strategies import payload
 from tests.market.test_paper import T, book, mark, stream, trade
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_runtime_session import Controlled
 
 
@@ -46,6 +46,7 @@ class DeferredWakeTests(_EntrySession):
         self.actor.close(T + at + 2)
         self.assertTrue(self.db.verify())
 
+    @legacy_price_reviews
     def test_changed_book_does_not_reverse_an_unchanged_trade_crossing(self):
         at = self.defer()
         initial = self.actor.scheduler.to_dict()["conditions"][0][1]
@@ -71,6 +72,7 @@ class DeferredWakeTests(_EntrySession):
         self.assertEqual(wake["at_ms"], T + at + 20)
         self.finish(at + 40)
 
+    @legacy_price_reviews
     def test_delayed_price_review_also_starts_cooldown_at_reply(self):
         at = self.defer()
         self.quote(at + 20)
@@ -85,6 +87,7 @@ class DeferredWakeTests(_EntrySession):
         self.assertEqual(self.actor.scheduler.next_due_ms, T + at + 30 + 15 * 60000)
         self.finish(at + 50)
 
+    @legacy_price_reviews
     def test_calendar_and_now_executable_touch_merge_once(self):
         at = self.defer()
         event = dict(reason="CALENDAR_APPROACHING", topic="CPI", at_ms=T + at + 20,
@@ -106,6 +109,7 @@ class DeferredWakeTests(_EntrySession):
         self.assertEqual(self.actor.log["wake"]["reasons"], ["RECOVERY"])
         self.finish(at + 40)
 
+    @legacy_price_reviews
     def test_restart_during_inference_does_not_count_the_same_touch_twice(self):
         at = self.defer()
         self.quote(at + 20)

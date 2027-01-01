@@ -14,7 +14,7 @@ from tests.market.test_paper import T, book, gap, mark, trade
 from tests.test_conditional_session import tick
 from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import raw, reply
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_idle_wake import level
 
 
@@ -93,6 +93,7 @@ class EntryCandidateTests(_EntrySession):
         self.assertEqual(self.actor.state.account.qty, Decimal("0.01"))
         self.finish(300202)
 
+    @legacy_price_reviews
     def test_watch_carries_independent_path_and_keeps_original_economics(self):
         self.advance(1, *tick(0, 50582))
         result = self.answer(10, next_min=30, watch=[SHORT, LONG])
@@ -129,6 +130,7 @@ class EntryCandidateTests(_EntrySession):
         self.assertEqual(finished[-1]["status"], "REVIEWED")
         self.assertNotIn("candidate_history", view)
 
+    @legacy_price_reviews
     def test_review_with_no_new_evidence_cannot_veto_by_cliche(self):
         self.advance(1, *tick(0, 50582))
         self.answer(10, next_min=30, watch=[SHORT])
@@ -147,6 +149,7 @@ class EntryCandidateTests(_EntrySession):
         self.assertEqual(result["notes"]["candidates"][0]["status"], "OPEN")
         self.finish(62)
 
+    @legacy_price_reviews
     def test_retry_does_not_lose_the_failed_reviews_terms_or_create_a_new_hit(self):
         self.advance(1, *tick(0, 50582))
         self.answer(10, next_min=30, watch=[SHORT, LONG])
@@ -165,6 +168,7 @@ class EntryCandidateTests(_EntrySession):
         self.assertFalse(self.actor.state.orders)
         self.finish(1072)
 
+    @legacy_price_reviews
     def test_pending_flow_touch_survives_other_side_depth_wake(self):
         self.advance(1, *tick(0, 50582))
         waiting = dict(LONG, check="flow", then=["50540"])
@@ -216,6 +220,7 @@ class EntryCandidateTests(_EntrySession):
         self.assertFalse(self.actor.state.fills)
         self.finish(202)
 
+    @legacy_price_reviews
     def test_explicit_retirement_on_opposite_hit(self):
         self.advance(1, *tick(0, 50582))
         self.answer(10, next_min=30, watch=[SHORT, LONG])
@@ -225,6 +230,7 @@ class EntryCandidateTests(_EntrySession):
         self.assertEqual({e["status"] for e in result["notes"]["candidates"]}, {"END", "REVIEWED"})
         self.finish(62)
 
+    @legacy_price_reviews
     def test_invalid_authority_and_setup_cannot_turn_into_price_only_order(self):
         self.advance(1, *tick(0, 50582))
         item = self.worker.requests[0]

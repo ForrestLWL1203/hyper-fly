@@ -49,9 +49,17 @@ def _trade_fields(obj, allowed, item):
     execution_plan = item.get("execution_plan") == 1
     if obj["action"] == "OPEN":
         allowed.update(("direction", "plan", "invalid_if", *ENTRY_REFERENCES))
+        if (item.get("idle_wait") or {}).get("timer_only") and "watch" in obj:
+            # A misplaced entry condition must never become an immediate buy.
+            raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", "watch")
         if (limit := item.get("max_leverage")) is not None:
             check(protected and type(limit) is int and limit > 0, "INVALID_PERMISSIONS")
             allowed.add("leverage")
+            retry = (item.get("idle_wait") or {}).get("retry")
+            if retry and retry["direction"] == obj.get("direction"):
+                # On a same-side retry leverage belongs to the original
+                # mandate. A stale echoed integer is audited at binding.
+                obj.setdefault("leverage", retry["leverage"])
             if "leverage" not in obj:
                 raise FieldError("INVALID_FIELDS", "missing", "leverage")
             if type(obj["leverage"]) is not int:
@@ -70,6 +78,8 @@ def _trade_fields(obj, allowed, item):
                 raise nested_error(exc, "trigger", code="INVALID_ENTRY_TRIGGER") from None
             if "min_flow_pct" in obj["trigger"] and (item.get("idle_wait") or {}).get("setup_rules") != 1:
                 raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", "trigger.min_flow_pct")
+            if "zone" in obj["trigger"] and not (item.get("idle_wait") or {}).get("timer_only"):
+                raise FieldError("INVALID_ENTRY_TRIGGER", "conflict", "trigger.zone")
             allowed.add("trigger")
         # Invalid optional evidence is unknown. Never infer it from next_min or
         # reconstruct it from an untrusted explanation.
@@ -323,6 +333,14 @@ def decode(choice, item) -> dict:
         obj["exit_defaults"] = exit_defaults
     if "watch" in obj:
         policy = (item.get("idle_wait") or {}) if action == "WAIT" and not item.get("held") else {}
+        if policy.get("timer_only"):
+            # Legacy advisory fields have no order authority. Preserve the
+            # valid WAIT timer, but never schedule a second approval request.
+            if obj["watch"]:
+                count = len(obj["watch"]) if isinstance(obj["watch"], list) else 1
+                obj["watch_skipped"] = {"timer_only": count}
+            obj["watch"] = []
+            return obj
         if policy.get("price_path") == 2:
             _entry_reviews(obj, policy)
             return obj

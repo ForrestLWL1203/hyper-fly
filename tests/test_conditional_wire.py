@@ -62,6 +62,26 @@ class ConditionalWireTests(_EntrySession):
                 order = raw(dict(self.data, plan=plan))
                 self.assertEqual(_interpret(old, order, COUNTS, 100, ()), ("CANDIDATE", "OPEN"))
 
+    def test_zone_needs_two_ordered_prices_and_cannot_mix_in_a_path_or_a_watch(self):
+        self.start()
+        zone = dict(zone=["47990", "48001"], ttl_ms=60000)
+        self.assertEqual(self.bind(trigger=zone).command["trigger"], zone)
+        for extra in [dict(zone=bounds) for bounds in (
+            ["48000"], ["48000", "48000"], ["48001", "48000"], [48000, 48001],
+            ["0", "48000"], "48000", None,
+        )] + [PATH, {"then": ["48000"]}, {"min_flow_pct": 0}]:
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.bind(trigger=zone | extra)
+        with self.assertRaises(ValueError):
+            self.bind(trigger=zone, watch=[])
+        immediate = dict(self.data, watch=[dict(metric="price", value="48001", operator=">=")])
+        del immediate["trigger"]
+        with self.assertRaises(ValueError):
+            decode(raw(immediate), self.item)
+        old = dict(self.item, idle_wait={k: v for k, v in self.item["idle_wait"].items() if k != "timer_only"})
+        with self.assertRaises(ValueError):
+            decode(raw(dict(self.data, trigger=zone)), old)
+
     def test_registered_open_keeps_plan_and_independent_window(self):
         self.start()
         _validate(self.item)

@@ -3,10 +3,11 @@
 from fly.runtime.session import LiveSession
 from fly.strategies import payload
 from tests.market.test_paper import T, book, mark, trade
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_runtime_session import Controlled
 
 
+@legacy_price_reviews
 class IdleResumePathTests(_EntrySession):
     strategy = "aggressive"
 

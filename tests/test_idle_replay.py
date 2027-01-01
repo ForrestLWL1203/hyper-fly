@@ -18,6 +18,7 @@ from tests.market.test_paper import SCRIPT, T, book, gap, mark, stream
 from tests.market.test_wake import clock, wait
 from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import reply
+from tests.test_entry_attention import legacy_price_reviews
 
 
 class IdleReplayTests(TestCase):
@@ -58,6 +59,7 @@ class IdleReplayTests(TestCase):
             self.assertFalse(store.state.fills)
         return report
 
+    @legacy_price_reviews
     def test_ordered_price_confirmation_survives_partial_replay(self):
         condition = dict(metric="mark", operator=">=", value="49100", then=["49000"],
                          direction="SHORT", check="depth")
@@ -85,6 +87,7 @@ class IdleReplayTests(TestCase):
                     result, = data["decisions"]
                     self.assertEqual((result["outcome"], result["reason"]), ("REJECTED", "MARKET_GAP"))
 
+    @legacy_price_reviews
     def test_explicit_disconnect_retires_wait_but_silent_timer_preserves_watch_across_resume(self):
         watch = [dict(metric="mark", operator=">=", value="48500", direction="LONG", check="depth")]
         for session in (False, True):
@@ -99,6 +102,7 @@ class IdleReplayTests(TestCase):
                 touches = [w for w in data["wakeups"] if "watch" in w["reasons"]]
                 self.assertEqual([w["at_ms"] for w in touches], [T + 3900])
 
+    @legacy_price_reviews
     def test_direct_wait_replays_admitted_path_with_its_original_question(self):
         path = dict(id="w3", metric="mark", direction="LONG", operator="<=",
                     value="47950", then=["48000"], check="oi")
@@ -107,6 +111,7 @@ class IdleReplayTests(TestCase):
         event, = hit["observations"]
         self.assertEqual((hit["at_ms"], event["watch_id"], event["check"]), (T + 40, "w3", "oi"))
 
+    @legacy_price_reviews
     def test_delayed_oi_only_frame_releases_same_crossing_in_both_replayers(self):
         watch = [dict(metric="mark", operator=">=", value="48500", direction="LONG", check="oi")]
         for session in (False, True):

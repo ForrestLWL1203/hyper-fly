@@ -103,15 +103,26 @@ class IocAttentionTests(TestCase):
         self.assertEqual(self.db.state.account.qty, D("0.007"))
         self.finish(230)
 
-    def test_zero_entry_waits_for_new_book_then_backs_off_repeated_misses(self):
+    def test_consumed_book_waits_for_refresh_and_protects_fill_before_notifying(self):
         self.answer(10, "OPEN", plan=PLAN)
         self.advance(111, (50, "trade", dict(tid="top", px="48001", side="BUY", qty="0.00001")))
         self.assertEqual(len(self.worker.requests), 1)
-        self.assertEqual(self.actor.log["deferred"]["reasons"], ["ENTRY_MISSED"])
+        self.assertFalse(self.db.state.fills)
+        self.assertEqual(len(self.db.state.live()), 1)
         self.quote(150)
         self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.assertEqual(self.db.state.plan.stop, 47500)
+        self.assertEqual(self.db.state.account.qty, D("0.01"))
+        self.assertIn("首仓执行结束", self.prompt())
+        self.finish(152)
+
+    def test_zero_entry_waits_for_new_book_then_backs_off_repeated_misses(self):
+        self.answer(10, "OPEN", plan=PLAN)
+        self.advance(111, (50, "trade", dict(tid="top", px="48001", side="BUY", qty="0.00001")))
+        self.quote(150, 48020)
+        self.assertEqual(len(self.worker.requests), 2)
         self.assertIn("开仓IOC实成0/0.01000BTC", self.prompt())
-        self.assertIn("盘口失效", self.prompt())
         self.assertFalse(self.db.state.account.qty)
         self.answer(160, "OPEN", plan=PLAN)
         self.quote(200, 48020)
@@ -119,7 +130,7 @@ class IocAttentionTests(TestCase):
         self.assertEqual(len(self.db.state.live()), 1)
         self.quote(262, 48020)
         self.assertEqual(len(self.worker.requests), 2)
-        self.assertEqual(self.actor.scheduler.next_due_ms, T + 30110)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 30150)
         self.finish(270)
 
     def test_zero_close_repeated_miss_backoff_survives_checkpoint_and_does_not_retry_order(self):

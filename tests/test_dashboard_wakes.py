@@ -8,12 +8,13 @@ from fly.dashboard import mapper
 from fly.dashboard.decision_index import DecisionIndex
 from fly.dashboard.decisions import _deferred_wake, _display_wake, _wake_detail, collect
 from tests.market.test_paper import T, book, mark, trade
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 
 
 class HistoricalWakeTests(_EntrySession):
     strategy = "aggressive"
 
+    @legacy_price_reviews
     def test_quote_delay_attributed_across_refresh_without_rewriting_the_ledger(self):
         index = DecisionIndex()
         out = Path(self.db.db.execute("PRAGMA database_list").fetchone()[2]).parent

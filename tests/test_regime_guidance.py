@@ -78,11 +78,11 @@ class RegimeGuidanceTests(TestCase):
                     system, root, _ = [m["content"] for m in request["messages"]]
                     self.assertIn(saved, root)
                     for detail in (
-                        "上沿", "下沿", "持有周期", "触发仅复核", "能否到达", "止损后",
+                        "上沿", "下沿", "持有周期", "达标由程序直接执行", "成交后按回报管理", "止损后",
                         "整体偏多、偏空或中性", "短线或小时级及预计时长", "触发点与决策依据",
                         "1～4小时", "止盈止损距离", "无最低持有时间",
                         "10～20分钟短线", "独立于看盘周期和复核间隔", "无trigger的IOC",
-                        "单根15m反向K线", "不足以减平或收紧止损", "勿只平移门槛",
+                        "单根15m反向K线", "不足以减平或收紧止损", "禁止用WAIT预约触价再确认",
                     ):
                         self.assertIn(detail, system)
                     self.assertNotIn("优先评估1～4小时", system)
@@ -110,7 +110,4 @@ class RegimeGuidanceTests(TestCase):
                     evidence = json.loads(data)
                     self.assertEqual(evidence["current_style"], saved)
                     self.assertIn(why, [case["why"] for case in evidence["entry_cases"]])
-                    self.assertIn(
-                        ["hl.price>=46000 LONG flow", "hl.price<=43000 SHORT depth"],
-                        [case["watch_sample"] for case in evidence["entry_cases"]],
-                    )
+                    self.assertTrue(all(not case.get("watch_sample") for case in evidence["entry_cases"]))

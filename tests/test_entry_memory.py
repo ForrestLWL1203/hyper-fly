@@ -6,10 +6,11 @@ from fly.decision.entry_memory import comparison_line, remember, snapshot, valid
 from fly.decision.recorder import Recorder
 from tests.market.test_paper import T
 from tests.test_conditional_session import tick
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_idle_wake import level
 
 
+@legacy_price_reviews
 class EntryMemoryTests(_EntrySession):
     strategy = "aggressive"
 

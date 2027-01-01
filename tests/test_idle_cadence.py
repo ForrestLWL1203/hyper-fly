@@ -4,7 +4,7 @@ from fly.decision.entry_memory import cadence, reservation
 from fly.decision.recorder import Recorder
 from tests.market.test_paper import T, book, mark, trade
 from tests.test_conditional_session import tick
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_idle_wake import level
 
 
@@ -82,6 +82,7 @@ class IdleCadenceTests(_EntrySession):
             self.assertEqual(cadence(market, req, prior, True), {"cadence": 1})
         self.actor.close(T + 1)
 
+    @legacy_price_reviews
     def test_quiet_tape_produces_both_windows_in_the_actual_price_review(self):
         self.feed(*tick(0, 48000))
         self.actor.pulse(T + 1)

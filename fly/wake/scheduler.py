@@ -500,6 +500,14 @@ class WakeScheduler:
             if arrival is not None and arrival > now:
                 self._scheduled = arrival
                 due = False
+            elif state.plan and state.plan.position_policy >= 9 and not state.account.qty:
+                # An armed OPEN already has its authorization. Never spend a
+                # routine review asking for it again. Expiry, fills, safety
+                # actions and independent events still run on their own clocks.
+                armed = next((o for o in state.live() if o.awaiting_trigger), None)
+                if armed and armed.valid_until_ms > now:
+                    self._scheduled = armed.valid_until_ms
+                    due = False
         idle = self.idle_wait and idle_account(state)
         ready = []
         if self.idle_wait:

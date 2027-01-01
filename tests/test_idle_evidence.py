@@ -9,11 +9,12 @@ from fly.strategies import payload
 from fly.wake import WakeScheduler
 from tests.market.test_paper import T, book, gap, mark, trade
 from tests.test_conditional_session import tick
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_idle_wake import level
 from tests.test_runtime_session import Controlled
 
 
+@legacy_price_reviews
 class EvidenceTests(_EntrySession):
     strategy = "aggressive"
 

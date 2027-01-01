@@ -18,11 +18,13 @@ class EntryPriorityTests(_EntrySession):
         body = self.worker.requests[0]["messages"][-1]["content"]
         positions = [body.index(term) for term in (
             "现在入场用OPEN单笔IOC", "只差成交价用OPEN挂GTC或ALO",
-            "只差HL成交价路径则预授权", "WAIT默认只定时",
+            "只差HL成交价路径则预授权", "空仓无单WAIT只定时",
         )]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn("到价还需新证据", body)
-        self.assertIn("指标、窗口和通过标准", body)
+        self.assertNotIn("可选watch", body)
+        self.assertIn("区间用zone", body)
+        self.assertIn("min_flow_pct", body)
+        self.assertIn("按推理和下单期间可能的位移", body)
         self.assertNotIn("5m主买占比高于15m且过半", body)
         self.assertNotIn('"value":"100"', body)
         # Re-rendering old frozen frames must retain their exact wire examples.
@@ -32,7 +34,7 @@ class EntryPriorityTests(_EntrySession):
         self.assertIn("5m主买占比高于15m且过半", legacy)
         self.assertIn('"value":"100"', legacy)
 
-    def test_armed_entry_preserves_its_authority_across_a_scheduled_wait(self):
+    def test_armed_entry_skips_routine_approval_and_notifies_only_after_fill(self):
         self.feed(*tick(0, 48000))
         self.actor.pulse(T + 1)
         self.worker.answer("OPEN", **proposal(
@@ -44,16 +46,14 @@ class EntryPriorityTests(_EntrySession):
             self.feed(*tick(at, 48000))
             self.actor.pulse(T + at + 1)
         self.actor.pulse(T + 180011)
-        self.assertEqual(len(self.worker.requests), 2)
-        body = self.worker.requests[-1]["messages"][-1]["content"]
-        for term in ("原条件单仍有效就WAIT保留", "勿重复批准", "新证据表明计划失效"):
-            self.assertIn(term, body)
-        self.assertNotIn("现在入场用OPEN", body)
-        self.worker.answer("WAIT", next_min=15)
-        self.actor.pulse(T + 180020)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 300010)
         self.feed(*tick(180050, 48060), book(180160, "48059", "48061"))
         self.actor.pulse(T + 180201)
         self.assertEqual(len(self.actor.state.fills), 1)
         self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.assertTrue(self.worker.requests[-1]["held"])
         self.actor.close(T + 180202)
         self.assertTrue(self.db.verify())

@@ -64,6 +64,9 @@ def _check_start(state, market, trigger):
         check(last > ZERO, "STALE_EXECUTION")
     except (KeyError, TypeError, ValueError):
         raise ValueError("STALE_EXECUTION") from None
+    if "zone" in trigger:
+        # Zone membership uses the next fresh print, not an inferred crossing.
+        return
     first = decimal(trigger["value"])
     check(last < first if trigger["operator"] == ">=" else last > first, "TRIGGER_ALREADY_MET")
 
@@ -238,6 +241,10 @@ def _trade(cmd, source, f, now):
     if supports_policy(p):
         cmd["position_policy"] = p["position_policy"]
     cmd["plan_id"] = cmd["command_id"] if action == "OPEN" else f["plan_id"]
+    retry = (f.get("idle_wait") or {}).get("retry")
+    if action == "OPEN" and retry and retry["direction"] == source["direction"]:
+        cmd["plan_id"] = p["retry_plan_id"]
+        source["leverage"] = retry["leverage"]
     if action == "ADD" and p["add_replacement_only"]:
         check("replaces_order_id" in source, "REPLACEMENT_REQUIRED")
     if "replaces_order_id" in source:
@@ -468,7 +475,10 @@ def _bind(ticket, choice, state, market, *, exit_only=False, idle_wait_only=Fals
             if exit_only:
                 f = dict(f, protocol=dict(p, position=format(state.account.qty, "f")))
         try:
+            proposed = data.get("leverage")
             _trade(cmd, data, f, now)
+            if action == "OPEN" and proposed != cmd.get("leverage"):
+                notes["retry_leverage"] = dict(proposed=proposed, locked=cmd["leverage"])
         except ValueError as exc:
             if immediate and str(exc) in ("CLOSE_SIZE", "PRICE_PRECISION", "SIZE_PRECISION"):
                 raise ExitCorrection(str(exc)) from None

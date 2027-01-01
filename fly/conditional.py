@@ -18,15 +18,18 @@ def prepare(s, command, order, plan):
     check(s.now + latency < command["valid_until_ms"], "EXPIRED")
     check(order.qty == decimal(command["qty"]), "SIZE_PRECISION")
     check(order.limit_px == decimal(command["limit_px"]), "PRICE_PRECISION")
-    levels = [decimal(trigger["value"]), *map(decimal, trigger.get("then", []))]
+    zone = trigger.get("zone")
+    levels = list(map(decimal, zone or [trigger["value"], *trigger.get("then", [])]))
     for level in levels:
         check(quantize_perp_price(level, s.config.sz_decimals, is_buy=True) == level,
               "INVALID_ENTRY_TRIGGER")
         check(not plan.triggered(level), "TRIGGER_INVALIDATED")
-    check(order.side * (order.limit_px - levels[-1]) >= 0, "TRIGGER_LIMIT")
-    above = trigger["operator"] == ">="
-    check(s.book.bids[0][0] < levels[0] if above else s.book.asks[0][0] > levels[0],
-          "TRIGGER_ALREADY_MET")
+    worst = levels[0] if zone and order.side < 0 else levels[-1]
+    check(order.side * (order.limit_px - worst) >= 0, "TRIGGER_LIMIT")
+    if not zone:
+        above = trigger["operator"] == ">="
+        check(s.book.bids[0][0] < levels[0] if above else s.book.asks[0][0] > levels[0],
+              "TRIGGER_ALREADY_MET")
     # The reply deadline caps admission. Only this validated order can live
     # past it, until the separate, non-renewable trigger deadline.
     check(trigger["ttl_ms"] > latency, "INVALID_TRIGGER_WINDOW")
@@ -45,6 +48,29 @@ def immediate_entry(s, o):
         and o.execution == "IOC" and not o.trigger and o.complete_entry
         and o.origin == "AI" and o.order_id == o.command_id
     )
+
+
+def wait_for_consumed_book(r, o):
+    """A print invalidated the quote in transit. Never use that depth again."""
+    s = r.s
+    if (s.book is not None or s.gaps or not immediate_entry(s, o)
+            or s.plan.position_policy < 9 or not s.fresh("Mark")
+            or s.mode != "RUNNING" or s.frozen or s.receipts or s.plan.exit_reason
+            or o.execution_revision != s.config_version
+            or not 0 <= s.book_ms <= s.trade_ms <= s.now
+            or s.now - s.book_ms > s.config.stale_ms):
+        return False
+    due = o.created_ms + s.config.order_latency_ms
+    deadline = min(o.valid_until_ms, due + QUOTE_GRACE_MS)
+    if not due <= s.now < deadline:
+        return False
+    # A book and another consuming print may arrive together. They cannot
+    # extend the original deadline or generate another authorization.
+    r.schedule("ARRIVE", o.order_id, deadline)
+    if s.now == due:
+        r.record("ENTRY_QUOTE_WAIT", order_id=o.order_id, book_ms=s.book_ms,
+                 reason="CONSUMED_BOOK", limit_px=o.limit_px, until_ms=deadline)
+    return True
 
 
 def wait_for_quote(r, o):
@@ -108,11 +134,18 @@ def on_trade(r, px, flow5=None):
         return
     path = o.trigger
     remaining = path.get("then", [])
-    threshold = decimal(path["value"] if not o.trigger_step else remaining[o.trigger_step - 1])
-    above = (path["operator"] == ">=") != bool(o.trigger_step % 2)
-    if (px < threshold if above else px > threshold):
-        return
     evidence = {}
+    if "zone" in path:
+        low, high = map(decimal, path["zone"])
+        if not low <= px <= high:
+            return
+        evidence["zone"] = path["zone"].copy()
+    else:
+        threshold = decimal(path["value"] if not o.trigger_step else remaining[o.trigger_step - 1])
+        above = (path["operator"] == ">=") != bool(o.trigger_step % 2)
+        if (px < threshold if above else px > threshold):
+            return
+        evidence["threshold"] = threshold
     if o.trigger_step == len(remaining) and "min_flow_pct" in path:
         # No rounding, interpolation or reuse of an earlier qualifying print.
         if flow5 is None:
@@ -126,7 +159,7 @@ def on_trade(r, px, flow5=None):
     o.trigger_step += 1
     r.trigger_dirty = True
     r.record("ENTRY_TRIGGER_STEP", order_id=o.order_id, step=o.trigger_step,
-             trade_ms=s.trade_ms, observed=px, threshold=threshold, **evidence)
+             trade_ms=s.trade_ms, observed=px, **evidence)
     if o.trigger_step > len(remaining):
         o.triggered_ms = s.now
         r.schedule("ARRIVE", o.order_id, s.now + s.config.order_latency_ms)

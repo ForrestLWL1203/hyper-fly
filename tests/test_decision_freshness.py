@@ -63,7 +63,7 @@ class DecisionFreshnessTests(TestCase):
         self.assertNotIn("首仓qty", freeze(self.db, market, texts=texts).body)
         self.finish(2)
 
-    def test_idle_mark_timeout_still_accepts_wait_and_keeps_watch(self):
+    def test_idle_mark_timeout_still_accepts_wait_without_arming_price_review(self):
         self.silent_mark()
         self.worker.answer(
             "WAIT", next_min=60, watch=[
@@ -77,8 +77,8 @@ class DecisionFreshnessTests(TestCase):
         self.assertEqual(self.actor.scheduler.next_due_ms, T + 3700 + 60 * 60_000)
         self.feed(mark(3900, "48500"), book(3900, "48499", "48501"))
         self.actor.pulse(T + 3901)
-        self.assertEqual(len(self.worker.requests), 2)
-        self.assertIn("watch", self.actor.log["wake"]["reasons"])
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertFalse(self.actor.watch.conditions)
         self.assertFalse(self.db.state.orders)
         self.finish(3910)
 

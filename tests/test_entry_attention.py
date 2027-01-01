@@ -4,6 +4,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from fly.runtime.session import LiveSession
 from fly.store import Store
@@ -12,6 +13,11 @@ from tests.market.test_binance_signal import quote
 from tests.market.test_paper import T, book, mark, stream, trade
 from tests.test_decision_order_plan import PLAN
 from tests.test_runtime_session import Controlled
+
+
+def legacy_price_reviews(test):
+    """Replay the v8 WAIT.watch contract, retired for new entry decisions."""
+    return patch("fly.decision.protocol.CURRENT_POSITION_POLICY", 8)(test)
 
 
 class _EntrySession(TestCase):
@@ -87,7 +93,7 @@ class EntryAttentionTests(_EntrySession):
         self.assertNotIn("对照短线ATR", body)
         self.assertIn(f'"id":"{opened["id"]}"', body.splitlines()[-1])
         self.assertNotIn("cvd_1m", body)
-        self.assertIn("距本轮答复至少3分钟，不能代替止损或撤单", body)
+        self.assertIn("空仓无单WAIT只定时", body)
         self.assertNotIn("10s变化", body)
         held = self.worker.requests[1]["messages"][-1]["content"]
         self.assertIn("执行与风控", held)
@@ -188,7 +194,7 @@ class EntryAttentionTests(_EntrySession):
         self.actor.close(T + 1022)
         self.assertTrue(self.db.verify())
 
-    def test_flat_ignores_retired_watches_and_both_venues_shocks_but_keeps_price_watch(self):
+    def test_flat_ignores_retired_watches_and_both_venues_shocks_including_price_watch(self):
         self.feed(mark(0), book(0))
         self.actor.pulse(T + 1)
         self.worker.answer(next_min=15, watch=[
@@ -198,8 +204,9 @@ class EntryAttentionTests(_EntrySession):
         ])
         self.actor.pulse(T + 10)
         self.actor.pulse(T + 11)
-        self.assertEqual([c["metric"] for c in self.actor.watch.conditions], ["mark"])
-        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 900000)
+        self.assertFalse(self.actor.watch.conditions)
+        self.assertEqual(self.actor.log["result"]["notes"]["watch_skipped"], {"timer_only": 3})
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 1800000)
         for t in range(1000, 182001, 1000):
             self.feed(mark(t), book(t), trade(t, str(t), "0.1"), quote(t, 48000))
         self.actor.pulse(T + 182001)
@@ -208,11 +215,11 @@ class EntryAttentionTests(_EntrySession):
                   quote(183000, 47600, thin="bids"))
         self.actor.pulse(T + 183001)
         self.assertEqual(len(self.worker.requests), 1)
-        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 900000)
+        self.assertEqual(self.actor.scheduler.next_due_ms, T + 10 + 1800000)
         self.feed(mark(184000, "49000", oi="1200"), book(184000, "48999", "49001"))
         self.actor.pulse(T + 184001)
-        self.assertEqual(len(self.worker.requests), 2)
-        self.assertEqual(self.actor.log["wake"]["reasons"], ["watch"])
+        self.assertEqual(len(self.worker.requests), 1)
+        self.assertFalse(self.actor.state.orders)
         message = self.worker.requests[-1]["messages"][-1]["content"]
         self.assertNotIn("急变）", message)
         self.assertNotIn("cvd_1m", message)

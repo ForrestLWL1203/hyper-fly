@@ -116,17 +116,35 @@ def _entry_terms(f, *, gtc):
     can_open = "OPEN" in f["ledger"]["actions"]
     precise = f["idle_wait"].get("path_rules") == 1
     setup = f["idle_wait"].get("setup_rules") == 1
+    direct = f["idle_wait"].get("timer_only")
     terms = []
     if can_open:
         terms.append("现在入场用OPEN单笔IOC，不带trigger")
-        if supports_policy(f["protocol"], 7):
+        if direct:
+            terms.append(
+                "即时IOC试算仅为当前深度参考。按推理和下单期间可能的位移、点差、波幅与扣费后空间定最差可成交限价，"
+                "勿机械贴买卖一。若仅愿等回落或反弹则挂限价。抵达时深度被消耗或限内无量，"
+                "原有效期内最多等一张新盘口(≤1.5秒)，不改价，部分成交不重试"
+            )
+        elif supports_policy(f["protocol"], 7):
             terms.append(
                 "即时IOC试算是当前深度参考。按净优势自定可接受限价，不必贴买卖一。"
                 "立即首仓抵达若限内无量，原有效期内最多等一张新盘口(≤1.5秒)，不改价，部分成交不重试"
             )
         if f["alo"]:
             terms.append("只差成交价用OPEN挂" + ("GTC或ALO" if gtc else "ALO"))
-        if f["protocol"].get("entry_trigger") == 1:
+        if direct and f["protocol"].get("entry_trigger") == 1:
+            terms.append(
+                "只差HL成交价路径则预授权OPEN单笔IOC，顶层trigger二选一。"
+                "区间用zone=[低价串,高价串]，登记后有新成交落在区间内(含边界)才触发，跳过不算。"
+                "单点或路径用operator(>=或<=)、value首价串，首价须尚未满足。"
+                "回踩收回用<=再以then接更高价，突破回测反之。then只放1～2个依次反向的价格串，单点省略。"
+                "两种都必填trigger.ttl_ms(登记起60000～3600000整数毫秒)，可加min_flow_pct(整数1～100)，"
+                "要求同一笔达价且完整5m主动成交量同向占比≥该值(多买空卖)，证据未齐继续等。"
+                "多单limit_px≥区间上界或末价，止损低于全路径，空单相反。勿带watch、legs、replaces_order_id、rest_ttl_ms或on_expiry。"
+                "只选一个可执行方案。授权期间不定时重问，命中过风控执行一次，不再询问。成交后按实仓管理"
+            )
+        elif f["protocol"].get("entry_trigger") == 1:
             terms.append(
                 "只差HL成交价路径则预授权OPEN单笔IOC，顶层trigger只含operator、value、ttl_ms，可选then"
                 + ("和min_flow_pct。若仅需价位及同向成交确认，直接用此授权。min_flow_pct为1～100整数，"
@@ -139,6 +157,9 @@ def _entry_terms(f, *, gtc):
             )
         else:
             terms.append("本轮不可用trigger")
+    if direct:
+        terms.append("空仓无单WAIT只定时，review写无法授权的具体缺口。空仓无单禁用watch，文字条件不执行")
+        return "。".join(terms)
     terms.append(
         "WAIT默认只定时。到价还需新证据才给顶层watch数组，仅复核。每项仅含metric(HL的price成交/mark标记/mid中价)、"
         "operator、value、可选then，以及必填的direction(LONG/SHORT)和check(flow主动成交/depth盘口深度/oi持仓量)。"
@@ -380,7 +401,11 @@ def _contract(f):
         )
         if supports_policy(p, 6):
             conditional = "（含条件开仓）" if p.get("entry_trigger") == 1 else ""
-            opening += f"。仅OPEN{conditional}顶层必填leverage，无引号整数1～{p['max_leverage']}（合约上限）。"
+            if retry := (f.get("idle_wait") or {}).get("retry"):
+                opening += (f"。本轮{retry['direction']}重试锁定原杠杆{retry['leverage']}×，"
+                            f"省略leverage，填写也沿用原值。反向新开必填leverage，整数1～{p['max_leverage']}。")
+            else:
+                opening += f"。仅OPEN{conditional}顶层必填leverage，无引号整数1～{p['max_leverage']}（合约上限）。"
             if compact:
                 opening += (
                     "按止损定量后按首仓及加仓保证金选杠杆，勿默认取上限。初始保证金≈名义÷杠杆，不放大qty、敞口或预算。"
@@ -655,7 +680,7 @@ def _body(f, short_id, mode):
         delay = (f"WAIT的next_min={idle['min_minutes']}..{idle['max_minutes']}，"
                  f"其他动作{delay}（分钟）")
         if floor := idle.get("repeat_floor"):
-            delay += f" 本轮若仍等待，定时至少{floor}分钟，已登记路径仍可提前触发。"
+            delay += f" 本轮若仍等待，定时至少{floor}分钟" + ("。" if idle.get("timer_only") else "，已登记路径仍可提前触发。")
     lines = [
         f"id={short_id} {f['utc']} {delay} "
         + "唤醒="
@@ -718,11 +743,14 @@ def _body(f, short_id, mode):
     lines.append(_instructions(f))
     if (f.get("idle_wait") or {}).get("field_rules") == 1:
         # The same frozen capability controls the gateway and the one-shot gate.
-        fields = "空仓顶层必填id,action,why,next_min，勿填plan_state。WAIT另填review，可选watch，勿带委托字段。"
+        optional = "" if f["idle_wait"].get("timer_only") else "可选watch，"
+        fields = f"空仓顶层必填id,action,why,next_min，勿填plan_state。WAIT另填review，{optional}勿带委托字段。"
         if f["idle_wait"].get("review_setup"):
             fields += "本轮WAIT另须change，写具体变化或未达项。"
         if "OPEN" in ledger["actions"]:
             leverage = "leverage," if supports_policy(f.get("protocol", {}), 6) else ""
+            if f["idle_wait"].get("retry"):
+                leverage = "反向新开才填leverage,"
             fields += f"OPEN另填direction,{leverage}execution,qty,limit_px,invalid_if,plan，勿填review。"
             if f["alo"]:
                 fields += "止盈放plan内，不填execution，单档take_profit不带qty。"

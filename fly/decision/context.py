@@ -10,7 +10,7 @@ import re
 
 from fly.market.model import canonical, digest
 from fly.market.reviews import MARKET_SHOCKS, WATCH_CHECKS
-from fly.model import check, integer
+from fly.model import check, integer, supports_policy
 from fly.news.snapshot import snapshot as news_snapshot
 from fly.precision import CONTEXT, decimal
 from fly.replay import load_json
@@ -24,7 +24,7 @@ from .add_preview import preview
 from .field_issue import describe
 from .ledger import _ACTION, _REASONS, can_cancel, first_size_hint, order_refs, project
 from .market import market_lines
-from .missed_entry import missed_entry_line
+from .missed_entry import describe_miss, missed_order
 from .news import _TOPIC, news_lines
 from .prompt import MAX_ROOT_BYTES
 from .ranges import capability
@@ -390,6 +390,7 @@ def freeze(
         # the mere presence of an old stop in the account history.
         closed = next((r for r in reversed(records) if r["kind"] == "ROUND_CLOSED"), None) if idle else None
         stopped = closed is not None and closed["reason"] == "STOP"
+        missed = None
         hits = []
         if stopped and request:
             # Paused stops have no STOP_RESULT wake. A resumed session must
@@ -400,8 +401,10 @@ def freeze(
             ])
         elif idle and request:
             hits = [e for e in request["observations"] if e["reason"] == "watch"]
-            if "OPEN" in view["actions"] and opening and (missed := missed_entry_line(state, opening, request)):
-                view["lines"].append(missed)
+            if "OPEN" in view["actions"] and opening:
+                missed = missed_order(state, opening, request)
+                if missed:
+                    view["lines"].append(describe_miss(state, opening, missed))
         data = {
             "schema": SCHEMA,
             "session": session,
@@ -503,6 +506,15 @@ def freeze(
                 executable=aligned and not block_increase,
                 timeout_ms=timeout_ms,
             )
+            if idle and supports_policy(data["protocol"], 9):
+                # Only explicit OPEN may arm a new idle price path. Keep the
+                # previous protocol in frozen requests for offline inspection.
+                rules = data["idle_wait"]
+                rules["timer_only"] = True
+                if missed and missed.leverage:
+                    rules["retry"] = dict(direction="LONG" if missed.side > 0 else "SHORT",
+                                          leverage=missed.leverage)
+                    data["protocol"]["retry_plan_id"] = missed.plan_id
             cap = capability(data["protocol"], view["actions"], held=data["held"], resting=data["alo"])
             if cap:
                 data["protocol"]["range_plan"] = cap

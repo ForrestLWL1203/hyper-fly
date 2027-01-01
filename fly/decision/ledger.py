@@ -295,12 +295,16 @@ def _use(order):
 
 def trigger_path(trigger):
     """Only the authorized, alternating price comparisons, in observation order."""
-    up = trigger["operator"] == ">="
-    prices = (trigger["value"], *trigger.get("then", ()))
-    path = "→".join(
-        ("≥" if up == (i % 2 == 0) else "≤") + "$" + _n(price)
-        for i, price in enumerate(prices)
-    )
+    if "zone" in trigger:
+        low, high = trigger["zone"]
+        path = f"进入[${_n(low)},${_n(high)}]"
+    else:
+        up = trigger["operator"] == ">="
+        prices = (trigger["value"], *trigger.get("then", ()))
+        path = "→".join(
+            ("≥" if up == (i % 2 == 0) else "≤") + "$" + _n(price)
+            for i, price in enumerate(prices)
+        )
     pct = trigger.get("min_flow_pct")
     return path + (f" 且5m同向主动成交≥{pct}%" if type(pct) is int else "")
 

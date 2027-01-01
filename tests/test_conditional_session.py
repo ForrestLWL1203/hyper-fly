@@ -20,7 +20,7 @@ from tests.market.test_paper import T, book, gap, line, mark, stream, trade
 from tests.market.test_wake import clock
 from tests.test_decision_order_plan import PLAN
 from tests.test_decision_protocol import reply
-from tests.test_entry_attention import _EntrySession
+from tests.test_entry_attention import _EntrySession, legacy_price_reviews
 from tests.test_runtime_session import Controlled
 
 
@@ -115,6 +115,50 @@ class ConditionalLiveTests(_EntrySession):
         self.assertEqual(self.actor.state.account.qty, Decimal("-0.01"))
         self.assertEqual(self.actor.state.plan.stop, 48500)
         self.finish(302)
+
+    def test_zone_skips_overjump_then_enters_on_real_print_and_reports_partial_fill_once(self):
+        oid = self.arm(trigger=dict(zone=["48040", "48060"], ttl_ms=60000), leverage=10)
+        self.advance(41, *tick(20, 48080), *tick(30, 48010), mark(40, "48050"))
+        self.assertTrue(self.actor.state.orders[oid].awaiting_trigger)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.advance(151, *tick(50, 48060), book(70, "48059", "48061", sell_qty="0.004"))
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.004"))
+        self.assertEqual(self.actor.state.plan.stop, 47500)
+        self.assertEqual(self.actor.state.effective_leverage, 10)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
+        self.assertIn("余量已撤勿重复补单", self.worker.requests[-1]["messages"][-1]["content"])
+        self.advance(300, *tick(200, 48040))
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(len(self.actor.state.fills), 1)
+        self.finish(301)
+
+    def test_zone_and_flow_need_one_qualifying_print_even_when_initial_price_is_inside(self):
+        oid = self.arm(trigger=dict(zone=["47990", "48020"], min_flow_pct=55, ttl_ms=600000),
+                       direction="SHORT", plan=dict(PLAN, stop_mark_px="48500"),
+                       limit_px="47985", next_min=3)
+        self.advance(21, *tick(20, 48000))
+        for at in range(3000, 300001, 3000):
+            self.advance(at + 1, *tick(at, 48030))
+        self.assertTrue(self.actor.state.orders[oid].awaiting_trigger)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.advance(300131, *tick(300010, 47990), book(300020, "47989", "47991"))
+        self.assertEqual(self.actor.state.account.qty, Decimal("-0.01"))
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertTrue(self.worker.requests[-1]["held"])
+        self.finish(300132)
+
+    def test_no_approval_loop_on_timer_and_expiry_releases_the_deferred_timer(self):
+        oid = self.arm(trigger=dict(zone=["48040", "48060"], ttl_ms=181000), next_min=3)
+        for at in range(3000, 180001, 3000):
+            self.advance(at + 1, *tick(at, 48000))
+        self.advance(180011)
+        self.assertEqual(len(self.worker.requests), 1)
+        self.advance(181011, *tick(181010, 48040))
+        self.assert_flat()
+        self.assertEqual(self.actor.state.orders[oid].reason, "TRIGGER_EXPIRED")
+        self.assertEqual(len(self.worker.requests), 2)
+        self.assertEqual(self.actor.log["wake"]["reasons"], ["SCHEDULED"])
+        self.finish(181012)
 
     def test_saved_limits_leave_authorized_trigger_and_stop_on_the_original_profile(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "account"
@@ -333,6 +377,7 @@ class ConditionalLiveTests(_EntrySession):
         self.assertEqual(self.actor.log["wake"]["reasons"], ["ENTRY_RESULT"])
         self.finish(900252)
 
+    @legacy_price_reviews
     def test_watch_at_same_touch_only_reviews_previous_decision_once(self):
         self.advance(1, *tick(0, 48000))
         why, review = "突破仍缺成交证据", "触及48060复核主动买入"
@@ -353,6 +398,7 @@ class ConditionalLiveTests(_EntrySession):
         self.assertFalse(self.actor.state.orders)
         self.finish(900252)
 
+    @legacy_price_reviews
     def test_model_can_cancel_armed_order_from_the_next_snapshot(self):
         oid = self.arm(
             trigger=dict(operator="<=", value="47950", then=["48060"], ttl_ms=300000),
