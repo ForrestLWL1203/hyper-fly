@@ -53,8 +53,8 @@ def _can_arm(state):
             and 0 <= state.now - state.trade_ms <= state.config.stale_ms)
 
 
-def _check_start(state, market, trigger):
-    """Never admit an already satisfied path or infer a trade from mark/mid."""
+def _check_start(state, market, trigger, *, at_admission=False):
+    """Require a fresh print. Legacy commands require an unmet first level."""
     check(_can_arm(state), "STALE_EXECUTION")
     try:
         hl = market["venues"]["hl"]
@@ -65,8 +65,7 @@ def _check_start(state, market, trigger):
         check(last > ZERO, "STALE_EXECUTION")
     except (KeyError, TypeError, ValueError):
         raise ValueError("STALE_EXECUTION") from None
-    if "zone" in trigger:
-        # Zone membership uses the next fresh print, not an inferred crossing.
+    if at_admission or "zone" in trigger:
         return
     first = decimal(trigger["value"])
     check(last < first if trigger["operator"] == ">=" else last > first, "TRIGGER_ALREADY_MET")

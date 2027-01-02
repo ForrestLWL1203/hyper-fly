@@ -88,6 +88,7 @@ class PlanRun:
 
     def reset(self):
         self.wave = None
+        self.ledger_version = None
         self.question = self.exchange = self.cut = self.supplement = self.evidence = None
         self.low = self.high = None
 
@@ -126,6 +127,7 @@ class PlanRun:
                 waits = recent(actor.store, facts, since_ms=(actor.strategy_state or {}).get("since_ms", 0))
             proposal, state = inputs.from_frozen(ticket.frame, live=actor.market, waits=waits)
             self.cut = Cut(proposal, state, market)
+            self.ledger_version = state.version
             self.exchange = Planning(self.cut)
             self.high = self.low = state.mark
         else:
@@ -210,15 +212,24 @@ class PlanRun:
                 for key in ("review_window", "review_vote"):
                     if key in result:
                         d.notes[key] = result[key]
+            if status in ("PROPOSED", "SUPPLEMENT"):
+                scope = actor._recheck
+                check(not d.market_gap and scope.version == self.ledger_version, "STALE_EXECUTION")
+                # Revalidation.observe checks every intervening batch. A flat
+                # zero settlement advances the journal without changing risk.
+                if scope.causes:
+                    check(scope.causes == {"ZERO_FUNDING"} and idle_account(state)
+                          and state.account == self.cut.state.account and state.config == self.cut.state.config
+                          and state.config_version == self.cut.state.config_version, "STALE_EXECUTION")
+                    self.ledger_version = state.version
+                check(state.version == self.ledger_version, "STALE_EXECUTION")
             if status == "PROPOSED":
-                check(not d.market_gap and not actor._recheck.causes, "STALE_EXECUTION")
                 self._guard(p, result, now)
                 d.command = deliver(self.exchange, self.cut, state, market, at_ms=now,
-                                    command_id=d.ticket.command_id)
+                                    command_id=d.ticket.command_id, funding_version=self.ledger_version)
                 d.notes["invalid_if"] = p["invalidation"]["ref"]
                 return
             if status == "SUPPLEMENT":
-                check(not d.market_gap and not actor._recheck.causes, "STALE_EXECUTION")
                 d.notes["why"] = "仅试算或补充字段，未授权交易"
                 self.supplement = result
             d.command.update(action="WAIT", valid_until_ms=d.deadline)
@@ -265,7 +276,7 @@ class PlanRun:
         if self.supplement:
             if (request or actor.control_pending or not idle_account(state)
                     or any(e["reason"] == "HANDOVER" for e in external)
-                    or state.version != self.cut.state.version or state.config_version != self.cut.state.config_version
+                    or state.version != self.ledger_version or state.config_version != self.cut.state.config_version
                     or now >= self.cut.frame["deadline_ms"] or actor.protection_only or actor._change
                     or actor._risk_ready() or actor._fenced or actor.stopping):
                 self.clock.note(log, "SUPPLEMENT_RETIRED")

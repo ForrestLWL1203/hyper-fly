@@ -9,7 +9,7 @@ from unittest import TestCase
 from fly.decision.context import Texts
 from fly.decision.planning import Inputs
 from fly.market.core import Market
-from fly.market.model import canonical
+from fly.market.model import canonical, digest
 from fly.model import Event
 from fly.store import Store
 from fly.strategies import payload as profile
@@ -60,6 +60,64 @@ def admitted(test, *, compact=False, plan=None, depth="1"):
 
 
 class MandateTests(TestCase):
+    def test_old_sealed_zone_still_waits_for_a_new_print(self):
+        plan = breakout(trigger=dict(zone=["49400", "49500"], ttl_ms=60000))
+        store, command = admitted(self, plan=plan)
+        proof = command["plan"]["mandate"]
+        del proof["conditions"]["entry"]["at_admission"]
+        del proof["seal"]
+        proof["seal"] = digest(proof)
+        push(store, "Command", command)
+        push(store, delta=150)
+        self.assertTrue(store.state.live()[0].awaiting_trigger)
+        self.assertTrue(store.verify())
+
+    def test_already_in_zone_matches_once_and_preserves_partial_protection(self):
+        plan = breakout(trigger=dict(zone=["49400", "49500"], ttl_ms=60000))
+        store, command = admitted(self, plan=plan, depth="0.02")
+        records = push(store, "Command", command)
+        self.assertEqual([r["kind"] for r in records].count("ENTRY_TRIGGERED"), 1)
+        push(store, delta=100)
+        self.assertEqual(store.state.account.qty, D("0.02"))
+        self.assertEqual(store.state.plan.stop, D("49300"))
+        self.assertEqual(len(store.state.fills), 1)
+        self.assertTrue(store.verify())
+
+    def test_registration_counts_only_the_first_hit_and_requires_fresh_return(self):
+        path = dict(operator=">=", value="49495", then=["49480"], ttl_ms=60000)
+        store, command = admitted(self, plan=breakout(trigger=path))
+        push(store, "Command", command)
+        self.assertEqual(store.state.live()[0].trigger_step, 1)
+        push(store, delta=105)
+        self.assertFalse(store.state.fills)
+        tick_trade(store, "49480")
+        push(store, "Book", book(1, "49479", "49481")[2])
+        push(store, delta=100)
+        self.assertEqual(store.state.account.qty, D("0.04"))
+        self.assertTrue(store.verify())
+
+    def test_registration_cannot_guess_aggressor_flow(self):
+        path = dict(operator=">=", value="49495", min_flow_pct=60, ttl_ms=60000)
+        store, command = admitted(self, plan=breakout(trigger=path))
+        push(store, "Command", command)
+        self.assertTrue(store.state.live()[0].awaiting_trigger)
+        tick_trade(store, "49499", flow=["59", "41"])
+        self.assertTrue(store.state.live()[0].awaiting_trigger)
+        tick_trade(store, "49499", flow=["60", "40"])
+        self.assertFalse(store.state.live()[0].awaiting_trigger)
+        self.assertTrue(store.verify())
+
+    def test_immediate_hit_never_chases_a_price_outside_its_locked_cap(self):
+        path = dict(operator=">=", value="49498", ttl_ms=60000)
+        store, command = admitted(self, plan=breakout(trigger=path, limit_px="AUTO"))
+        self.assertEqual(command["limit_px"], "49507")
+        push(store, "Command", command)
+        push(store, "Book", book(1, "49507", "49508")[2])
+        push(store, delta=100)
+        self.assertFalse(store.state.fills)
+        self.assertFalse(store.state.live())
+        self.assertTrue(store.verify())
+
     def test_partial_primary_remains_protected_but_cannot_post_the_group(self):
         store, command = admitted(self, depth="0.02")
         push(store, "Command", command)

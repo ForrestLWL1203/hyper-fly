@@ -26,6 +26,35 @@ def sale(**extra):
 
 
 class CloseEntryTests(TestCase):
+    def test_auto_retest_has_its_own_bound_and_keeps_close_flow_and_return_strict(self):
+        proposal = sale(then=["49490", "49450"], min_flow_pct=55) | dict(limit_px="AUTO")
+        store = self.arm(proposal, compact=True)
+        o = store.state.live()[0]
+        self.assertEqual(o.trigger["value"], "49420")
+        self.assertEqual(o.trigger["then"], ["49481", "49450"])
+        self.assertEqual(o.limit_px, Decimal("49441"))
+        tick_trade(store, "49420", delta=T - store.state.now - 1)
+        tick_trade(store, "49480")
+        self.assertEqual(store.state.live()[0].trigger_step, 1)
+        tick_trade(store, "49481")
+        tick_trade(store, "49451", flow=["4", "6"])
+        tick_trade(store, "49450", flow=["46", "54"])
+        self.assertEqual(store.state.live()[0].trigger_step, 2)
+        tick_trade(store, "49450", flow=["45", "55"])
+        push(store, "Book", book(1, "49441", "49442")[2])
+        push(store, delta=100)
+        self.assertEqual(store.state.account.qty, Decimal("-0.04"))
+        self.assertTrue(store.verify())
+
+    def test_already_below_does_not_prove_a_close(self):
+        proposal = sale(value="49500", then=["49550", "49510"]) | dict(limit_px="AUTO")
+        store = self.arm(proposal)
+        self.assertEqual(store.state.live()[0].trigger_step, 0)
+        tick_trade(store, "49501", delta=T - store.state.now - 1)
+        tick_trade(store, "49550")
+        self.assertEqual(store.state.live()[0].trigger_step, 0)
+        self.assertTrue(store.verify())
+
     def arm(self, proposal, *, compact=False):
         # Initial snapshots and ledger start two seconds before a real UTC cut.
         with patch("tests.test_mandate.T", T - 2000), patch("tests.market.test_paper.T", T - 2000):

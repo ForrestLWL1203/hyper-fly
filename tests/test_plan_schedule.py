@@ -15,7 +15,7 @@ from fly.runtime.session import LiveSession
 from fly.runtime.worker import Completion
 from fly.store import Store
 from fly.strategies import payload
-from tests.market.test_paper import T, book, mark, stream, trade
+from tests.market.test_paper import T, book, mark, settlement, stream, trade
 from tests.test_planning import decline, pullback, breakout
 from tests.test_runtime_session import Controlled
 
@@ -72,6 +72,30 @@ class _PlanSession(TestCase):
 class OnlineDeadlineTests(_PlanSession):
     options = dict(timeout_ms=load()[1]["deepseek"].timeout_ms)
 
+    def test_break_during_inference_uses_delivery_depth_before_any_other_call(self):
+        for ms in range(2000, 108_001, 2000):
+            self.tick(ms)
+        self.tick(109_021, 49457)
+        for row in stream(book(109_145, "49456", "49457")):
+            self.actor.add(row)
+        self.actor.pulse(T + 109_146)
+        self.answer(109_421, **breakout(
+            direction="SHORT", leverage=10, limit_px="49416", stop_mark_px="49586",
+            ttl_ms=self.calls[0]["default_ttl_ms"], anchor="5m.low",
+            invalidation=dict(ref="5m.high", confirm="CLOSE"),
+            targets=[dict(limit_px="49136", execution="GTC", share_bps=10000)],
+            trigger=dict(operator="<=", value="49464", ttl_ms=180000)))
+        self.assertEqual(self.actor.state.live()[0].triggered_ms, T + 109_421)
+        self.actor.pulse(T + 109_522)
+        s = self.actor.state
+        self.assertEqual((s.account.qty, s.account.cost), (Decimal("-0.04"), Decimal("1978.24")))
+        self.assertEqual(s.plan.stop, Decimal("49586"))
+        self.assertEqual(len(self.calls), 1)
+        self.actor.pulse(T + 110_800)
+        self.assertEqual([row["attribution"]["purpose"] for row in self.calls], ["PLAN", "HOLD"])
+        self.actor.close(T + 110_810)
+        self.assertTrue(self.db.verify())
+
     def test_slow_plan_and_supplement_share_the_original_deadline(self):
         item = self.calls[0]
         self.assertEqual(item["timeout_ms"], 120_000)
@@ -101,6 +125,77 @@ class OnlineDeadlineTests(_PlanSession):
 
 
 class PlanSessionTests(_PlanSession):
+    def test_single_price_with_complete_flow_uses_the_delivery_cut(self):
+        original = self.actor.market.snapshot
+
+        def snapshot(now):
+            data = original(now)
+            window = data["venues"]["hl"]["flow"]["seconds"]["300"]
+            window.update(full_history=True, buy_btc=Decimal("6"), sell_btc=Decimal("4"))
+            data["snapshot_id"] = digest({k: v for k, v in data.items() if k != "snapshot_id"})
+            return data
+
+        with patch.object(self.actor.market, "snapshot", snapshot):
+            self.answer(10, **breakout(trigger=dict(operator=">=", value="49495",
+                                                     min_flow_pct=60, ttl_ms=60000)))
+        self.actor.pulse(T + 120)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.04"))
+        self.assertEqual(self.actor.state.plan.mandate["trade_stamp"]["flow5"], ["6", "4"])
+        self.assertEqual(len(self.calls), 1)
+        self.actor.close(T + 121)
+        self.assertTrue(self.db.verify())
+
+    def test_incomplete_or_rounded_flow_must_not_authorize_a_fill(self):
+        original = self.actor.market.snapshot
+
+        def snapshot(now):
+            data = original(now)
+            window = data["venues"]["hl"]["flow"]["seconds"]["300"]
+            window.update(full_history=True, buy_btc=Decimal("5.99999"), sell_btc=Decimal("4.00001"),
+                          buy_pct=Decimal("60"))
+            data["snapshot_id"] = digest({k: v for k, v in data.items() if k != "snapshot_id"})
+            return data
+
+        with patch.object(self.actor.market, "snapshot", snapshot):
+            self.answer(10, **breakout(trigger=dict(operator=">=", value="49495",
+                                                     min_flow_pct=60, ttl_ms=60000)))
+        self.actor.pulse(T + 120)
+        self.assertTrue(self.actor.state.live()[0].awaiting_trigger)
+        self.assertFalse(self.actor.state.fills)
+        self.actor.close(T + 121)
+        self.assertTrue(self.db.verify())
+
+    def test_flat_zero_settlement_preserves_one_authorization_and_frozen_context(self):
+        original = self.actor.state.version
+        for row in stream(settlement(20, 0)):
+            self.actor.add(row)
+        self.actor.pulse(T + 21)
+        current = self.actor.state.version
+        self.assertGreater(current, original)
+        self.answer(30, **pullback(anchor={"ref": "1h.low"}, limit_px="AUTO"))
+        self.assertEqual(len(self.calls), 1)
+        m = self.actor.state.plan.mandate
+        self.assertEqual(m["funding_version"], current)
+        self.assertEqual(m["context"]["account_version"], original)
+        self.assertEqual(m["proposal"]["anchor"], "1h.low")
+        self.actor.pulse(T + 135)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.04"))
+        self.actor.close(T + 140)
+        self.assertTrue(self.db.verify())
+
+    def test_zero_settlement_during_preview_does_not_replace_final_permission(self):
+        for row in stream(settlement(20, 0)):
+            self.actor.add(row)
+        self.actor.pulse(T + 21)
+        self.answer(30, **pullback(action="PREVIEW"))
+        self.assertFalse(self.actor.state.live())
+        self.assertEqual(len(self.calls), 2)
+        self.answer(40, **pullback())
+        self.actor.pulse(T + 150)
+        self.assertEqual(self.actor.state.account.qty, Decimal("0.04"))
+        self.actor.close(T + 151)
+        self.assertTrue(self.db.verify())
+
     def test_tiny_funding_rate_stays_fixed_point_through_delivery(self):
         original = self.actor.market.snapshot
 

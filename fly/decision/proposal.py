@@ -2,9 +2,11 @@
 
 from decimal import localcontext
 
+from fly.conditional import admission_mode
 from fly.model import ORDER_WORKSPACE, entry_leverage, keys, validate_entry_trigger
 from fly.orders import stop_price
 from fly.precision import CONTEXT, positive
+from .entry_quotes import lock_entry_prices
 from .field_issue import FieldError, field_name
 from .legs import _price, _size
 from .plan_evidence import STRUCTURE_TFS
@@ -137,6 +139,52 @@ def _structure(p, frame, side, price, stop):
     return resolved, boundary
 
 
+def _trigger_prices(trigger, cfg):
+    try:
+        validate_entry_trigger(trigger, mandate=True, diagnostics=True)
+    except ValueError as exc:
+        reason, _, key = str(exc).partition(":")
+        path = "trigger" + ("." + field_name(key) if key else "")
+        raise FieldError(reason, "invalid", path) from None
+    if "value" in trigger:
+        _number(trigger["value"], "trigger.value", cfg)
+    for name in ("zone", "then"):
+        for i, px in enumerate(trigger.get(name, ())):
+            _number(px, f"trigger.{name}.{i}", cfg)
+
+
+def resolve_entry(p, state, market):
+    """Translate only explicit planner options, never expand a sealed command."""
+    if not isinstance(p, dict) or p.get("action") not in ("OPEN", "PREVIEW"):
+        return
+    auto = p.get("limit_px") == "AUTO"
+    path = p.get("trigger")
+    if not auto and not (isinstance(path, dict) and "retest" in path):
+        return
+    _fields(p, _REQUIRED, _OPTIONAL)
+    _require(p["direction"] in ("LONG", "SHORT"), "direction", "INVALID_DIRECTION")
+    _require(p["execution"] == "IOC", "limit_px", "INVALID_PRICE")
+    cfg = state.config
+    with localcontext(CONTEXT):
+        qty = _number(p["qty"], "qty", cfg, size=True)
+        if not auto:
+            _number(p["limit_px"], "limit_px", cfg)
+        retest = auto
+        if "trigger" in p:
+            if isinstance(path, dict) and "retest" in path:
+                mode = path.pop("retest")
+                _require(mode in ("AUTO", "STRICT") and "zone" not in path,
+                         "trigger.retest", "INVALID_ENTRY_TRIGGER")
+                retest = mode == "AUTO"
+            _trigger_prices(path, cfg)
+            # The wider band must never rescue an invalid original price.
+            stop = _number(p["stop_mark_px"], "stop_mark_px", cfg, stop=True)
+            side = 1 if p["direction"] == "LONG" else -1
+            for level in path.get("zone") or [path["value"], *path.get("then", [])]:
+                _require(side * (positive(level) - stop) > 0, "trigger", "TRIGGER_INVALIDATED")
+        return lock_entry_prices(state, market, p, qty, retest=retest)
+
+
 def _entry(p, frame, state, market):
     cfg = state.config
     try:
@@ -165,19 +213,11 @@ def _entry(p, frame, state, market):
     if "trigger" in p:
         _require(frame["trigger"], "trigger", "TRIGGER_UNAVAILABLE")
         _require(p["execution"] == "IOC", "execution", "TRIGGER_REQUIRES_IOC")
+        _trigger_prices(p["trigger"], cfg)
         try:
-            validate_entry_trigger(p["trigger"], mandate=True, diagnostics=True)
-            _check_start(state, market, p["trigger"])
+            _check_start(state, market, p["trigger"], at_admission=frame.get("check_price_now", True))
         except ValueError as exc:
-            reason, _, key = str(exc).partition(":")
-            path = "trigger" + ("." + field_name(key) if key else "")
-            raise FieldError(reason, "invalid", path) from None
-        trigger = p["trigger"]
-        if "value" in trigger:
-            _number(trigger["value"], "trigger.value", cfg)
-        for name in ("zone", "then"):
-            for i, px in enumerate(trigger.get(name, ())):
-                _number(px, f"trigger.{name}.{i}", cfg)
+            raise FieldError(str(exc), "invalid", "trigger") from None
 
 
 def _increments(p, frame, cfg, side, price, stop, boundary):
@@ -344,7 +384,7 @@ def validate(p, frame, state, market):
     return resolved
 
 
-def conditions(p, resolved, *, legacy_close=False):
+def conditions(p, resolved, *, legacy_close=False, check_price_now=True):
     """Spell out the proposal.1 dependencies for auditing, never as a command."""
     long = p["direction"] == "LONG"
     against = "<=" if long else ">="
@@ -357,6 +397,8 @@ def conditions(p, resolved, *, legacy_close=False):
     if "trigger" in p:
         mode = "CLOSE_THEN_TRADE" if "close_tf" in p["trigger"] else "TRADE"
         entry.update(mode=mode, path=p["trigger"], cancel_on=["GAP", "EXPIRY", "INVALID"])
+        if check_price_now:
+            entry["at_admission"] = admission_mode(p["trigger"])
         if mode == "CLOSE_THEN_TRADE" and not legacy_close:
             path = p["trigger"]
             if path.get("on_close"):

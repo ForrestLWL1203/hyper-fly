@@ -5,7 +5,7 @@ from dataclasses import replace
 from decimal import Decimal as D, localcontext
 from unittest import TestCase
 
-from fly.decision.entry_quotes import entry_quote_hint
+from fly.decision.entry_quotes import entry_quote_hint, lock_entry_prices
 from fly.matching import make_book
 from tests.market.test_paper import T
 from tests.test_conditional_session import tick
@@ -14,6 +14,28 @@ from tests.test_valuation import account
 
 
 class EntryQuotesTests(TestCase):
+    def test_auto_uses_spread_completed_volatility_and_depth_without_consuming_it(self):
+        book = self.state.book
+        original = deepcopy(book)
+
+        def price(qty="0.01"):
+            plan = dict(limit_px="AUTO", direction="LONG", method="PULLBACK")
+            return lock_entry_prices(self.state, self.market, plan, D(qty), retest=False)["limit_px"]
+
+        self.assertEqual(price(), "51411")
+        self.assertEqual(price("2"), "51426")
+        self.assertEqual(book, original)
+        self.windows["15m"]["atr14"] = "400"
+        self.windows["5m"]["atr14"] = "150"
+        self.assertEqual(price(), "51416")
+        self.windows["5m"]["closed"]["coverage"] = "partial"
+        self.assertEqual(price(), "51421")
+        self.windows.clear()
+        book.asks[-1] = D("51419"), D("1")
+        self.assertEqual(price("0.1"), "51420")
+        book.bids[0] = D("51350"), D("1")
+        self.assertEqual(price(), "51426")
+
     def setUp(self):
         state = self.state = account()
         state.now = state.book_ms = state.mark_ms = 1_800_000_000_000

@@ -10,7 +10,14 @@ from .precision import decimal, quantize_perp_price
 QUOTE_GRACE_MS = 1_500
 
 
-def prepare(s, command, order, plan):
+def admission_mode(trigger):
+    """One fresh price can prove at most one step, never a close or flow."""
+    if "close_tf" in trigger:
+        return "NEXT_CLOSE"
+    return "LAST_TRADE"
+
+
+def prepare(s, command, order, plan, *, at_admission=False):
     trigger = command["trigger"]
     if "close_tf" in trigger:
         # Standalone cost projections can call prepare without the planner.
@@ -30,7 +37,7 @@ def prepare(s, command, order, plan):
         check(not plan.triggered(level), "TRIGGER_INVALIDATED")
     worst = levels[0] if zone and order.side < 0 else levels[-1]
     check(order.side * (order.limit_px - worst) >= 0, "TRIGGER_LIMIT")
-    if not zone:
+    if not zone and not at_admission:
         above = trigger["operator"] == ">="
         check(s.book.bids[0][0] < levels[0] if above else s.book.asks[0][0] > levels[0],
               "TRIGGER_ALREADY_MET")
@@ -227,6 +234,20 @@ def _close_step(r, order, px, flow5):
     return False
 
 
+def on_admission(r, order):
+    """Evaluate the first price step against the delivery cut's fresh print."""
+    mandate = r.s.plan.mandate
+    mode = mandate and mandate["conditions"]["entry"].get("at_admission")
+    if not mode:
+        return
+    px = decimal(mandate["context"]["last_trade"])
+    if r.s.plan.triggered(px):
+        r.cancel(order, "TRIGGER_INVALIDATED")
+        return
+    if mode == "LAST_TRADE":
+        _advance(r, order, px, mandate["trade_stamp"].get("flow5"))
+
+
 def on_trade(r, px, flow5=None):
     s = r.s
     o = _pending(s)
@@ -258,6 +279,11 @@ def on_trade(r, px, flow5=None):
         return
     if "close_tf" in path and not o.trigger_step and not _close_step(r, o, px, flow5):
         return
+    _advance(r, o, px, flow5)
+
+
+def _advance(r, o, px, flow5):
+    s, path = r.s, o.trigger
     remaining = path.get("then", [])
     evidence = {}
     if "zone" in path:
@@ -313,7 +339,10 @@ def ready(r, o):
     check(s.now >= due, "AUTH_REVOKED")
     deadline = min(o.valid_until_ms, due + QUOTE_GRACE_MS)
     check(s.now < deadline and "Book" not in s.gaps, "STALE_BOOK")
-    if s.book is None or s.book_ms <= o.triggered_ms:
+    # The delivery quote can already be newer than the observed trade.
+    # Ordinary post-registration hits still require a subsequent snapshot.
+    current = o.triggered_ms == o.created_ms and s.book_ms >= s.trade_ms
+    if s.book is None or (s.book_ms <= o.triggered_ms and not current):
         # The print often consumes the previous quote. Never fill from it.
         r.schedule("ARRIVE", o.order_id, deadline)
         return False

@@ -816,7 +816,8 @@ class Reducer:
                         plan = managed.tightened(s, plan, p["stop_mark_px"])
             orders = build_orders(p, s.config, plan, s.now)
             if "trigger" in p:
-                conditional.prepare(s, p, orders[0], plan)
+                entry = plan.mandate["conditions"]["entry"] if plan.mandate else {}
+                conditional.prepare(s, p, orders[0], plan, at_admission="at_admission" in entry)
             if action == "OPEN" and plan.ladder:
                 execution_plan.validate_targets(s, plan, orders)
             trim_now = self.immediate_trim(p)
@@ -1049,6 +1050,7 @@ class Reducer:
             if o.awaiting_trigger:
                 self.schedule("EXPIRY", o.order_id, o.valid_until_ms)
                 self.record("ENTRY_ARMED", order_id=o.order_id, expires_ms=o.valid_until_ms)
+                conditional.on_admission(self, o)
             else:
                 self.schedule("ARRIVE", o.order_id, s.now + s.config.order_latency_ms)
         self.dirty = True

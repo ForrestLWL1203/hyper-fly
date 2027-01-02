@@ -259,7 +259,7 @@ def _first_ceiling(state, direction, limit, stop):
     return cap, bound, (cap // (bound * step)) * step
 
 
-def fit_first(state, proposal):
+def fit_first(state, proposal, *, size_cap=None, reason=None):
     """Fit a validated draft once, before quoting or sealing any mandate."""
     cfg = state.config
     if not cfg.strategy:
@@ -268,6 +268,8 @@ def fit_first(state, proposal):
         requested = positive(proposal["qty"])
         limit = positive(proposal["limit_px"])
         cap, bound, qty = _first_ceiling(state, proposal["direction"], limit, positive(proposal["stop_mark_px"]))
+        if size_cap is not None:
+            qty = min(qty, size_cap)
         if requested <= qty:
             return proposal, None
         step = lot(cfg.sz_decimals)
@@ -280,10 +282,48 @@ def fit_first(state, proposal):
                 raise FieldError("MIN_NOTIONAL", "range", f"adds.{i}.qty")
             adds.append(leg | dict(qty=format(size, "f")))
         effective = proposal | dict(qty=format(qty, "f"), adds=adds)
-        sizing = dict(reason="FIRST_LIMIT" if requested * limit > cap else "SHORT_PRICE_RESERVE",
+        sizing = dict(reason=reason or ("FIRST_LIMIT" if requested * limit > cap else "SHORT_PRICE_RESERVE"),
                       requested_qty=proposal["qty"], qty=effective["qty"], price_bound=bound,
                       notional_cap_usd=cap, requested_add_qty=[leg["qty"] for leg in proposal["adds"]])
         return effective, _wire(sizing)
+
+
+def fit_and_quote(state, proposal, funding_rate, *, auto_limit=False):
+    """An AUTO size is a ceiling. Shrink the entire ladder, keeping every leg."""
+    effective, sizing = fit_first(state, proposal)
+    trial = quote(state, effective, funding_rate=funding_rate)
+    best = effective, sizing, trial
+    if not auto_limit or trial["reason"] not in (
+        "FIRST_LIMIT", "RISK_BUDGET", "EXPOSURE_LIMIT", "MARGIN_SHORTFALL", "STOP_MARGIN", "LEVERAGE_LIMIT"
+    ) or "failed_leg" not in trial:
+        return best
+    with localcontext(CONTEXT):
+        step = lot(state.config.sz_decimals)
+        low, high = 1, int(positive(effective["qty"]) / step) - 1
+        if trial["failed_leg"] == 0:
+            high = min(high, int(decimal(trial["max_qty"]) / step))
+        # Bound CPU for pathological sizes. Keep only a fully approved quote,
+        # never discard a small add or move a stop to make a proposal fit.
+        for _ in range(24):
+            if low > high:
+                break
+            mid = (low + high) // 2
+            try:
+                scaled, audit = fit_first(state, proposal, size_cap=step * mid, reason=trial["reason"])
+            except FieldError as exc:
+                if str(exc) != "MIN_NOTIONAL":
+                    raise
+                low = mid + 1
+                continue
+            priced = quote(state, scaled, funding_rate=funding_rate)
+            if priced["approved"]:
+                best = scaled, audit, priced
+                low = mid + 1
+            elif priced["reason"] in ("MIN_NOTIONAL", "TARGET_SIZE_PRECISION"):
+                low = mid + 1
+            else:
+                high = mid - 1
+    return best
 
 
 def entry_capacity(state, *, direction, price, size, stop, leverage):
@@ -315,7 +355,7 @@ def _quote(state, proposal, rate, filled, target_filled, expiry_px):
         check(proposal["execution"] == "IOC", "INVALID_ENTRY_TRIGGER")
         initial = replace(orders[0], qty=positive(proposal["qty"]))
         expires = integer(state.now + integer(proposal["ttl_ms"], minimum=1))
-        conditional.prepare(state, proposal | dict(valid_until_ms=expires), initial, plan)
+        conditional.prepare(state, proposal | dict(valid_until_ms=expires), initial, plan, at_admission=True)
     preview = []
     visible = None
     if "trigger" not in proposal and orders[0].execution in ("IOC", "GTC"):

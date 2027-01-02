@@ -289,10 +289,66 @@ class PlanningTests(_EntrySession):
     def test_trigger_zone_paths_and_order_admission_are_distinct(self):
         self.assertEqual(self.send(breakout(trigger=dict(zone=["49400", "49500"], ttl_ms=60000)))
                          ["status"], "PROPOSED")
+        hit = self.send(breakout(trigger=dict(operator=">=", value="49400", ttl_ms=60000)))
+        self.assertEqual(hit["status"], "PROPOSED")
         for trigger, reason in ((dict(zone=["49400", "49501"], ttl_ms=60000), "TRIGGER_LIMIT"),
-                                (dict(operator=">=", value="49400", ttl_ms=60000), "TRIGGER_ALREADY_MET"),
                                 (dict(operator="<=", value="49400", ttl_ms=5), "INVALID_TRIGGER_WINDOW")):
             self.assertEqual(self.send(breakout(trigger=trigger))["issue"]["reason"], reason)
+
+    def test_auto_prices_are_frozen_inward_and_numeric_limits_stay_exact(self):
+        plan = pullback(limit_px="AUTO", qty="0.24", adds=[], no_add_reason="单档")
+        result = self.send(plan)
+        self.assertEqual(result["status"], "PROPOSED", result.get("issue"))
+        self.assertEqual(result["proposal"]["limit_px"], "49509")
+        self.assertEqual(result["sizing"]["reason"], "RISK_BUDGET")
+        scenario = result["quote"]["scenarios"][0]
+        self.assertEqual(Decimal(scenario["average_px"]), Decimal("49509"))
+        self.assertGreater(Decimal(scenario["fees_usd"]), 0)
+        self.assertGreater(Decimal(scenario["margin_usd"]), 0)
+        self.assertLess(Decimal(scenario["stress_net_usd"]), 0)
+        self.assertLess(Decimal(result["proposal"]["qty"]), Decimal("0.101"))
+        strict = self.send(pullback(limit_px="49499"))
+        self.assertEqual(strict["proposal"]["limit_px"], "49499")
+        self.assertNotIn("entry_prices", strict)
+        self.assertEqual(self.send(pullback(limit_px="AUTO", execution="GTC",
+                                            rest_ttl_ms=60000))["issue"]["path"], "limit_px")
+        self.assertEqual(self.send(pullback(anchor={"ref": "1h.low", "bad": 1}))["issue"]["path"], "anchor")
+
+    def test_auto_scales_all_adds_at_the_worst_entry_without_moving_protection(self):
+        plan = pullback(stop_mark_px="47500", structure_tf="4h", anchor="4h.low",
+                        invalidation=dict(ref="4h.low", confirm="MARK"), limit_px="AUTO")
+        result = self.send(plan)
+        self.assertEqual(result["status"], "PROPOSED", result.get("issue"))
+        self.assertEqual(result["sizing"]["reason"], "RISK_BUDGET")
+        self.assertTrue(all(row["approved"] for row in result["quote"]["scenarios"]))
+        effective = result["proposal"]
+        self.assertEqual(effective["stop_mark_px"], "47500")
+        self.assertEqual(effective["leverage"], plan["leverage"])
+        self.assertLess(Decimal(effective["qty"]), Decimal(plan["qty"]))
+        for old, new in zip(plan["adds"], effective["adds"], strict=True):
+            self.assertLess(Decimal(new["qty"]), Decimal(old["qty"]))
+            self.assertEqual(new["limit_px"], old["limit_px"])
+
+    def test_retest_and_execution_options_are_independent_and_never_compound(self):
+        path = dict(operator="<=", value="49420", ttl_ms=60000)
+        plan = pullback(trigger=path, limit_px="AUTO")
+        both = self.send(plan)["proposal"]
+        self.assertEqual((both["trigger"]["value"], both["limit_px"]), ("49429", "49429"))
+        only_limit = self.send(plan | dict(trigger=path | dict(retest="STRICT")))["proposal"]
+        self.assertEqual((only_limit["trigger"]["value"], only_limit["limit_px"]), ("49420", "49429"))
+        only_test = self.send(plan | dict(limit_px="49422", trigger=path | dict(retest="AUTO")))["proposal"]
+        self.assertEqual((only_test["trigger"]["value"], only_test["limit_px"]), ("49422", "49422"))
+        zone = dict(zone=["49420", "49460"], ttl_ms=60000)
+        exact = self.send(plan | dict(trigger=zone))["proposal"]
+        self.assertEqual((exact["trigger"], exact["limit_px"]), (zone, "49469"))
+        for key, value in (("value", "49420.6"), ("retest", "ANY"), ("then", ["49000"])):
+            self.assertEqual(self.send(plan | dict(trigger=path | {key: value}))["status"], "REJECTED")
+
+    def test_auto_preview_cannot_expand_on_the_final_response(self):
+        session = self.inputs.start()
+        first = self.send(pullback(action="PREVIEW", limit_px="AUTO"), session)
+        self.assertEqual(first["status"], "SUPPLEMENT")
+        self.assertEqual(self.send(pullback(limit_px="49510"), session)["issue"]["reason"], "MANDATE_CHANGED")
 
     def test_only_integer_trigger_prices_are_translated_without_changing_the_path(self):
         for trigger in (dict(operator="<=", value=49420, then=[49490]),
