@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from fly.dashboard.__main__ import _Handler
+from fly.dashboard.board import Board, _Read
 from fly.dashboard.positions import project
-from fly.dashboard.reader import snapshot
+from fly.dashboard.reader import _status, snapshot
 from fly.runtime import paired
 from fly.runtime.worker import Completion
 from tests.market.test_paper import T, book, mark, stream, trade
@@ -171,6 +172,7 @@ class PaperDashboard(TestCase):
         info = dict(
             session=self.right.recorder.session,
             updated_ms=T + 1,
+            running=True,
             binance_book="ok",
             calendar=dict(coverage_missing=False),
             settings="PRIVATE-SETTING",
@@ -188,7 +190,7 @@ class PaperDashboard(TestCase):
         self.assertEqual(self.view(1)["health"]["calendar"], "缺失")
         self.open()
         delayed = self.view(5000)
-        self.assertEqual(delayed["health"]["mark"], "过期")
+        self.assertEqual(delayed["health"]["mark"], "未知")
         self.assertIsNone(delayed["summary"]["equity"])
         self.assertIsNone(delayed["positions"][0]["pnl"])
         stale = self.view(16000)
@@ -196,7 +198,62 @@ class PaperDashboard(TestCase):
         self.assertEqual(stale["health"]["book"], "失联")
         self.assertEqual(stale["health"]["calendar"], "已停止")
 
-    def test_flat_account_uses_newer_monitor_channels_and_rejects_stale_evidence(self):
+    def test_consumed_book_cannot_trigger_wss_expiry_or_be_reused(self):
+        board = Board(self.root, strategy=FAST)
+        path = self.root / FAST / "status.json"
+        path.write_text(json.dumps(dict(
+            session=self.right.recorder.session, running=True, updated_ms=T + 2,
+            hl_book="ok", hl_mark="ok", binance_book="ok",
+        )), encoding="utf-8")
+        for actor in (self.left, self.right):
+            actor.worker.answer()
+            actor.alarm = (T + 30, "RECOVERY")
+        for row in stream(book(10), mark(11), trade(20, "cross", "0.001", "47999")):
+            self.pair.add(row)
+        self.pair.pulse(T + 31)
+        self.assertIsNone(self.right.state.book)
+        self.assertNotIn("Book", self.right.state.gaps)
+        # A newer ledger cut invalidates a quote, not the monitor's subscription.
+        for ms in (31, 3517):
+            for view in ("positions", "decisions", "settings", "account"):
+                health = board.get("status", {"view": view}, force=True, now_ms=T + ms)["health"]
+                self.assertEqual((health["book"], health["mark"]), ("正常", "正常"))
+        self.assertFalse(board.state.fresh("Book"))
+        self.assertFalse(self.right.state.fresh("Book"))
+
+    def test_monitor_gap_and_recovery_do_not_require_a_new_account_version(self):
+        board = Board(self.root, strategy=FAST)
+        path = self.root / FAST / "status.json"
+        batch = self.right.store.last_batch
+        for ms, book_state, mark_state, want in (
+            (1, "gap", "ok", ("断流", "正常")),
+            (2, "ok", "stale", ("正常", "过期")),
+            (3, "ok", "ok", ("正常", "正常")),
+            (4, ["ok"], "NEVER_SEND", ("未知", "未知")),
+        ):
+            path.write_text(json.dumps(dict(
+                session=self.right.recorder.session, running=True, updated_ms=T + ms,
+                hl_book=book_state, hl_mark=mark_state, binance_book="gap",
+            )), encoding="utf-8")
+            for view in ("positions", "decisions", "settings", "account"):
+                health = board.get("status", {"view": view}, force=True, now_ms=T + ms)["health"]
+                self.assertEqual((health["book"], health["mark"]), want)
+                self.assertEqual(health["binance"], "断流")
+        self.assertEqual(self.right.store.last_batch, batch)
+
+    def test_monitor_before_resume_cannot_mark_new_connection_healthy(self):
+        out = self.root / FAST
+        cp = self.right.store.decision_checkpoint()
+        cp["runtime"]["resumed_ms"] = T + 5
+        (out / "status.json").write_text(json.dumps(dict(
+            session=cp["recorder"]["session"], running=True, updated_ms=T + 4, hl_book="ok",
+        )), encoding="utf-8")
+        with _Read(out / "paper.sqlite") as reader:
+            self.assertEqual(reader.monitor_since(cp), T + 5)
+            self.assertEqual(_status(out / "status.json", cp["recorder"]["session"],
+                                     T + 6, since=reader.monitor_since(cp)), {})
+
+    def test_flat_account_uses_monitor_channels_and_rejects_stale_evidence(self):
         path = self.root / FAST / "status.json"
         info = dict(
             session=self.right.recorder.session,
@@ -205,7 +262,7 @@ class PaperDashboard(TestCase):
             hl_book="ok",
             hl_mark="ok",
         )
-        self.assertEqual(self.view(6000)["health"]["book"], "过期")
+        self.assertEqual(self.view(6000)["health"]["book"], "未知")
         path.write_text(json.dumps(info), encoding="utf-8")
         channels = self.view(6000)["health"]
         self.assertEqual((channels["book"], channels["mark"]), ("正常", "正常"))
@@ -221,7 +278,7 @@ class PaperDashboard(TestCase):
         ):
             path.write_text(json.dumps(info | other), encoding="utf-8")
             channels = self.view(6000)["health"]
-            self.assertEqual((channels["book"], channels["mark"]), ("过期", "过期"))
+            self.assertEqual((channels["book"], channels["mark"]), ("未知", "未知"))
         path.write_text(json.dumps(info), encoding="utf-8")
         self.assertEqual(self.view(21000)["health"]["book"], "失联")
 

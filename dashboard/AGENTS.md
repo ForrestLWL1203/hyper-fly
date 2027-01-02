@@ -26,6 +26,7 @@ The user approved the trading controls for one paper account running a single mo
 
 For header trading controls and confirmation submit buttons, use the HyperEcho pause reference. Keep a flat pale background, no border, 30px height, 5px corners, 13px semibold text and a solid icon in the text color. Use a green triangle for 启动 and 恢复, and a red rounded square for 暂停 and 停止并清仓. Keep icons visible on narrow screens.
 
+Use the current engine session’s market monitor for WSS status on every tab. Show 未知 when the monitor is unavailable during operation. Consuming a simulated quote or delaying a ledger write must never change the displayed subscription health.
 
 The user requires explicit server-side field mapping on every API, including nested responses, control receipts and SSE. Never send full ledgers, prompts or model envelopes to the browser. Apply filters and paging on the server. Fetch details only when shown. Keep SSE scoped to the active tab, coalesce invalidations, and keep idle traffic light. Preserve the boundary between the read-only demonstration and the paper account.
 

@@ -14,7 +14,7 @@ from fly.store import _unpack
 from fly.strategies import STRATEGIES, payload
 from . import mapper
 from .decisions import _text
-from .reader import _CHANNEL, _calendar_health, _model, _status, validated_path
+from .reader import _calendar_health, _feed_health, _model, _status, validated_path
 
 
 def _number(value):
@@ -189,6 +189,7 @@ def header(out, token, now):
     if _has_account(out):
         with _read(out) as reader:
             cp = reader.checkpoint()
+            since = reader.monitor_since(cp)
             status["accountVersion"] = reader.db.execute("SELECT version FROM account WHERE id=1").fetchone()[0]
         rt = cp["runtime"]
         active = rt["trader"]
@@ -203,11 +204,10 @@ def header(out, token, now):
                 check(newer["revision"] != info["revision"], "MISMATCHED_ACCOUNT")
                 info = newer
         status["now"] = cp["now"]
-        monitor = _status(out / "status.json", cp["recorder"]["session"], now)
+        monitor = _status(out / "status.json", cp["recorder"]["session"], now, since=since)
         running = not rt["closing"] and (not info or info["mode"] != "STOPPED")
         if running:
-            for field, channel in (("book", "hl_book"), ("mark", "hl_mark"), ("binance", "binance_book")):
-                health[field] = _CHANNEL.get(monitor.get(channel), "失联" if not monitor else "待机")
+            health.update(_feed_health(monitor))
             health["ai"] = "决策中" if cp["in_flight"] else "待机"
             if not monitor.get("running"):
                 health["ai"] = "失联"

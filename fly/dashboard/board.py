@@ -151,6 +151,7 @@ class Board:
                     "MISMATCHED_ACCOUNT",
                 )
                 self.index.refresh(db, cp, out, orders=state.orders)
+                self.monitor_since = reader.monitor_since(cp)
             if fresh:
                 self.mutation += 1
             self.files, self.cp, self.identity = files, cp, identity
@@ -177,7 +178,7 @@ class Board:
             self._load(info, now)
         s = self.state
         if self.cp:
-            running, health, valid, monitor = _health(self.out, self.cp, s, now)
+            running, health, valid, monitor = _health(self.out, self.cp, s, now, since=self.monitor_since)
         else:
             running, valid = False, False
             health = dict.fromkeys(("book", "mark", "binance", "ai", "calendar"), "已停止")

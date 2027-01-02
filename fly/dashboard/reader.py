@@ -66,8 +66,15 @@ class _View(Store):
     def leverages(self):
         return dict(decisions._leverages(self.db))
 
+    def monitor_since(self, cp):
+        # A restart keeps the session ID. On first boot there is no resume
+        # boundary, so use the initial ledger cut (one primary-key lookup).
+        return cp["runtime"].get("resumed_ms") or self.db.execute(
+            "SELECT recv_ms FROM batches ORDER BY id LIMIT 1"
+        ).fetchone()[0]
 
-def _status(path, session, now):
+
+def _status(path, session, now, *, since=0):
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
             return {}
@@ -76,12 +83,28 @@ def _status(path, session, now):
             isinstance(data, dict)
             and data.get("session") == session
             and type(data.get("updated_ms")) is int
+            and data["updated_ms"] >= since
             and 0 <= now - data["updated_ms"] <= 15_000
         ):
             return data
     except (ValueError, OSError, RecursionError):
         pass
     return {}
+
+
+def _feed_health(monitor):
+    """Subscription health is sampled from the live market, independently of matching.
+
+    A print can consume the simulated book immediately. Flat accounts also
+    coalesce quotes. Neither event describes the state of a subscription.
+    """
+    def channel(key):
+        value = monitor.get(key)
+        if monitor.get("running") is True and isinstance(value, str):
+            return _CHANNEL.get(value, "未知")
+        return "未知"
+
+    return dict(book=channel("hl_book"), mark=channel("hl_mark"), binance=channel("binance_book"))
 
 
 def _calendar_health(cp, calendar):
@@ -94,36 +117,14 @@ def _calendar_health(cp, calendar):
     return "缓存" if calendar.get("cached") else "正常"
 
 
-def _health(out, cp, s, now):
-    info = _status(out / "status.json", cp["recorder"]["session"], now)
+def _health(out, cp, s, now, *, since):
+    info = _status(out / "status.json", cp["recorder"]["session"], now, since=since)
     stopped = cp["runtime"]["closing"] or s.mode == "STOPPED"
     running = not stopped and (
         0 <= now - s.now <= 15_000 or info.get("running") is True
     )
     inactive = "已停止" if stopped else "失联"
     calendar_text = _calendar_health(cp, info.get("calendar"))
-
-    def channel(stream, stamp):
-        if not running:
-            return inactive
-        # A flat account can go many seconds without persisting fresh quotes.
-        # Newer live monitor readings describe the feed, never the valuation.
-        # The engine also advances each channel's timestamp on a gap.
-        if (
-            info.get("running") is True
-            and info["updated_ms"] > stamp
-            and info["updated_ms"] >= cp["runtime"].get("resumed_ms", 0)
-        ):
-            current = _CHANNEL.get(str(info.get("hl_" + stream.lower())))
-            if current:
-                return current
-        if stream in s.gaps:
-            return "断流"
-        if stamp < 0:
-            return "待机"
-        if now - stamp > s.config.stale_ms or not s.fresh(stream):
-            return "过期"
-        return "正常"
 
     if not running:
         ai = inactive
@@ -138,14 +139,8 @@ def _health(out, cp, s, now):
         ai = "决策中"
     else:
         ai = "待机"
-    bn = _CHANNEL.get(str(info.get("binance_book")), "未知")
-    health = dict(
-        book=channel("Book", s.book_ms),
-        mark=channel("Mark", s.mark_ms),
-        binance=bn if running else inactive,
-        ai=ai,
-        calendar=calendar_text if running else "已停止",
-    )
+    health = _feed_health(info) if running else dict.fromkeys(("book", "mark", "binance"), inactive)
+    health.update(ai=ai, calendar=calendar_text if running else "已停止")
     # Preserve a clean stop's final mark. An interrupted writer cannot
     # keep a live valuation fresh simply by leaving its last clock frozen.
     mark_valid = stopped or (running and now - s.mark_ms <= s.config.stale_ms)
@@ -263,7 +258,7 @@ def _ledger(out, strategy, now_ms, *, target=None):
             "MISMATCHED_ACCOUNT",
         )
         clock = time_ns() // 1_000_000 if now_ms is None else now_ms
-        running, health, mark_valid, _ = _health(out, cp, state, clock)
+        running, health, mark_valid, _ = _health(out, cp, state, clock, since=store.monitor_since(cp))
         summary, positions = project(
             state, store.verified_records(), store.leverages(), mark_valid=mark_valid
         )
