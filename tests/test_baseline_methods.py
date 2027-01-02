@@ -15,7 +15,7 @@ from fly.store import Store
 from fly.strategies import payload
 from tests import test_plan_schedule as schedule
 from tests.market.test_paper import T
-from tests.test_planning import pullback
+from tests.test_planning import decline, pullback
 from tests.test_runtime_session import Controlled
 
 
@@ -105,7 +105,7 @@ class BaselineMethodTests(TestCase):
             case = self.trial(group)
             fields = dict(supporting_methods=[support()]) if group == "B" else {}
             case.answer(10, **pullback(action="PREVIEW", on_horizon="EXIT", **fields))
-            case.answer(20, action="WAIT", why="没有合适的入场")
+            case.answer(20, **decline("没有合适的入场"))
             case.tick(500, 49400)
             self.assertEqual([row["baseline"] for row in case.calls], [group, group])
             self.assertIsNone(case.actor.state.plan)

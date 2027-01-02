@@ -216,6 +216,14 @@ def _trace(log, batch, now, frames, results, state, start):
             if trial:
                 check(trial["id"] == frame["proposal_id"], "REVIEW_PROPOSAL_MISMATCH")
                 result["planning_attempt"] = trial["attempt"]
+                if trial.get("intent") and (
+                    (row["outcome"] == "ACCEPTED" and row["action"] == "WAIT" and trial["status"] == "WAIT")
+                    or (opening and trial["status"] == "PROPOSED")
+                ):
+                    result["intent"] = trial["intent"]
+                    if trial["intent"] == "PASS":
+                        result["declined"] = {k: trial["proposal"][k] for k in
+                                              ("method", "direction", "blocker", "change")}
                 if trial.get("issue"):
                     code = trial["issue"]["reason"]
                     if (isinstance(code, str) and code.isascii() and code.isupper()

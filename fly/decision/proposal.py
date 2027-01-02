@@ -16,6 +16,10 @@ FIXED_MANAGEMENT = ("A", "B", "C")
 FUSION = ("B", "C", "D")
 BASELINES = ("A", *FUSION)
 METHODS = ("PULLBACK", "BREAKOUT", "RANGE")
+BLOCKERS = {
+    "EVIDENCE": "证据未齐", "EDGE": "扣费后优势不足", "RISK": "风险不合适",
+    "MISSED": "机会已过", "DATA": "数据缺失",
+}
 BASIS_TFS = ("1h", "4h", "8h", "12h")
 _BASE = "id action why"
 _REQUIRED = (_BASE + " method direction basis_tf structure_tf anchor horizon_min on_horizon counter "
@@ -233,6 +237,54 @@ def _targets(targets, frame, cfg, side, prior, group="targets"):
     _require(total == 10000, group, "INVALID_TARGET_SHARES")
 
 
+def _wait(p, frame):
+    # A permission-only wait must not be attributed to a trading choice.
+    if "OPEN" not in frame["actions"]:
+        _fields(p, _BASE, "wave")
+        return
+    _require(p.get("intent") in ("PASS", "NO_SETUP"), "intent", "WAIT_INTENT_REQUIRED")
+    if p["intent"] == "NO_SETUP":
+        _fields(p, _BASE + " intent", "wave")
+        return
+    _fields(p, _BASE + " intent method direction blocker change", "await_close wave")
+    _require(p["method"] in METHODS, "method", "UNKNOWN_METHOD")
+    _require(p["direction"] in ("LONG", "SHORT"), "direction", "INVALID_DIRECTION")
+    _require(type(p["blocker"]) is str and p["blocker"] in BLOCKERS, "blocker", "INVALID_BLOCKER")
+    _text(p["change"], "change")
+    _require(len(p["change"]) <= 120 and p["change"].strip() != p["why"].strip(),
+             "change", "INVALID_REASSESSMENT")
+    if "await_close" in p:
+        _require(p["blocker"] == "EVIDENCE" and p["await_close"] in STRUCTURE_TFS,
+                 "await_close", "INVALID_EVIDENCE")
+
+
+def final_intent(p):
+    """Classify a validated final proposal, never a draft, fill or execution permission."""
+    if p["action"] == "WAIT":
+        return p.get("intent", "RESTRICTED")
+    if p.get("trigger") or p["execution"] != "IOC":
+        return "CONDITIONAL"
+    return "IMMEDIATE"
+
+
+def decision_reason(p, intent):
+    """Fit the existing 240-character summary. The proposal retains the unabridged evidence."""
+    suffix = ""
+    if intent == "PASS":
+        method = {"PULLBACK": "回撤", "BREAKOUT": "突破", "RANGE": "区间"}[p["method"]]
+        side = "做多" if p["direction"] == "LONG" else "做空"
+        label = f'放弃{method}{side}·{BLOCKERS[p["blocker"]]}'
+        suffix = "｜重评条件 " + p["change"]
+    else:
+        label = {"IMMEDIATE": "立即委托", "CONDITIONAL": "条件委托" if p.get("trigger") else "限价挂单",
+                 "NO_SETUP": "无候选", "RESTRICTED": "开仓受限"}[intent]
+    room = 240 - len(label) - len(suffix) - 1
+    why = p["why"]
+    if len(why) > room:
+        why = why[:room-1] + "…"
+    return label + "｜" + why + suffix
+
+
 def validate(p, frame, state, market):
     """Resolve structure once. Signed prices increase towards profit for either side."""
     _require(isinstance(p, dict), "", "OBJECT_REQUIRED")
@@ -247,9 +299,7 @@ def validate(p, frame, state, market):
             raise FieldError(str(exc).split(":")[0], "invalid", "wave") from None
     _text(p.get("why"), "why")
     if p["action"] == "WAIT":
-        _fields(p, _BASE, "await_close wave")
-        if "await_close" in p:
-            _require(p["await_close"] in STRUCTURE_TFS, "await_close", "INVALID_EVIDENCE")
+        _wait(p, frame)
         return {}
     _fields(p, _REQUIRED, _OPTIONAL)
     _require(p["direction"] in ("LONG", "SHORT"), "direction", "INVALID_DIRECTION")

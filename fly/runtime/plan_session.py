@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from fly.decision.authorization import deliver
 from fly.decision.planning import Inputs, Planning
 from fly.decision.plan_wait import recent
-from fly.decision.proposal import BASELINES
+from fly.decision.proposal import BASELINES, decision_reason
 from fly.decision.wire import decode
 from fly.market.candles import WINDOW_MS
 from fly.market.model import canonical, digest
@@ -186,7 +186,7 @@ class PlanRun:
                 return
             p = result["proposal"]
             if status != "SUPPLEMENT":
-                d.notes["why"] = p["why"]
+                d.notes["why"] = decision_reason(p, result["intent"])
                 for key in ("review_window", "review_vote"):
                     if key in result:
                         d.notes[key] = result[key]

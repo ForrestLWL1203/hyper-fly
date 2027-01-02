@@ -13,6 +13,7 @@ from fly.review.brief import window
 from fly.review.history import prepare
 from fly.review.prompt import render
 from fly.store import Store
+from tests.test_planning import decline
 from tests.test_mandate import T, admitted, book, breakout, pullback
 
 
@@ -312,6 +313,7 @@ class ActorReviewTests(TestCase):
         self.assertEqual(body["stats"]["activity"]["open_filled"], 1)
         self.assertEqual(body["stats"]["planning"]["supplements"], 1)
         self.assertEqual(body["stats"]["planning"]["entry_status"], {"FILLED": 1})
+        self.assertEqual(body["stats"]["planning"]["intents"], {"IMMEDIATE": 1})
         self.assertEqual(body["stats"]["wait_flat"], 0)
         self.assertEqual(body["stats"]["wait_held"], 1)
         self.assertEqual(body["stats"]["adoption"]["foreign_rounds"], 0)
@@ -319,7 +321,7 @@ class ActorReviewTests(TestCase):
     def test_real_actor_declines_after_trial_without_paper_command(self):
         app = self.session
         app.answer(10, **pullback(qty="0.5"))
-        app.answer(20, action="WAIT", why="首仓风险过高")
+        app.answer(20, **decline("首仓风险过高"))
         brief, body = self.report(21)
         self.assertEqual(len(app.calls), 2)
         self.assertFalse(any(e.kind == "Command" for group in app.db.history() for e in group))
@@ -327,9 +329,27 @@ class ActorReviewTests(TestCase):
         counts = body["stats"]["planning"]
         self.assertEqual(counts["draft_issues"], {"FIRST_LIMIT": 1})
         self.assertEqual(counts["declined_after_trial"], 1)
+        self.assertEqual(counts["intents"], {"PASS": 1})
+        self.assertEqual(counts["blockers"], {"RISK": 1})
+        self.assertEqual(body["entry_cases"][0]["declined"]["change"], decline()["change"])
         self.assertEqual(body["stats"]["wait_flat"], 1)
         self.assertEqual(body["stats"]["activity"]["fills"], 0)
         self.assertIn("实际成交0笔", body["activity_summary"])
+
+    def test_revoked_conditional_is_not_a_pass_or_a_fill(self):
+        app = self.session
+        app.answer(10, **breakout())
+        app.tick(300, 49420)
+        app.tick(60_000, 49425)
+        self.assertEqual(len(app.calls), 1)
+        _, body = self.report(60_010)
+        stats = body["stats"]["planning"]
+        self.assertEqual(stats["intents"], {"CONDITIONAL": 1})
+        self.assertEqual(stats["waits"], 0)
+        case, = body["plan_cases"]
+        self.assertEqual(case["trigger_step"], 1)
+        self.assertIn("Book", case["gap_streams"])
+        self.assertEqual(D(case["filled_btc"]), 0)
 
     def test_real_close_uses_net_round_return_and_does_not_duplicate_a_merged_wait(self):
         app = self.session
@@ -337,7 +357,7 @@ class ActorReviewTests(TestCase):
         app.tick(1500, 50299)
         app.tp(1600)
         app.tick(1800, 50301)
-        app.answer(1900, action="WAIT", why="尚无独立回踩")
+        app.answer(1900, action="WAIT", intent="NO_SETUP", why="尚无独立回踩")
         brief, body = self.report(2100)
         self.assertEqual([c["attribution"]["purpose"] for c in app.calls], ["PLAN", "HOLD", "CLOSE"])
         case, = brief["plan_cases"]

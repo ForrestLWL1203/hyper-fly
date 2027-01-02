@@ -15,7 +15,7 @@ from fly.runtime.worker import Completion
 from fly.store import Store
 from fly.strategies import payload
 from tests.market.test_paper import T, book, mark, stream, trade
-from tests.test_planning import pullback, breakout
+from tests.test_planning import decline, pullback, breakout
 from tests.test_runtime_session import Controlled
 
 
@@ -101,7 +101,7 @@ class OnlineDeadlineTests(_PlanSession):
 
 class PlanSessionTests(_PlanSession):
     def test_hourly_wait_and_restart_do_not_replan(self):
-        self.answer(10, action="WAIT", why="无新增依据")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="无新增依据")
         self.actor.close(T + 20)
         self.start(100)
         self.tick(200)
@@ -168,7 +168,8 @@ class PlanSessionTests(_PlanSession):
 
     def test_new_close_evidence_once_no_rolling_subscription(self):
         for ms in (10, 5 * MINUTE + 10):
-            self.answer(ms, action="WAIT", why="等待完整收盘确认", await_close="5m")
+            self.answer(ms, **decline("等待完整收盘确认", blocker="EVIDENCE",
+                                      change="下一根收盘能识别新支撑", await_close="5m"))
             self.tick(ms - 10 + 5 * MINUTE)
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.actor.plan_run.clock.counts["EARLY_NOT_RENEWED"], 1)
@@ -190,7 +191,7 @@ class PlanSessionTests(_PlanSession):
         body = close["messages"][-1]["content"]
         for text in ("TAKE_PROFIT", "30.8072", "1.1928", "49500", "50300", "PULLBACK"):
             self.assertIn(text, body)
-        self.answer(1900, action="WAIT", why="暂不重入")
+        self.answer(1900, action="WAIT", intent="NO_SETUP", why="暂不重入")
         self.tick(2000)
         self.assertEqual(len(self.calls), 3)
         self.tick(HOUR + 2000)
@@ -415,19 +416,24 @@ class PlanSessionTests(_PlanSession):
 
     def test_approval_expiry_skips_renewal_but_explains_next_scan(self):
         self.answer(10, **breakout())
+        self.tick(300, 49420)
         self.tick(25 * MINUTE)
         self.tick(HOUR)
         self.assertEqual(len(self.calls), 2)
-        self.assertIn("上次授权零成交", self.calls[-1]["messages"][-1]["content"])
+        body = self.calls[-1]["messages"][-1]["content"]
+        for text in ("上次授权零成交", '"trigger_step":1', '"triggered":false',
+                     '"method":"BREAKOUT"', '"then":["49490"]', '"gap_streams"', "Book"):
+            self.assertIn(text, body)
+        self.assertFalse(self.actor.state.fills)
         self.actor.close(T + HOUR + 2)
 
     def test_optional_review_vote_stays_with_current_window(self):
-        self.answer(10, action="WAIT", why="无交易")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="无交易")
         q = dict(id="review-a", session=self.actor.recorder.session, end_ms=T+20,
                  expires_ms=T+HOUR+1000, rows=["12 0/0/0 0 0 0 0 0 0 2"], summary={})
         self.actor.recorder.review_gate = q
         self.tick(HOUR)
         self.assertIn("review_vote", self.calls[-1]["messages"][-1]["content"])
-        self.answer(HOUR + 20, action="WAIT", why="无新结构", review_vote="REVIEW")
+        self.answer(HOUR + 20, action="WAIT", intent="NO_SETUP", why="无新结构", review_vote="REVIEW")
         self.assertEqual(self.actor.review_vote, ("review-a","REVIEW"))
         self.actor.close(T+HOUR+30)

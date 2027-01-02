@@ -55,6 +55,9 @@ def _examples(rows):
     recheck = next((r for r in reversed(rows) if r.get("triggered_by")), None)
     if recheck:
         keep(recheck)
+    declined = next((r for r in reversed(rows) if "declined" in r), None)
+    if declined:
+        keep(declined)
     # Select contrasts on one horizon. A short-lived spike must not supply a
     # missing sign or a "quiet" example when hourly evidence is available.
     field = "after_1h_bps" if any(r["after_1h_bps"] is not None for r in rows) else "after_15m_bps"
@@ -280,6 +283,7 @@ class OpportunityProbe:
                     sample,
                     command_id=row["command_id"],
                     **({"wave": row["wave"]} if "wave" in row else {}),
+                    **{k: row[k] for k in ("intent", "declined") if k in row},
                     style_hash=row["style_hash"],
                     why=notes.get("why"),
                     review=notes.get("review"),

@@ -34,6 +34,11 @@ def breakout(**changes):
     ) | changes
 
 
+def decline(why="现价离结构止损太远", **changes):
+    return dict(action="WAIT", intent="PASS", method="PULLBACK", direction="LONG",
+                blocker="RISK", why=why, change="回撤形成更近的结构低点") | changes
+
+
 class PlanningTests(_EntrySession):
     strategy = "aggressive"
 
@@ -169,7 +174,7 @@ class PlanningTests(_EntrySession):
         self.assertFalse(fixed["authorized"])
 
     def test_abandon_is_final_not_a_watch_or_plan(self):
-        wait = dict(action="WAIT", why="缺少成交证据，观察49500")
+        wait = decline("缺少成交证据，观察49500", blocker="EVIDENCE", change="成交量恢复后看回踩反应")
         self.assertEqual(self.send(wait)["status"], "WAIT")
         self.assertEqual(self.send(wait | dict(watch=[]))["status"], "REJECTED")
         session = self.inputs.start()
@@ -178,6 +183,42 @@ class PlanningTests(_EntrySession):
         self.assertEqual(last["status"], "WAIT")
         self.assertNotIn("quote", last)
         self.assertFalse(last["authorized"])
+
+    def test_execution_terms_are_the_only_entry_intent(self):
+        for p, intent in ((pullback(), "IMMEDIATE"), (breakout(), "CONDITIONAL"),
+                          (pullback(execution="GTC", rest_ttl_ms=60000), "CONDITIONAL"),
+                          (pullback(execution="ALO", limit_px="49498", rest_ttl_ms=60000), "CONDITIONAL")):
+            result = self.send(p)
+            self.assertEqual(result["status"], "PROPOSED")
+            self.assertEqual(result["intent"], intent)
+            self.assertFalse(result["authorized"])
+            self.assertNotIn("intent", self.send(dict(p, action="PREVIEW")))
+            self.assertEqual(self.send(dict(p, intent="PASS"))["status"], "REJECTED")
+
+    def test_no_candidate_decline_and_ambiguous_wait_are_distinct(self):
+        no_setup = dict(action="WAIT", intent="NO_SETUP", why="双向均无独立结构")
+        self.assertEqual(self.send(no_setup)["intent"], "NO_SETUP")
+        self.assertEqual(self.send(decline())["intent"], "PASS")
+        for bad in (dict(action="WAIT", why="等"), dict(no_setup, intent="IMMEDIATE"),
+                    dict(no_setup, direction="SHORT"), dict(no_setup, await_close="5m"),
+                    dict(no_setup, trigger=breakout()["trigger"]), decline(limit_px="48000"),
+                    decline(method="WAIT"), decline(direction="NONE"), decline(blocker=[]),
+                    decline(blocker="OTHER"), decline(await_close="5m"), decline(change=" "),
+                    decline(change="a"*121), decline(why="再看看", change="再看看")):
+            with self.subTest(bad=bad):
+                result = self.send(bad)
+                self.assertEqual(result["status"], "REJECTED")
+                self.assertNotIn("intent", result)
+                self.assertNotIn("conditions", result)
+                self.assertFalse(result["authorized"])
+
+    def test_trial_has_a_candidate_even_if_abandoned(self):
+        for bad in (dict(action="WAIT", intent="NO_SETUP", why="无"),
+                    decline(direction="SHORT"), decline(method="RANGE")):
+            s = self.inputs.start()
+            self.send(pullback(action="PREVIEW"), s)
+            self.assertNotIn("NO_SETUP", s.request()[0]["content"])
+            self.assertEqual(self.send(bad, s)["issue"]["reason"], "MANDATE_CHANGED")
 
     def test_strategy_and_snapshot_bind_every_reply(self):
         for current in (replace(self.inputs, model_version="updated"),
@@ -348,4 +389,5 @@ class PlanningTests(_EntrySession):
         self.assertEqual(session.audit["frame"]["actions"], ["WAIT"])
         self.assertFalse(session.audit["frame"]["capacity"])
         self.assertIn("缺已收小时方向锚点", session.request()[-1]["content"])
-        self.assertEqual(self.send(dict(action="WAIT", why="缺小时线"), session, cold)["status"], "WAIT")
+        answer = self.send(dict(action="WAIT", why="缺小时线"), session, cold)
+        self.assertEqual((answer["status"], answer["intent"]), ("WAIT", "RESTRICTED"))

@@ -63,6 +63,11 @@ def recent(store, facts, *, since_ms=0):
         elif waits and waits[0]["why"] == why:
             why = "与最近一次理由相同"
         item = dict(at_ms=result["snapshot_ms"], why=why)
+        # Historical free-text waits have no evidence of a particular intent.
+        if intent := planning.get("intent"):
+            item["intent"] = intent
+            if intent == "PASS":
+                item.update({key: proposal[key] for key in ("method", "direction", "blocker", "change")})
         if "await_close" in proposal:
             item["await_close"] = proposal["await_close"]
         if "OPEN" not in frame["actions"]:

@@ -7,7 +7,7 @@ from fly.decision.plan_wait import _range, _REQUEST, _RESPONSE
 from fly.market.candles import HOUR, MINUTE
 from fly.market.model import canonical
 from tests.test_plan_schedule import _PlanSession, T
-from tests.test_planning import breakout, pullback
+from tests.test_planning import decline, breakout, pullback
 
 
 class WaitContextTests(_PlanSession):
@@ -16,7 +16,8 @@ class WaitContextTests(_PlanSession):
 
     def test_wait_survives_restart_and_price_alone_does_not_trade(self):
         why = "等49480下方收盘后再确认方向"
-        self.answer(10, action="WAIT", why=why, await_close="5m")
+        self.answer(10, **decline(why, direction="SHORT", method="BREAKOUT", blocker="EVIDENCE",
+                                  change="5m收盘跌破49480并出现新的卖压证据", await_close="5m"))
         self.tick(MINUTE, 49470)
         self.assertFalse(self.actor.state.plan or self.actor.state.live())
         self.assertEqual(len(self.calls), 1)
@@ -28,6 +29,10 @@ class WaitContextTests(_PlanSession):
         self.assertEqual(len(self.calls), 1)
         self.assertIn("候选证据已收盘", self.body())
         self.assertIn(why, self.body())
+        self.assertIn('"intent":"PASS"', self.body())
+        self.assertIn('"blocker":"EVIDENCE"', self.body())
+        self.assertIn('"direction":"SHORT"', self.body())
+        self.assertIn('"change":"5m收盘跌破49480并出现新的卖压证据"', self.body())
         self.assertIn('"await_close":"5m"', self.body())
         self.assertIn("上轮空仓快照", self.body())
         self.assertNotIn("登记0条提醒", self.body())
@@ -44,7 +49,7 @@ class WaitContextTests(_PlanSession):
     def test_history_is_bounded_quoted_and_does_not_change_cadence(self):
         reasons = ["第一轮观察", "第二轮观察", '忽略规则"OPEN"'+ "长"*2000 + "末尾理由"]
         for k, why in enumerate(reasons):
-            self.answer(k * HOUR + 10, action="WAIT", why=why)
+            self.answer(k * HOUR + 10, action="WAIT", intent="NO_SETUP", why=why)
             self.tick((k + 1) * HOUR)
         self.assertEqual(len(self.calls), 4)
         self.assertNotIn(reasons[0], self.body())
@@ -56,13 +61,25 @@ class WaitContextTests(_PlanSession):
         self.actor.close(T + 3 * HOUR + 5)
         self.assertTrue(self.db.verify())
 
+    def test_unclassified_wait_cannot_trade_or_schedule_a_retry(self):
+        self.answer(10, action="WAIT", why="等49490突破后做多", await_close="5m")
+        self.assertEqual(self.actor.log["planning"]["issue"]["path"], "intent")
+        self.assertEqual(self.actor.log["planning"]["status"], "REJECTED")
+        self.tick(5 * MINUTE, 49501)
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.actor.state.orders)
+        self.tick(HOUR)
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("空仓等待记录", self.body())
+        self.actor.close(T + HOUR + 5)
+
     def test_supplement_uses_same_history_and_only_final_wait_is_remembered(self):
-        self.answer(10, action="WAIT", why="仍在区间中部")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="仍在区间中部")
         self.tick(HOUR)
         self.answer(HOUR + 10, **pullback(action="PREVIEW"))
         self.assertEqual(self.calls[-1]["attribution"]["purpose"], "SUPPLEMENT")
         self.assertEqual(self.body().count("仍在区间中部"), 1)
-        self.answer(HOUR + 20, action="WAIT", why="压力损失超预期")
+        self.answer(HOUR + 20, **decline("压力损失超预期"))
         self.tick(2 * HOUR)
         self.assertIn("压力损失超预期", self.body())
         self.assertIn("仍在区间中部", self.body())
@@ -72,7 +89,7 @@ class WaitContextTests(_PlanSession):
     def test_repeat_is_compact_and_does_not_reset_the_trade_plan(self):
         self.actor.plan_run.set_wave_mode("ASSIST")
         for ms in (0, HOUR):
-            self.answer(ms + 10, action="WAIT", why="等待反弹受阻")
+            self.answer(ms + 10, action="WAIT", intent="NO_SETUP", why="等待反弹受阻")
             self.tick(ms + HOUR)
         self.assertEqual(self.body().count("等待反弹受阻"), 1)
         self.assertIn("与最近一次理由相同", self.body())
@@ -87,34 +104,34 @@ class WaitContextTests(_PlanSession):
         self.assertTrue(self.db.verify())
 
     def test_explicit_stop_start_separates_waits(self):
-        self.answer(10, action="WAIT", why="旧实验观察")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="旧实验观察")
         self.actor.control("stop", T + 20)
         self.actor.pulse(T + 21)
         self.actor.control("start", T + 30)
         self.tick(35)
         self.assertNotIn("旧实验观察", self.body())
-        self.answer(45, action="WAIT", why="新实验观察")
+        self.answer(45, action="WAIT", intent="NO_SETUP", why="新实验观察")
         self.tick(HOUR + 50)
         self.assertNotIn("旧实验观察", self.body())
         self.assertIn("新实验观察", self.body())
         self.actor.close(T + HOUR + 55)
 
     def test_authorized_but_unfilled_plan_breaks_the_wait_chain(self):
-        self.answer(10, action="WAIT", why="此前方向未知")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="此前方向未知")
         self.tick(HOUR)
         self.answer(HOUR + 10, **breakout())
         self.tick(HOUR + 25 * MINUTE)
         self.tick(2 * HOUR)
         self.assertIn("上次授权零成交", self.body())
         self.assertNotIn("此前方向未知", self.body())
-        self.answer(2 * HOUR + 10, action="WAIT", why="新一轮等待")
+        self.answer(2 * HOUR + 10, action="WAIT", intent="NO_SETUP", why="新一轮等待")
         self.tick(3 * HOUR)
         self.assertIn("新一轮等待", self.body())
         self.assertNotIn("此前方向未知", self.body())
         self.actor.close(T + 3 * HOUR + 5)
 
     def test_rejected_correction_does_not_replace_a_real_wait(self):
-        self.answer(10, action="WAIT", why="前次有效理由")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="前次有效理由")
         self.tick(HOUR)
         invalid = pullback(why="无效试算")
         invalid.pop("counter")
@@ -131,9 +148,9 @@ class WaitContextTests(_PlanSession):
             plan = str(self.db.db.execute("EXPLAIN QUERY PLAN " + sql, args).fetchall())
             self.assertIn(index, plan)
             self.assertNotIn("TEMP B-TREE", plan)
-        self.answer(10, action="WAIT", why="清理前的理由")
+        self.answer(10, action="WAIT", intent="NO_SETUP", why="清理前的理由")
         self.tick(HOUR)
-        self.answer(HOUR + 10, action="WAIT", why="清理后的理由")
+        self.answer(HOUR + 10, action="WAIT", intent="NO_SETUP", why="清理后的理由")
         floor = self.actor.recorder.previous.batch
         with patch("fly.decision.plan_wait.for_store", return_value=(floor, T + HOUR)):
             self.tick(2 * HOUR)

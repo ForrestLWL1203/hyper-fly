@@ -121,7 +121,7 @@ class AuthorizationTests(TestCase):
     def test_no_permission_from_preview_wait_or_an_incomplete_session(self):
         from fly.decision.authorization import authorize
         inputs = prepared(self)
-        for answer in (None, pullback(action="PREVIEW"), dict(action="WAIT", why="等有效收盘")):
+        for answer in (None, pullback(action="PREVIEW"), dict(action="WAIT", intent="NO_SETUP", why="等有效收盘")):
             session = inputs.start()
             if answer:
                 session.submit(canonical(dict(answer, id=session.id)), inputs)

@@ -161,6 +161,10 @@ class PlanProbe:
                 case["boundary"] = event["reason"]
             elif kind == "MANDATE_REVOKED":
                 case["revoked"] = event["reason"]
+                if event["reason"] == "PLAN_UNKNOWN":
+                    gaps = sorted({e["stream"] for e in records if e["kind"] == "GAP"})
+                    if gaps:
+                        case["gap_streams"] = gaps
             elif kind == "MANDATE_ENDED":
                 case["end_reason"] = event["reason"]
             elif kind in ("MANDATE_EXIT_DUE", "MANDATE_REVIEW_DUE"):
@@ -188,7 +192,7 @@ class PlanProbe:
             case.update(status=_status(order, remainder), reason=order.reason or None,
                         carried=order.created_ms < self.start, created_ms=order.created_ms,
                         triggered_ms=order.triggered_ms, filled_btc=order.filled + remainder)
-            if order.trigger and "close_tf" in order.trigger:
+            if order.trigger:
                 case["trigger_step"] = order.trigger_step
             if child and child.parent == order.order_id:
                 case["completion"] = dict(status=_status(child), filled_btc=remainder, reason=child.reason)
@@ -240,6 +244,10 @@ class PlanProbe:
             continuations=sum(len(s.get("continuations", ())) for s in cases),
             by_method=_performance(_by_method(cases)),
         )
+        if intents := Counter(r["intent"] for r in requests if r.get("intent")):
+            stats["planning"]["intents"] = dict(intents)
+            stats["planning"]["blockers"] = dict(Counter(
+                r["declined"]["blocker"] for r in requests if "declined" in r))
         if summary := waves.summarize(rows, cases):
             wave, groups = summary
             closed_ids = {cid for cid, row in entries.items() if row["closed_ms"] is not None}

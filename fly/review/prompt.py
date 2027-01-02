@@ -51,6 +51,9 @@ def template(strategy=None, *, wave=False):
         "反复无成交或漏掉符合原条件的机会时，列出具体原因。有可核实的过程问题可用TRY改善入场，"
         "写明下轮验证指标和撤回条件，不以次数强制开仓。"
         "\nplanning按授权统计，carried是窗前授权。补充试算不算等待。区分旧提醒、主动放弃、待触发、确认缺失、过期、拒绝、触发未成和部分成交。"
+        "intents仅统计已记录且受理的最终意图，IMMEDIATE立即委托、CONDITIONAL条件或挂价授权均不等于成交。"
+        "分开核对PASS放弃候选的blockers和重评条件、NO_SETUP无候选、RESTRICTED受限。查反复放弃和假无候选，"
+        "结合原路径进度、撤单原因与同批断流gap_streams，勿把未触发算作主动放弃。"
         "program_events只计程序检查、跳过与合并，不能计作模型调用。"
         "零或少成交也要诊断并给出核验办法。按方法和原计划周期核对触发、原失效条件、实际持有、各档加仓和退出，不用事后走势推断必赚。"
         "by_method只按同版本可核实的窗内完整回合计算平均净收益率和PF，分母为零时PF缺省。各加仓档window_effect比较窗内首笔前至末笔后的均价和止损毛损失。"
@@ -108,7 +111,7 @@ def _card(group, row, limit, minimal=False):
     if group == "plan_cases":
         item = {k: row[k] for k in (
             "direction", "method", "basis_tf", "structure_tf", "horizon_min", "on_horizon",
-            "anchor", "limit_px", "stop_mark_px", "trigger", "trigger_step", "last_entry_close",
+            "anchor", "limit_px", "stop_mark_px", "trigger", "trigger_step", "last_entry_close", "gap_streams",
             "qty", "ttl_ms", "targets",
             "invalidation", "filled_btc", "status", "revision", "held_ms", "early_exit", "adds",
             "exit_reason", "carried", "cross_window", "uncertain", "model", "protection_delay_ms",
@@ -169,7 +172,7 @@ def _card(group, row, limit, minimal=False):
             style_use=row["style_use"],
             watch_count=row["watch_count"],
             watch_sample=row.get("watch_sample"),
-            **{k: row[k] for k in ("prior_review", "original_setup", "change", "wave") if k in row},
+            **{k: row[k] for k in ("prior_review", "original_setup", "change", "wave", "intent", "declined") if k in row},
             **({"prior_market": row["prior_market"]} if "prior_market" in row else {}),
             **({"triggered_by": row["triggered_by"]} if "triggered_by" in row else {}),
             next_min=row["next_min"],

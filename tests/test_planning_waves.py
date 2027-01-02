@@ -13,7 +13,7 @@ from fly.runtime.plan_session import Cut
 from fly.store import Store
 from tests.market.test_paper import T
 from tests.test_mandate import prepared, push
-from tests.test_planning import pullback
+from tests.test_planning import decline, pullback
 
 
 def evidence(inputs, *, pivot=48000, market_id=None, seq=None):
@@ -75,7 +75,7 @@ class WavePlanningTests(TestCase):
 
     def test_wait_does_not_authorize_or_register_trigger(self):
         s = self.assist.start()
-        wait = dict(action="WAIT", wave=use(self.assist, "WAIT"), why="两案无法共用退出")
+        wait = dict(action="WAIT", intent="NO_SETUP", wave=use(self.assist, "WAIT"), why="两案无法共用退出")
         result = send(self.assist, wait, s)
         self.assertEqual(result["status"], "WAIT")
         self.assertNotIn("conditions", result)
@@ -101,7 +101,7 @@ class WavePlanningTests(TestCase):
             self.assertEqual(r["issue"]["path"], "wave")
         r = send(self.plain, pullback(wave=use(a)))
         self.assertEqual(r["issue"]["reason"], "WAVE_UNAVAILABLE")
-        wait = dict(action="WAIT", wave=use(a), why="放弃")
+        wait = dict(action="WAIT", intent="NO_SETUP", wave=use(a), why="放弃")
         self.assertEqual(send(a, wait)["issue"]["reason"], "WAVE_IMPACT")
         self.assertEqual(send(b, pullback(wave=use(a)), a.start())["issue"]["reason"],
                          "PLANNING_CONTEXT_CHANGED")
@@ -164,7 +164,7 @@ class WavePlanningTests(TestCase):
         self.assertEqual(send(a, pullback(wave=use(a)), s)["status"], "PROPOSED")
         s = a.start()
         send(a, pullback(action="PREVIEW"), s)
-        wait = dict(action="WAIT", wave=use(a, "WAIT"), why="放弃")
+        wait = decline(wave=use(a, "WAIT"))
         self.assertEqual(send(a, wait, s)["issue"]["reason"], "MANDATE_CHANGED")
         s = a.start()
         send(a, pullback(action="PREVIEW", wave=use(a)), s)

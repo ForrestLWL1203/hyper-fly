@@ -17,7 +17,7 @@ from .plan_cost import entry_capacity, quote
 from .plan_evidence import compact, evidence
 from .plan_prompt import messages
 from .plan_wait import lines as wait_lines
-from .proposal import BASELINES, BASIS_TFS, SCHEMA, conditions, validate
+from .proposal import BASELINES, BASIS_TFS, SCHEMA, conditions, final_intent, validate
 from .wave_evidence import lines as wave_lines, validate_packet
 
 
@@ -307,6 +307,11 @@ class Planning:
                     result["review_vote"] = vote
             resolved = validate(proposed, frame, state, current.market)
             if proposed["action"] == "WAIT":
+                if previous:
+                    draft = previous["proposal"]
+                    check(proposed.get("intent") == "PASS" and all(
+                        proposed[key] == draft[key] for key in ("method", "direction") if key in draft
+                    ), "MANDATE_CHANGED")
                 if previous and "wave" in proposed:
                     check(proposed["wave"]["ref"] == previous["proposal"].get("wave", {}).get("ref"),
                           "MANDATE_CHANGED")
@@ -328,6 +333,8 @@ class Planning:
                     result["status"] = "SUPPLEMENT"
                 else:
                     result["status"] = "PROPOSED"
+            if result["status"] in ("PROPOSED", "WAIT"):
+                result["intent"] = final_intent(proposed)
         except FieldError as exc:
             result["issue"] = dict(path=exc.path, reason=str(exc), kind=exc.kind)
             if not previous and _can_repair(proposed, exc):

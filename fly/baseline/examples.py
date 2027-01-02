@@ -33,7 +33,10 @@ def _path():
 
 def _wait(item):
     if "proposal_id" in item:
-        return dict(action="WAIT", why="未登记其他机会")
+        reply = dict(action="WAIT", why="未登记其他机会")
+        if "OPEN" in item["actions"]:
+            reply["intent"] = "NO_SETUP"
+        return reply
     reply = dict(action="WAIT", why="维持原有安排", review="观察计划执行")
     if item["held"]:
         reply["plan_state"] = "valid"
@@ -159,7 +162,9 @@ class WaveScript(Script):
             evidence = wave["packet"]["frames"].get("1h")
             if evidence:
                 if self.case == "conflict":
-                    reply = _wait(item)
+                    reply = dict(action="WAIT", intent="PASS", method=reply["method"],
+                                 direction=reply["direction"], blocker="EVIDENCE",
+                                 why="两种结构的失效边界冲突", change="突破前高后重估")
                 impact = "WAIT" if self.case == "conflict" else "ENTRY"
                 why = ("样例分歧抑制本次开仓，突破前高后重估" if self.case == "conflict" else
                        "样例回撤支持原入场，跌破回撤低点将推翻该佐证")

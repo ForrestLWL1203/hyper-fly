@@ -250,6 +250,8 @@ class IdleWorker:
         )
         if item.get("proposal_id"):
             reply = dict(id=item["proposal_id"], action="WAIT", why="本地模拟等待")
+            if "OPEN" in item["actions"]:
+                reply["intent"] = "NO_SETUP"
         if item.get("held"):
             reply["plan_state"] = "unknown"
         choice = dict(finish_reason="stop", message=dict(role="assistant", content=canonical(reply)))

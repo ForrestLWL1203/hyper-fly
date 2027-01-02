@@ -12,7 +12,7 @@ from fly.dashboard.inventory import Inventory
 from fly.decision import history_scope
 from tests import test_plan_schedule as schedule
 from tests.market.test_paper import T, stream, trade
-from tests.test_planning import breakout, pullback
+from tests.test_planning import breakout, decline, pullback
 
 
 class PlanPositionLinks(TestCase):
@@ -30,13 +30,23 @@ class PlanPositionLinks(TestCase):
     def detail(self, row):
         return self.board.get("decision", {"id": row["id"]})
 
+    def test_declined_candidate_shows_the_blocker_without_a_phantom_position(self):
+        app = self.app
+        app.answer(10, **decline("原止损距离超过预算" * 40, direction="SHORT"))
+        row, = self.page("PLAN")["rows"]
+        self.assertEqual(row["action"], "WAIT")
+        self.assertTrue(row["summary"].startswith("放弃回撤做空·风险不合适"))
+        self.assertNotIn("positionId", self.detail(row))
+        self.assertFalse(self.page("trades")["rows"])
+        self.assertTrue(app.actor.log["result"]["notes"]["why"].endswith(decline()["change"]))
+
     def test_closed_round_and_new_planning_share_one_call_and_no_fake_exit(self):
         app = self.app
         app.open()
         app.tick(1500, 50299)
         app.tp(1600)
         app.tick(1800, 50301)
-        app.answer(1900, action="WAIT", why="暂无重入依据")
+        app.answer(1900, action="WAIT", intent="NO_SETUP", why="暂无重入依据")
         page = self.page()
         self.assertEqual(page["counts"]["all"], 3)
         self.assertEqual([r["stage"] for r in page["rows"]], ["CLOSE", "HOLD", "PLAN"])

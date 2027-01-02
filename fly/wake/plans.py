@@ -49,6 +49,26 @@ def _event(reason, at, detail=""):
     return dict(reason=reason, at_ms=at, detail=detail)
 
 
+def _miss_receipt(before, state, row, records, reason):
+    """Report a single expired authority on the next scan without scheduling a retry."""
+    mandate = before.plan.mandate if before and before.plan else None
+    if not mandate or mandate["proposal"]["id"] != row["decision_id"]:
+        return reason
+    p = mandate["proposal"]
+    order = state.orders.get(mandate.get("delivery_id", "p1." + p["id"]))
+    if not order or order.decision_id != p["id"]:
+        return reason
+    receipt = dict(reason=reason, ended_ms=row["time_ms"], created_ms=order.created_ms,
+                   **{k: p[k] for k in ("method", "direction", "limit_px", "execution", "stop_mark_px")})
+    if order.trigger:
+        receipt.update(trigger=order.trigger, trigger_step=order.trigger_step,
+                       triggered=order.triggered_ms is not None)
+    gaps = sorted({e["stream"] for e in records if e["kind"] == "GAP"})
+    if gaps:
+        receipt["gap_streams"] = gaps
+    return canonical(receipt)
+
+
 @dataclass
 class PlanClock:
     """Only bounded event identities and outstanding receipts survive a restart.
@@ -114,8 +134,9 @@ class PlanClock:
                 self._flat()
                 self.calendar.clear()
             elif kind == "MANDATE_ENDED" and not row["filled"]:
-                self.last_miss = row.get("entry_reason") or row["reason"]
-                self.note(log, "NO_FILL", reason=self.last_miss)
+                reason = row.get("entry_reason") or row["reason"]
+                self.last_miss = _miss_receipt(before, state, row, records, reason)
+                self.note(log, "NO_FILL", reason=reason)
             elif kind == "MANDATE_BOUNDARY" and row["reason"] in ("MARK", "CLOSE"):
                 if not self.boundary_used:
                     self.questions["BOUNDARY"] = _event("PLAN_BOUNDARY", now, canonical(row))
@@ -229,7 +250,8 @@ class PlanClock:
         if purpose == "PLAN" and self.carry:
             events.append(_event("PLAN_CLOSE", self.carry["closed_ms"], "上次未确认结果 " + canonical(self.carry)))
         if purpose == "PLAN" and self.last_miss:
-            events.append(_event("PLAN_MISS", state.now, self.last_miss))
+            events.append(_event("PLAN_MISS", state.now, self.last_miss +
+                                 " 原授权已结束。trigger_step为完成步数。按新事实重估，勿盲目续挂或追价。"))
         roles = ["PLAN"] if purpose == "CLOSE" and not management else []
         return dict(at_ms=state.now, purpose=purpose, roles=roles, management=management,
                     account_version=state.version, config_version=state.config_version,

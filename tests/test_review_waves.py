@@ -71,7 +71,7 @@ class WaveReviewTests(TestCase):
         app.tick(1500, 50299)
         app.tp(1600)
         app.tick(1800, 50301)
-        app.answer(1900, action="WAIT", why="尚无独立回踩")
+        app.answer(1900, action="WAIT", intent="NO_SETUP", why="尚无独立回踩")
         app.actor.close(T + 2100)
         request, body = self.report(2100)
         self.assertTrue(request["binding"]["wave"])
@@ -102,10 +102,14 @@ class WaveReviewTests(TestCase):
             with self.subTest(field=field):
                 app = self.start(seed=field not in ("unknown", "error"), failed=field == "error")
                 extra = {"wave": cite(app.calls[0], "WAIT")} if field == "cited" else {}
+                if "OPEN" in app.calls[0]["actions"]:
+                    extra["intent"] = "NO_SETUP"
                 app.answer(10, action="WAIT", why="无独立依据", **extra)
                 app.actor.close(T + 20)
                 request, body = self.report(20)
                 stats = body["stats"]["planning"]["wave"]
+                kind = "RESTRICTED" if field in ("unknown", "error") else "NO_SETUP"
+                self.assertEqual(body["stats"]["planning"]["intents"], {kind: 1})
                 self.assertFalse(stats["by_entry"])
                 plans = stats["plans"]
                 self.assertEqual((plans["total"], plans["waits"]), (1, 1))
@@ -141,7 +145,7 @@ class WaveReviewTests(TestCase):
     def test_rejected_proposal_remains_visible_without_creating_a_billed_review(self):
         app = self.start()
         ref = cite(app.calls[0], "WAIT") | dict(ref="wdeadbeef")
-        app.answer(10, action="WAIT", why="证据过期", wave=ref)
+        app.answer(10, action="WAIT", intent="NO_SETUP", why="证据过期", wave=ref)
         app.actor.close(T + 20)
         review = prepare(self.root, start_ms=T, end_ms=T + 20)
         self.assertIsNone(review["request"])
@@ -154,7 +158,7 @@ class WaveReviewTests(TestCase):
         requests = []
         for mode in ("OFF", "RECORD"):
             app = self.start(mode)
-            app.answer(10, action="WAIT", why="无独立依据")
+            app.answer(10, action="WAIT", intent="NO_SETUP", why="无独立依据")
             app.actor.close(T + 20)
             request, body = self.report(20)
             self.assertNotIn("wave", body["stats"]["planning"])
