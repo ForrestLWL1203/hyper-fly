@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {fileURLToPath} from "node:url";
+import {createElement} from "react";
+import {renderToStaticMarkup} from "react-dom/server";
+import {createServer} from "vite";
 import {simulateManual} from "./fixtureActions.mjs";
 import {createDemo} from "../scripts/fixtures.mjs";
 import {demoPosition} from "../scripts/fixtures.mjs";
@@ -35,6 +39,37 @@ test("conditional entries distinguish waiting for a price from waiting for a fil
   assert.equal(positionStatus({status:"pending", awaiting:true}), "待触发");
   assert.equal(positionStatus({status:"pending"}), "待成交");
   assert.equal(positionStatus({status:"held"}), "持仓中");
+});
+
+test("only untriggered entries show a future execution bound in both price cells", async t => {
+  const vite = await createServer({
+    root:fileURLToPath(new URL("../", import.meta.url)), configFile:false,
+    server:{middlewareMode:true, ws:false, watch:null}, optimizeDeps:{noDiscovery:true},
+  });
+  t.after(() => vite.close());
+  const {Positions} = await vite.ssrLoadModule("/src/Positions.jsx");
+  const render = (side, awaiting, filled=0) => {
+    const row = {id:"p", side, symbol:"BTC", status:filled ? "held" : "pending", awaiting,
+      entry:46885, price:46939, opened:now, qty:filled};
+    const order = {id:"o", action:"OPEN", price:46885, qty:0.1, filled, at:now, cancelable:true,
+      execution:awaiting ? "IOC" : "GTC", ...(awaiting && {condition:"≤$46900", expires:now+60000})};
+    const fills = filled ? [{id:"o", action:"OPEN", qty:filled, requested:0.1, at:now, price:46885, role:"Maker"}] : [];
+    return renderToStaticMarkup(createElement(Positions, {
+      rows:[row], expanded:row.id, detail:{orders:[order], fills},
+    })).replace(/<[^>]+>/g, "");
+  };
+  for (const [side, label] of [["SHORT","触发后最低卖价"], ["LONG","触发后最高买价"]]) {
+    const text = render(side, true);
+    assert.equal(text.split(label + "$46,885").length, 3);
+    assert.equal(text.split("待触发未挂单").length, 3);
+    assert.ok(text.includes("$46,939") && text.includes("触发后 IOC"));
+  }
+  for (const filled of [0, 0.04]) {
+    const text = render("SHORT", false, filled);
+    assert.doesNotMatch(text, /触发后|未挂单/);
+    assert.ok(text.includes(filled ? "部分成交" : "挂单中"));
+    assert.ok(text.includes("GTC") && text.includes("撤单"));
+  }
 });
 
 test("fill progress distinguishes tiny partials from zero or complete execution", () => {

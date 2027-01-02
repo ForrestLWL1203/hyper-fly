@@ -8,6 +8,7 @@ from fly.orders import stop_price
 from fly.precision import CONTEXT, positive
 from .entry_quotes import lock_entry_prices
 from .field_issue import FieldError, field_name
+from .ledger import trigger_path
 from .legs import _price, _size
 from .plan_evidence import STRUCTURE_TFS
 from .protocol import _check_start
@@ -85,7 +86,16 @@ def _structure(p, frame, side, price, stop):
     _require(p["basis_tf"] in BASIS_TFS, "basis_tf", "INVALID_BASIS")
     _require(p["basis_tf"] + ".close" in anchors, "basis_tf", "BASIS_UNAVAILABLE")
     _require(tf in STRUCTURE_TFS, "structure_tf", "INVALID_STRUCTURE")
-    anchor = resolve(p["anchor"], "anchor", tf)
+    # A higher-timeframe level and the bar used to invalidate the setup
+    # need not be the same. A range still has two edges on one structure.
+    allowed = (tf,) if method == "RANGE" else (tf, p["basis_tf"])
+
+    def level(ref, path):
+        value = resolve(ref, path)
+        _require(resolved[ref]["tf"] in allowed, path, "STRUCTURE_EVIDENCE_REQUIRED")
+        return value
+
+    anchor = level(p["anchor"], "anchor")
     if method == "RANGE":
         other = resolve(p.get("opposite_anchor"), "opposite_anchor", tf)
         _require(other > anchor, "opposite_anchor", "RANGE_DIRECTION")
@@ -94,7 +104,7 @@ def _structure(p, frame, side, price, stop):
 
     rule = p["invalidation"]
     _fields(rule, "ref confirm", path="invalidation")
-    boundary = resolve(rule["ref"], "invalidation.ref", tf)
+    boundary = level(rule["ref"], "invalidation.ref")
     _require(rule["confirm"] in ("MARK", "CLOSE"), "invalidation.confirm", "INVALID_CONFIRMATION")
     _require(boundary < price, "invalidation.ref", "INVALIDATION_DIRECTION")
     earlier = stop > boundary or (stop == boundary and rule["confirm"] == "CLOSE")
@@ -163,7 +173,8 @@ def resolve_entry(p, state, market):
         return
     _fields(p, _REQUIRED, _OPTIONAL)
     _require(p["direction"] in ("LONG", "SHORT"), "direction", "INVALID_DIRECTION")
-    _require(p["execution"] == "IOC", "limit_px", "INVALID_PRICE")
+    _require(p["execution"] == "IOC" or (p["execution"] == "GTC" and "trigger" not in p),
+             "limit_px", "INVALID_PRICE")
     cfg = state.config
     with localcontext(CONTEXT):
         qty = _number(p["qty"], "qty", cfg, size=True)
@@ -321,9 +332,13 @@ def decision_reason(p, intent):
         side = "做多" if p["direction"] == "LONG" else "做空"
         label = f'放弃{method}{side}·{BLOCKERS[p["blocker"]]}'
         suffix = "｜重评条件 " + p["change"]
+    elif intent == "CONDITIONAL":
+        if p.get("trigger"):
+            label = "触发要求 " + trigger_path(p["trigger"])
+        else:
+            label = p["execution"] + " 限价委托"
     else:
-        label = {"IMMEDIATE": "立即委托", "CONDITIONAL": "条件委托" if p.get("trigger") else "限价挂单",
-                 "NO_SETUP": "无候选", "RESTRICTED": "开仓受限"}[intent]
+        label = {"IMMEDIATE": "立即委托", "NO_SETUP": "无候选", "RESTRICTED": "开仓受限"}[intent]
     room = 240 - len(label) - len(suffix) - 1
     why = p["why"]
     if len(why) > room:
@@ -384,7 +399,8 @@ def validate(p, frame, state, market):
     return resolved
 
 
-def conditions(p, resolved, *, legacy_close=False, check_price_now=True):
+def conditions(p, resolved, *, legacy_close=False, check_price_now=True, gtc_book_wait=True,
+               sequenced_close=True):
     """Spell out the proposal.1 dependencies for auditing, never as a command."""
     long = p["direction"] == "LONG"
     against = "<=" if long else ">="
@@ -392,8 +408,12 @@ def conditions(p, resolved, *, legacy_close=False, check_price_now=True):
     invalidation = dict(source="hl", metric=rule["confirm"], operator=against,
                         value=resolved[rule["ref"]]["px"])
     if rule["confirm"] == "CLOSE":
-        invalidation["tf"] = p["structure_tf"]
+        invalidation["tf"] = resolved[rule["ref"]]["tf"]
+        if sequenced_close:
+            invalidation["sequenced_close"] = True
     entry = dict(source="hl", mode="IMMEDIATE")
+    if gtc_book_wait and p["execution"] == "GTC":
+        entry["gtc_book_wait"] = True
     if "trigger" in p:
         mode = "CLOSE_THEN_TRADE" if "close_tf" in p["trigger"] else "TRADE"
         entry.update(mode=mode, path=p["trigger"], cancel_on=["GAP", "EXPIRY", "INVALID"])

@@ -218,6 +218,45 @@ class CloseEntryTests(TestCase):
         self.assertFalse(store.state.live() or store.state.fills)
         self.assertTrue(store.verify())
 
+    def test_last_print_may_cross_receipt_clock_before_shared_close_is_sealed(self):
+        trigger = dict(operator=">=", value="49510", close_tf="5m", on_close=True,
+                       ttl_ms=600000, min_flow_pct=55)
+        for last, outcome in (("49499", "waiting"), ("49511", "triggered"), ("49299", "invalid")):
+            with self.subTest(last=last):
+                store = self.arm(breakout(trigger=trigger, limit_px="49520", stop_mark_px="49200"), compact=True)
+                tick_trade(store, "49512", delta=T - store.state.now - 563)
+                # A wall-clock pulse precedes the final sequenced trade, received 282 ms late.
+                push(store, delta=T - store.state.now)
+                store.close()
+                store = self.enterContext(Store(self.db_path, compact=True))
+                push(store, "Trade", dict(tid="tail", coin="BTC", block_time=T - 74,
+                                          aggressor="BUY", px=last, qty="0.01"), delta=208)
+                self.assertTrue(store.state.live()[0].awaiting_trigger)
+                records = tick_trade(store, "49516", flow=["6", "4"])
+                if outcome == "invalid":
+                    self.assertFalse(store.state.live() or store.state.fills)
+                    self.assertTrue(any(row.get("reason") == "CLOSE" for row in records))
+                else:
+                    check, = [row for row in records if row["kind"] == "ENTRY_CLOSE_CHECK"]
+                    self.assertEqual((check["observed"], check["trade_ms"]), (Decimal(last), T - 74))
+                    self.assertEqual(store.state.live()[0].awaiting_trigger, outcome == "waiting")
+                    self.assertEqual(store.state.plan.mandate["close_ms"], T + 300000)
+                self.assertTrue(store.verify())
+
+    def test_stale_and_out_of_order_print_still_revoke(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                store = self.arm(breakout(trigger=retest(close_tf="5m")))
+                tick_trade(store, "49420", delta=T - store.state.now - 500)
+                push(store, "Mark", dict(mark="49499"), delta=T - store.state.now)
+                push(store, "Book", book(1, "49498", "49500")[2])
+                if stale:
+                    push(store, delta=store.state.config.stale_ms - 1)
+                push(store, "Trade", dict(tid="bad", coin="BTC", block_time=T - (74 if stale else 501),
+                                          aggressor="SELL", px="49410", qty="0.01"))
+                self.assertFalse(store.state.live() or store.state.fills)
+                self.assertTrue(store.verify())
+
     def test_retest_exactly_at_expiry_cannot_rearm(self):
         store = self.arm(sale(ttl_ms=60000))
         order, = store.state.live()

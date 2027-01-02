@@ -185,10 +185,12 @@ class WaitContextTests(_PlanSession):
     def test_prompt_respects_open_and_execution_permissions(self):
         frame = self.actor.plan_run.cut.frame
         prompt = messages(frame)[0]["content"]
-        for text in ("限价IOC", "GTC或ALO", "用trigger配IOC", "按分配数量加权", "close_tf"):
+        for text in ('首选execution="GTC",limit_px="AUTO"', "不带trigger", "余量按原价",
+                     "限价IOC", "GTC或ALO", "用trigger配IOC", "按分配数量加权", "close_tf"):
             self.assertIn(text, prompt)
         limited = messages(dict(frame, alo=False, trigger=False))[0]["content"]
         self.assertNotIn("GTC或ALO", limited)
+        self.assertNotIn('首选execution="GTC"', limited)
         self.assertNotIn("用trigger配IOC", limited)
         self.assertNotIn("close_tf", limited)
         wait_only = messages(dict(frame, actions=["WAIT"], follow_up=True))[0]["content"]

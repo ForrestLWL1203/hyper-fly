@@ -50,7 +50,7 @@ function Metrics({data}){
     <Stat label="初始资金" main={money(a.initial)} sub={preview?"演示数据":"模拟账户"}/>
     <Stat label="账户权益" main={money(a.equity)} sub={"可用 "+money(a.available)}/>
       <Stat label="累计开仓" main={count(a.opens)} sub={<><span className="positive">多 {number(a.longs)}</span><i>·</i><span className="negative">空 {number(a.shorts)}</span></>} info="按实际成交回合统计。部分成交或加仓不重复计数。"/>
-      <Stat label="当前持仓" main={count(a.holding)} sub={"关联挂单 "+number(a.pending)+" 笔"}/>
+      <Stat label="当前持仓" main={count(a.holding)} sub={"挂单及待触发 "+number(a.pending)+" 笔"}/>
       <Stat label="已实现盈亏" main={<Pnl v={a.realized}/>} sub={<>胜率 <span className="positive">{a.closed?percent(a.wins/a.closed*100):"—"}</span></>} info="含已实现的交易盈亏、已付手续费和已结资金费。胜率按已平回合计算。"/>
       <Stat label="浮动盈亏" main={<Pnl v={a.unrealized}/>} sub={<>总收益率 <span className={signed>0?"positive":signed<0?"negative":""}>{signed>0?"+":""}{percent(signed)}</span></>}/>
       <Stat label="AI 决策" main={count(u.count,"次")} sub={"复盘 "+number(u.reviews)+" 次"}/>

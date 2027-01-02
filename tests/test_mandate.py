@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from fly.conditional import in_transit_until
 from fly.decision.context import Texts
 from fly.decision.planning import Inputs
 from fly.market.core import Market
@@ -25,12 +26,12 @@ def push(store, kind="Clock", payload=None, *, delta=1):
     return store.apply_group([event], stage=stage if store.compact else None)
 
 
-def prepared(test, *, compact=False, depth="1", **config):
+def prepared(test, *, compact=False, depth="1", mid=49499, **config):
     root = Path(test.enterContext(TemporaryDirectory()))
     test.db_path = root / "paper.sqlite"
     store = test.enterContext(Store(test.db_path, compact=compact))
-    initial = list(stream(mark(0, "49499"), book(0, "49498", "49500", sell_qty=depth),
-                          trade(0, "seed", "0.2", "49499")))
+    initial = list(stream(mark(0, str(mid)), book(0, str(mid - 1), str(mid + 1), sell_qty=depth),
+                          trade(0, "seed", "0.2", str(mid))))
     market = Market()
     for event in initial:
         market.step(event)
@@ -38,7 +39,7 @@ def prepared(test, *, compact=False, depth="1", **config):
                        Event("mark", 1, T, "Mark", initial[0]["payload"]),
                        Event("book", 2, T, "Book", initial[1]["payload"]),
                        Event("trade", 3, T, "Trade", dict(coin="BTC", block_time=T, tid="seed",
-                                                          aggressor="SELL", qty="0.2", px="49499"))],
+                                                          aggressor="SELL", qty="0.2", px=str(mid)))],
                       stage=stage if compact else None)
     snapshot = market.snapshot(as_of=T)
     windows = snapshot["venues"]["hl"]["candles"]["windows"]
@@ -50,8 +51,8 @@ def prepared(test, *, compact=False, depth="1", **config):
     return Inputs(store, snapshot, Texts.read(trader="aggressive"), "paper-stub", "v1")
 
 
-def admitted(test, *, compact=False, plan=None, depth="1"):
-    inputs = prepared(test, compact=compact, depth=depth)
+def admitted(test, *, compact=False, plan=None, depth="1", mid=49499):
+    inputs = prepared(test, compact=compact, depth=depth, mid=mid)
     session = inputs.start()
     answer = session.submit(canonical(dict(plan or pullback(), id=session.id)), inputs)
     test.assertEqual(answer["status"], "PROPOSED", answer)
@@ -173,6 +174,105 @@ def short():
                     targets=[dict(limit_px="48600", share_bps=10000, execution="GTC")],
                     adds=[dict(leg, limit_px=px) for leg, px in
                           zip(pullback()["adds"], ("49700", "49900", "50100"))])
+
+
+class DirectGtcTests(TestCase):
+    def test_short_limit_is_a_floor_and_only_bids_can_fill_it(self):
+        plan = short() | dict(method="BREAKOUT", anchor="1h.low", execution="GTC", rest_ttl_ms=60000,
+            limit_px="46885", stop_mark_px="47100", early_exit="回升至保护价立即退出",
+            targets=[dict(limit_px="46600", share_bps=10000, execution="GTC")],
+            adds=[], no_add_reason="不扩大风险")
+        for bid in ("46938", "46885", "46884"):
+            with self.subTest(bid=bid):
+                store, command = admitted(self, plan=plan, mid=46939)
+                push(store, "Command", command)
+                push(store, "Book", book(1, bid, "46940")[2], delta=100)
+                s = store.state
+                self.assertEqual(s.mark, 46939)
+                if bid == "46884":
+                    self.assertFalse(s.fills or s.account.qty)
+                    self.assertEqual(s.live()[0].status, "RESTING")
+                else:
+                    fill, = s.fills
+                    self.assertEqual((fill["px"], fill["role"]), (D(bid), "taker"))
+                    self.assertEqual((s.account.qty, s.plan.stop), (D("-.04"), 47100))
+                self.assertTrue(store.verify())
+
+    def waiting(self, *, compact=False, ttl=30000):
+        plan = short() | dict(execution="GTC", rest_ttl_ms=60000, ttl_ms=ttl)
+        store, command = admitted(self, plan=plan, compact=compact)
+        push(store, "Command", command)
+        rows = tick_trade(store, "49498", side="SELL", delta=100)
+        self.assertIn("CONSUMED_BOOK", reasons(rows))
+        self.assertEqual(in_transit_until(store.state), T + min(ttl, 1601))
+        self.assertFalse(store.state.fills or store.state.queues)
+        return store
+
+    def test_consumed_book_reopen_and_partial_fill_at_better_bid(self):
+        store = self.waiting(compact=True)
+        store.close()
+        store = self.enterContext(Store(self.db_path, compact=True))
+        self.assertEqual(in_transit_until(store.state), T + 1601)
+        push(store, "Book", book(1, "49502", "49503", buy_qty="0.02")[2])
+        fill, = store.state.fills
+        self.assertEqual((fill["px"], fill["role"], fill["source"]), (49502, "taker", "b-1"))
+        self.assertEqual((store.state.account.qty, store.state.plan.stop), (D("-.02"), 50700))
+        entry, = [o for o in store.state.live() if o.opening]
+        self.assertEqual((entry.remaining, entry.limit_px), (D(".02"), 49498))
+        self.assertEqual(sum(o.remaining for o in store.state.live() if o.reduce_only), D(".02"))
+        self.assertIsNone(in_transit_until(store.state))
+        push(store, "Book", book(2, "49503", "49504")[2], delta=101)
+        self.assertEqual(len(store.state.fills), 1)
+        self.assertTrue(store.verify())
+
+    def test_nonmarketable_price_rests_without_another_wait(self):
+        for consumed in (False, True):
+            with self.subTest(consumed=consumed):
+                if consumed:
+                    store = self.waiting()
+                else:
+                    store, command = admitted(self, plan=short() | dict(execution="GTC", rest_ttl_ms=60000))
+                    push(store, "Command", command)
+                rows = push(store, "Book", book(1, "49497", "49500")[2], delta=1 if consumed else 100)
+                entry, = store.state.live()
+                self.assertEqual((entry.status, entry.limit_px), ("RESTING", 49498))
+                self.assertNotIn("ENTRY_QUOTE_WAIT", [r["kind"] for r in rows])
+                self.assertFalse(store.state.fills)
+                self.assertTrue(store.verify())
+
+    def test_replacement_cannot_extend_deadlines_or_cross_protection(self):
+        for ttl, delta, bid, reason in ((30000, 1500, 49502, "STALE_BOOK"),
+                                        (501, 400, 49502, "EXPIRED"),
+                                        (30000, 1, 50700, "PLAN_INVALID")):
+            with self.subTest(reason=reason):
+                store = self.waiting(ttl=ttl)
+                order, = store.state.live()
+                push(store, "Book", book(1, str(bid), str(bid + 1))[2], delta=delta)
+                self.assertEqual(store.state.orders[order.order_id].reason, reason)
+                self.assertFalse(store.state.live() or store.state.fills or store.state.plan)
+                self.assertTrue(store.verify())
+
+    def test_pause_gap_and_invalidation_preempt_a_replacement(self):
+        for kind, payload in (("Control", dict(action="PAUSE")), ("Gap", dict(stream="Book", active=True)),
+                              ("Mark", dict(mark="50300"))):
+            with self.subTest(kind=kind):
+                store = self.waiting()
+                push(store, kind, payload)
+                push(store, "Book", book(1, "49502", "49503")[2])
+                self.assertFalse(store.state.live() or store.state.fills or store.state.plan)
+                self.assertTrue(store.verify())
+
+    def test_legacy_mandate_cannot_defer_arrival(self):
+        store, command = admitted(self, plan=short() | dict(execution="GTC", rest_ttl_ms=60000))
+        proof = command["plan"]["mandate"]
+        del proof["conditions"]["entry"]["gtc_book_wait"]
+        del proof["seal"]
+        proof["seal"] = digest(proof)
+        push(store, "Command", command)
+        self.assertIn("STALE_BOOK", reasons(tick_trade(store, "49498", side="SELL", delta=100)))
+        push(store, "Book", book(1, "49502", "49503")[2])
+        self.assertFalse(store.state.live() or store.state.fills or store.state.plan)
+        self.assertTrue(store.verify())
 
 
 class AuthorizationTests(TestCase):

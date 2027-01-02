@@ -57,9 +57,9 @@ _WAVE = (
 _STRUCTURE = (
     "允许分歧，同源证据不重复计票。盘口估算成交能力，不能代替主动成交，缺测不当零。\n"
     "direction=LONG或SHORT。basis_tf从已收锚点可用的1h/4h/8h/12h中选。structure_tf交易结构周期另可选5m/15m。"
-    'anchor填字符串如"1h.low"，invalidation填{ref,confirm}，均引用本轮结构周期的已收价位ID。'
-    "RANGE另填对侧opposite_anchor。confirm=MARK按HL标记价或CLOSE按结构周期收盘，多≤或空≥引用价即失效。"
-    "stop_mark_px为独立硬止损。多单止损高于失效价、空单低于失效价、或同价等收盘，"
+    'anchor填字符串如"1h.low"，invalidation填{ref,confirm}，各自引用本轮structure_tf或basis_tf已收价位ID。'
+    "RANGE另填对侧opposite_anchor，三处均限structure_tf。confirm=MARK按HL标记价或CLOSE按ref所属周期收盘，多≤或空≥引用价即失效。"
+    "stop_mark_px为独立硬止损。含未触发单，多单止损须低于当前标记和入价，空单相反。多单止损高于失效价、空单低于失效价、或同价等收盘，"
     "均必填顶层early_exit说明提前退出理由。\n"
     "horizon_min为首成后预计持有分钟数，独立于委托期限。"
 )
@@ -81,7 +81,7 @@ _TRIGGER = (
     "空单限价≤下沿或末价。AUTO时回撤或区间首步及突破后回测可少走2～5基点以内，"
     "路径可单设trigger.retest=STRICT严格或AUTO容差。收盘、突破、反向回测后的确认、显式zone及占比始终严格。"
     "登记起即检查失效，入场前触止损也撤权，核对现价到各步的整条路径。"
-    "突破延续不必回测。比较当前可成交价直接IOC、单步顺势突破、回测三种入场，选所需证据最少且风险可控的一种。"
+    "突破已成立可直接入场，勿再等一次突破或回测。"
     "上次错过时勿机械重复回抽价。只有回测不可缺时才要求回测，在why说明原因。"
     "需要收盘确认用OPEN，trigger加close_tf选5m/15m/1h，首步看登记后的HL收盘。"
     "收盘即执行填on_close=true且不填then，收盘后还要回测填then且不填on_close。不得让同一收盘同时触发入场和失效。"
@@ -104,14 +104,18 @@ def _plan(frame):
 
 def _orders(frame):
     execution = "IOC/GTC/ALO" if frame["alo"] else "IOC"
-    entry = ("现在可交易直接OPEN用限价IOC，不带trigger，不要求额外确认。"
-             '首仓IOC优先填limit_px="AUTO"，程序按快照对手价或触发末价（区间最差价）'
-             "结合点差、短波动和深度锁定2～5基点余量，最差价验全案，必要时同比缩量。"
-             "填数字字符串即严格限价，默认严格触发。")
     if frame["alo"]:
-        entry += "只等更优价用GTC或ALO限价挂单。"
+        entry = ('入场依据已成立就直接OPEN，首选execution="GTC",limit_px="AUTO"，填rest_ttl_ms，不带trigger。'
+                 "空单买一≥卖出下限、多单卖一≤买入上限时立即吃可成交深度，余量按原价挂至期限。"
+                 "只差成交价直接挂GTC或ALO数字限价，ALO仅挂单。只接受立即成交部分才用限价IOC。")
+    else:
+        entry = "本轮不能挂单。现在可交易直接OPEN用限价IOC，不带trigger。"
+    entry += ('首仓' + ('GTC和' if frame["alo"] else '') +
+              'IOC可用limit_px="AUTO"，程序按快照对手价或触发末价（区间最差价）'
+              "结合点差、短波动和深度锁定2～5基点余量，最差价验全案，必要时同比缩量。"
+              "填数字字符串即严格限价，默认严格触发。")
     if frame["trigger"]:
-        entry += "等突破、进入区间或先触价再反向确认，用trigger配IOC预授权。"
+        entry += "仅当现价入场的依据尚不成立且必须等新证据才用trigger配IOC预授权，在why说明缺什么。别为更好价格叠加收盘、反向确认或成交占比。"
     fixed = frame.get("baseline") in FIXED_MANAGEMENT
     adverse = (
         "ADVERSE在入场与失效之间从近到远预挂，另填execution选GTC/ALO及rest_ttl_ms。"

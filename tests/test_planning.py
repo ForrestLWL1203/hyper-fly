@@ -310,9 +310,39 @@ class PlanningTests(_EntrySession):
         strict = self.send(pullback(limit_px="49499"))
         self.assertEqual(strict["proposal"]["limit_px"], "49499")
         self.assertNotIn("entry_prices", strict)
-        self.assertEqual(self.send(pullback(limit_px="AUTO", execution="GTC",
+        gtc = self.send(pullback(limit_px="AUTO", execution="GTC", rest_ttl_ms=60000))
+        self.assertEqual(gtc["status"], "PROPOSED")
+        self.assertEqual(gtc["proposal"]["limit_px"], "49509")
+        self.assertEqual(gtc["proposal"]["execution"], "GTC")
+        self.assertTrue(gtc["conditions"]["entry"]["gtc_book_wait"])
+        self.assertEqual(self.send(pullback(limit_px="AUTO", execution="ALO",
                                             rest_ttl_ms=60000))["issue"]["path"], "limit_px")
+        self.assertNotEqual(self.send(breakout(limit_px="AUTO", execution="GTC",
+                                              rest_ttl_ms=60000))["status"], "PROPOSED")
         self.assertEqual(self.send(pullback(anchor={"ref": "1h.low", "bad": 1}))["issue"]["path"], "anchor")
+
+    def test_two_timeframes_resolve_to_actual_closed_bars_in_one_reply(self):
+        p = pullback(basis_tf="1h", structure_tf="15m", anchor="1h.high",
+                     invalidation=dict(ref="15m.low", confirm="CLOSE"), adds=[], no_add_reason="不加仓")
+        out = self.send(p)
+        self.assertEqual(out["status"], "PROPOSED", out.get("issue"))
+        self.assertEqual(out["references"]["1h.high"]["px"], "50300")
+        self.assertEqual(out["conditions"]["invalidation"]["tf"], "15m")
+        self.assertEqual(out["conditions"]["invalidation"]["value"], "49200")
+        other = self.send(p | dict(anchor="15m.high", early_exit="硬止损先行",
+                                   invalidation=dict(ref="1h.low", confirm="CLOSE")))
+        self.assertEqual(other["conditions"]["invalidation"]["tf"], "1h")
+        self.assertEqual(other["conditions"]["invalidation"]["value"], "48300")
+        for bad in (dict(anchor="4h.high"), dict(anchor="1h.atr"),
+                    dict(method="RANGE", opposite_anchor="15m.high")):
+            self.assertEqual(self.send(p | bad)["issue"]["path"], "anchor")
+
+    def test_response_format_echo_is_not_an_order_field(self):
+        out = self.send(pullback(type="json_object"))
+        self.assertEqual(out["status"], "PROPOSED")
+        self.assertNotIn("type", out["proposal"])
+        for extra in ({"type": "market"}, {"type": "json_object", "other": True}):
+            self.assertEqual(self.send(pullback(**extra))["issue"]["reason"], "UNKNOWN_FIELD")
 
     def test_auto_scales_all_adds_at_the_worst_entry_without_moving_protection(self):
         plan = pullback(stop_mark_px="47500", structure_tf="4h", anchor="4h.low",

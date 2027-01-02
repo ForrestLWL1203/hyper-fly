@@ -55,7 +55,7 @@ def first_fill(r):
 
 
 def _bar(r):
-    """Finalize only the last sequenced HL print received by this UTC cut."""
+    """Finalize the last sequenced HL print belonging to this UTC bar."""
     s, plan = r.s, r.s.plan
     m = plan.mandate
     rule = m["conditions"]["invalidation"]
@@ -81,9 +81,17 @@ def trade(r, px):
         if plan.validity != "valid":
             return
     width = WINDOW_MS[m["conditions"]["invalidation"]["tf"]]
-    if s.trade_ms < m["close_ms"] - width:
-        # A delayed correction cannot retrospectively authorize more risk.
-        _boundary(r, "LATE_CLOSE", invalid=False, trade_ms=s.trade_ms)
+    start = m["close_ms"] - width
+    if s.trade_ms < start:
+        # For a working order or position the guard still runs at the UTC
+        # cut. A fresh, in-order tail print can revoke but never restore it.
+        # Never use that print to seed the next bar.
+        rule = m["conditions"]["invalidation"]
+        if (not rule.get("sequenced_close") or s.trade_ms < start - width
+                or s.now - s.trade_ms > s.config.stale_ms):
+            _boundary(r, "LATE_CLOSE", invalid=False, trade_ms=s.trade_ms)
+        elif plan.side * (px - decimal(rule["value"])) <= 0:
+            _boundary(r, "CLOSE", px=format(px, "f"), end_ms=start)
     else:
         m["close_px"] = format(px, "f")
 
@@ -104,6 +112,17 @@ def timer(r, kind, owner):
     if kind == "MANDATE_GAP":
         _boundary(r, "RECONNECT_TIMEOUT", invalid=False)
     elif kind == "MANDATE_BAR":
+        m = plan.mandate
+        rule = m["conditions"]["invalidation"]
+        if (rule.get("sequenced_close") and m["close_ms"] == s.now
+                and plan.started_ms is None and not s.account.qty
+                and any(o.awaiting_trigger and not o.trigger_step
+                        and o.trigger.get("close_tf") == rule["tf"] for o in s.live())):
+            # Nothing can enter until the first print of the next bar.
+            # Let that same print seal both rules, even if the final tick
+            # crosses the local clock boundary in transit. Never stretch TTL.
+            r.schedule("MANDATE_BAR", owner, s.now + s.config.stale_ms)
+            return
         _bar(r)
     elif kind in ("MANDATE_HORIZON", "MANDATE_EXIT") and s.account.qty and not plan.exit_reason:
         m = plan.mandate

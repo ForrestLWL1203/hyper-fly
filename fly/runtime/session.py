@@ -13,7 +13,7 @@ from fly.decision.field_issue import describe
 from fly.decision.limits import Limits
 from fly.decision.protocol import DEFAULT_TIMEOUT_MS, aligned
 from fly.decision.recorder import Recorder
-from fly.decision.response import effective_ttl_ms
+from fly.decision.response import effective_ttl_ms, proposal_json
 from fly.decision.scenario import Scenario
 from fly.decision.session import Session
 from fly.market.core import Market
@@ -969,7 +969,8 @@ class LiveSession(Session):
             used = self.market.venues["hl"].book_used
             if (idle and (d.market_gap or used)) or (used and protocol.get("market_close")):
                 try:
-                    proposal = load_json(d.fixture["choice"]["message"]["content"])
+                    read = proposal_json if self.plan_run and self.plan_run.exchange else load_json
+                    proposal = read(d.fixture["choice"]["message"]["content"])
                 except (KeyError, TypeError, ValueError, RecursionError):
                     proposal = None
                 if isinstance(proposal, dict) and (

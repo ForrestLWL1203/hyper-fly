@@ -179,7 +179,7 @@ class PlanRun:
         if rule["metric"] == "MARK":
             check(side * (extreme - decimal(rule["value"])) > 0, "ALREADY_INVALID")
         else:
-            width = WINDOW_MS[p["structure_tf"]]
+            width = WINDOW_MS[rule["tf"]]
             check(now // width == self.cut.frame["now"] // width, "STRUCTURE_CHANGED")
 
     def receive(self, actor, d, state, market, now):
@@ -200,6 +200,11 @@ class PlanRun:
                     d.notes["why"] = _TRIGGER_ERRORS[path]
                 elif d.reason == "ENTRY_CLOSE_CONFLICT":
                     d.notes["why"] = "入场所需的收盘价同时会让交易计划失效"
+                elif d.reason == "STOP_CROSSED" and "proposal" in result:
+                    p = result["proposal"]
+                    side = "多" if p["direction"] == "LONG" else "空"
+                    d.notes["why"] = (f"规划时标记价 {self.cut.state.mark:f} 已触及或越过"
+                                      f"{side}单止损价 {p['stop_mark_px']}，未提交委托")
                 elif d.reason == "PRICE_PRECISION" and path.startswith("trigger."):
                     d.notes["why"] = f"条件价精度不符合合约要求（{path}）"
                 return
@@ -236,6 +241,11 @@ class PlanRun:
             d.outcome = "SUBMITTED"
         except (ValueError, DecimalException) as exc:
             d.reason = str(exc).split(":")[0] or "INVALID_REPLY"
+            if d.reason == "STOP_CROSSED" and (draft := actor.log.get("planning", {}).get("proposal")):
+                high = draft["direction"] == "SHORT"
+                extreme = self.high if high else self.low
+                d.notes["why"] = (f"决策期间标记价最{'高' if high else '低'}到 {extreme:f}，"
+                                  f"已触及或越过止损价 {draft['stop_mark_px']}，未提交委托")
 
     def finish(self, actor, d):
         request = self.question

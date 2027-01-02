@@ -67,8 +67,49 @@ class _TimerLiteral(str):
     """Tag a JSON decimal without converting it to a price or quantity string."""
 
 
+class _ProposalDecimal(str):
+    """Original JSON number token, never a binary floating-point value."""
+
+
+# None denotes one actual array index, never a key supplied by the model.
+_PROPOSAL_PRICES = {
+    ("limit_px",), ("stop_mark_px",), ("targets", None, "limit_px"),
+    ("trigger", "value"), ("trigger", "zone", None), ("trigger", "then", None),
+    ("adds", None, "limit_px"), ("adds", None, "at_px"), ("adds", None, "stop_mark_px"),
+    ("adds", None, "targets", None, "limit_px"),
+}
+_PROPOSAL_SIZES = {("qty",), ("adds", None, "qty")}
+
+
+def proposal_json(text):
+    """Read proposal.1 amounts losslessly. The ledger and sealed commands stay strict."""
+    obj = json.loads(text, object_pairs_hook=_pairs, parse_float=_ProposalDecimal,
+                     parse_constant=_invalid_number)
+    plan = isinstance(obj, dict) and obj.get("action") in ("OPEN", "PREVIEW")
+
+    def normalize(value, path):
+        if isinstance(value, dict):
+            for name, child in value.items():
+                value[name] = normalize(child, (*path, name))
+        elif isinstance(value, list):
+            for i, child in enumerate(value):
+                value[i] = normalize(child, (*path, None))
+        elif isinstance(value, _ProposalDecimal):
+            if (not plan or (path not in _PROPOSAL_PRICES and path not in _PROPOSAL_SIZES)
+                    or "e" in value.lower()):
+                _invalid_number(value)
+            return str(value)
+        elif plan and type(value) is int and path in _PROPOSAL_PRICES:
+            return str(value)
+        return value
+
+    return normalize(obj, ())
+
+
 def reply_json(item, text):
-    """Keep strict replay semantics except for one non-trading timer literal."""
+    """Decode only the numeric slots allowed by the active request protocol."""
+    if item.get("proposal_id"):
+        return proposal_json(text)
     if not (_held_timer(item) or item.get("management")):
         return load_json(text)
     literals = []

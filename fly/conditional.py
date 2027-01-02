@@ -54,13 +54,15 @@ def prepare(s, command, order, plan, *, at_admission=False):
 
 
 def immediate_entry(s, o):
-    """The v7 single protected open. Child, replacement and leg orders never inherit this wait."""
+    """Single protected open. Existing GTC mandates keep their original arrival rules."""
     return (
         s.execution_version == 2 and s.config.strategy and s.plan and s.plan.position_policy >= 7
         and s.plan.started_ms is None and not s.account.qty and s.plan.plan_id == o.plan_id
         and o.status == "PENDING" and not o.filled and o.action == "OPEN" and o.opening
-        and o.execution == "IOC" and not o.trigger and o.complete_entry
+        and not o.trigger and o.complete_entry
         and o.origin == "AI" and o.order_id == o.command_id
+        and (o.execution == "IOC" or (o.execution == "GTC" and s.plan.mandate
+             and s.plan.mandate["conditions"]["entry"].get("gtc_book_wait") is True))
     )
 
 
@@ -88,7 +90,7 @@ def wait_for_consumed_book(r, o):
 
 
 def wait_for_quote(r, o):
-    """Defer the original IOC before acceptance, never resubmit or chase a fill."""
+    """Bound replacement depth waits. Only an IOC can wait on a missed price."""
     s = r.s
     if not immediate_entry(s, o):
         return False
@@ -96,6 +98,12 @@ def wait_for_quote(r, o):
     # mutable state is the existing ARRIVE timer, so replay cannot reset it.
     due = o.created_ms + s.config.order_latency_ms
     deadline = min(o.valid_until_ms, due + QUOTE_GRACE_MS)
+    if o.execution == "GTC":
+        # Only a consumed book can defer a direct GTC. Sweep the first valid
+        # replacement even if we have to queue the entire original size.
+        if s.now > due:
+            check(s.now < deadline and s.book_ms > due, "STALE_BOOK")
+        return False
     if s.now > due:
         check(s.now < deadline, "IOC_REMAINDER")
         check(s.book_ms > due, "STALE_BOOK")
@@ -251,7 +259,9 @@ def on_admission(r, order):
 def on_trade(r, px, flow5=None):
     s = r.s
     o = _pending(s)
-    if not o or s.trade_ms <= o.created_ms:
+    # A direct GTC has no print trigger. Its mark/close invalidation and
+    # protection still apply while waiting for replacement depth.
+    if not o or o.execution == "GTC" or s.trade_ms <= o.created_ms:
         return
     if s.now - s.trade_ms > s.config.stale_ms:
         r.cancel(o, "DATA_GAP")

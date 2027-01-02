@@ -493,7 +493,34 @@ class PlanSessionTests(_PlanSession):
         self.answer(10, **pullback())
         self.assertFalse(self.actor.state.plan)
         self.assertEqual(self.actor.log["result"]["reason"], "STOP_CROSSED")
+        self.assertIn("最低到 48299", self.actor.log["result"]["notes"]["why"])
         self.actor.close(T + 11)
+
+    def test_future_breakout_already_across_stop_records_both_prices(self):
+        self.answer(10, **breakout(limit_px="49610", stop_mark_px="49501",
+                                   trigger=dict(operator=">=", value="49600", ttl_ms=60000)))
+        result = self.actor.log["result"]
+        self.assertEqual(result["reason"], "STOP_CROSSED")
+        self.assertIn("规划时标记价 49499", result["notes"]["why"])
+        self.assertIn("多单止损价 49501", result["notes"]["why"])
+        self.assertFalse(self.actor.state.orders)
+        self.actor.close(T + 11)
+
+    def test_gtc_auto_sells_into_better_bid_without_trigger_or_second_decision(self):
+        self.tick(5, 49506)
+        self.answer(10, **pullback(
+            execution="GTC", limit_px="AUTO", direction="SHORT", rest_ttl_ms=60000,
+            anchor="4h.high", invalidation=dict(ref="1h.high", confirm="CLOSE"),
+            stop_mark_px="50700", adds=[], no_add_reason="单档",
+            targets=[dict(execution="GTC", limit_px="48600", share_bps=10000)]))
+        self.actor.pulse(T + 115)
+        entry, = [o for o in self.actor.state.orders.values() if o.action == "OPEN"]
+        self.assertEqual((entry.execution, entry.limit_px, entry.trigger), ("GTC", 49489, None))
+        self.assertEqual(self.actor.state.fills[0]["px"], 49505)
+        self.assertEqual(self.actor.state.plan.stop, 50700)
+        self.assertEqual(len(self.calls), 1)
+        self.actor.close(T + 120)
+        self.assertTrue(self.db.verify())
 
     def test_new_quotes_are_rechecked_without_changing_approved_limit(self):
         self.tick(5, 49498)

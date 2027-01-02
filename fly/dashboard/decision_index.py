@@ -69,6 +69,8 @@ _PLAN_FIELDS = {
 
 def _planning_issue(issue):
     """Never echo arbitrary response paths, field names, or provider text."""
+    if issue.get("reason") == "UNKNOWN_FIELD":
+        return "计划包含多余字段 type" if issue.get("path") == "type" else "计划包含未定义字段"
     field = _PLAN_FIELDS.get(issue.get("path"))
     if field and issue.get("kind") == "missing":
         return "计划缺少" + field
@@ -519,6 +521,8 @@ class DecisionIndex:
                         reason = "重连未在期限或收盘前补齐行情，撤销授权"
                     elif fact["reason"] == "CLOSE_UNAVAILABLE":
                         reason = "无法核实失效条件所需的收盘价"
+                    elif fact["reason"] == "LATE_CLOSE":
+                        reason = "上一周期成交在收盘判定后到达，撤销授权"
             elif o.reason == "PLAN_INVALID":
                 reason = "已触及计划失效条件"
             progress = detail = ""

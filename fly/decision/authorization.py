@@ -181,7 +181,9 @@ def admit(s, command, previous_seq):
         # Existing sealed paths retain their original hard gap policy.
         legacy = ("pause_before_first_close" not in proof["conditions"]["entry"]
                   and not p.get("trigger", {}).get("on_close"))
-        check(conditions(p, resolved, legacy_close=legacy, check_price_now=check_price_now)
+        check(conditions(p, resolved, legacy_close=legacy, check_price_now=check_price_now,
+                         gtc_book_wait="gtc_book_wait" in proof["conditions"]["entry"],
+                         sequenced_close="sequenced_close" in proof["conditions"]["invalidation"])
               == proof["conditions"], "INVALID_MANDATE")
     except (TypeError, KeyError, AttributeError, ArithmeticError):
         raise ValueError("INVALID_MANDATE") from None

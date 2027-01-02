@@ -38,6 +38,18 @@ function Amount({p}) {
   </span>;
 }
 
+function EntryStatus({awaiting, children}) {
+  if (!awaiting) return children;
+  return <span className="pos-pair">{children}<small className="muted">未挂单</small></span>;
+}
+
+function TriggerLimit({side, value}) {
+  return <span className="stack">
+    <span className="muted">{side === "SHORT" ? "触发后最低卖价" : "触发后最高买价"}</span>
+    <span>{price(value)}</span>
+  </span>;
+}
+
 function Protection({p}) {
   if (p.status === "closed" || p.status === "cancelled") return null;
   const pending = p.status === "pending";
@@ -63,18 +75,22 @@ function OrderQuantity({order, fill}) {
 
 function OrderLine({p, order, fill, ask, locked, showDecision}) {
   const status = orderStatus(order, fill);
+  const awaiting = order?.condition && !order.ended && !order.cancelling && !fill;
   const cancel = order?.cancelable && !order.cancelling;
   const decision = fill?.decisionId ?? order?.decisionId;
   return <tr className={order && !order.ended ? "working" : undefined}>
     <td><Tag action={fill?.action ?? order.action} resting={!!order}/></td>
-    <td><span className="pos-state">{status}</span></td>
+    <td><EntryStatus awaiting={awaiting}>
+      <span className="pos-state">{status}</span>
+    </EntryStatus></td>
     <td><div className="pos-pair">
-      {order && <span><small>委</small>{price(order.price)}</span>}
+      {awaiting ? <TriggerLimit side={p.side} value={order.price}/> :
+        order && <span><small>委</small>{price(order.price)}</span>}
       {fill && <span><small>均</small>{price(fill.price)}</span>}
     </div></td>
     <td><OrderQuantity order={order} fill={fill}/></td>
     <td><div className="pos-pair">
-      {order && <span>{order.condition && !order.ended ? "触发后 IOC" : order.execution}</span>}
+      {order && <span>{awaiting ? "触发后 IOC" : order.execution}</span>}
       {fill && <span>{orderType(fill.role)}</span>}
     </div></td>
     <td className="pos-fee">{money(fill?.fee)}</td>
@@ -87,7 +103,7 @@ function OrderLine({p, order, fill, ask, locked, showDecision}) {
       {decision && <button className="link" aria-label="查看关联决策"
         onClick={() => showDecision(decision)}>决策<FiArrowUpRight size={13}/></button>}
       {cancel && <button className="link negative" disabled={locked}
-        onClick={() => ask(p, order)}>撤单</button>}
+        onClick={() => ask(p, order)}>{awaiting ? "撤销" : "撤单"}</button>}
       {!decision && !cancel && "—"}
     </div></td>
   </tr>;
@@ -139,6 +155,7 @@ function RowAction({p, show, shown, ask, locked}) {
 function Position({p, shown, toggle, ...props}) {
   const show = () => toggle(p.id);
   const ended = p.status === "cancelled", closed = p.status === "closed" || ended, pending = p.status === "pending";
+  const awaiting = pending && p.awaiting;
   return <Fragment>
     <tr className={"main-row position-row" + (shown ? " expanded" : "")}
       onClick={e => {if (!e.target.closest("button")) show()} }>
@@ -148,10 +165,13 @@ function Position({p, shown, toggle, ...props}) {
       </td>
       <td className="pos-contract"><Contract symbol={p.symbol}/></td>
       <td className="pos-side"><Side side={p.side} leverage={p.leverage}/></td>
-      <td className="pos-status"><Chip color={statusColors[p.status]}>{positionStatus(p)}</Chip></td>
+      <td className="pos-status"><EntryStatus awaiting={awaiting}>
+        <Chip color={statusColors[p.status]}>{positionStatus(p)}</Chip>
+      </EntryStatus></td>
       <td className="pos-qty"><Amount p={p}/></td>
       <td className="pos-entry">
-        {pending || ended ? <><span className="muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
+        {awaiting ? <TriggerLimit side={p.side} value={p.entry}/> :
+          pending || ended ? <><span className="muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
       </td>
       <td className="pos-price"><b>{price(p.price)}</b></td>
       <td className="pos-notional">{closed ? <span className="muted">—</span> : <b>{money(p.notional)}</b>}</td>

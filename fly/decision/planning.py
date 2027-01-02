@@ -18,6 +18,7 @@ from .plan_evidence import compact, evidence
 from .plan_prompt import messages
 from .plan_wait import lines as wait_lines
 from .proposal import BASELINES, BASIS_TFS, SCHEMA, conditions, final_intent, resolve_entry, validate
+from .response import proposal_json
 from .wave_evidence import lines as wave_lines, validate_packet
 
 
@@ -218,25 +219,17 @@ def _narrowed(previous, final, issue):
 
 
 def _normalize_fields(p):
-    """Accept unambiguous reference wrappers and JSON integers in trigger price slots.
-
-    Never infer missing levels, change their order or round to a price tick.
-    The engine and its sealed commands continue to use decimal strings.
-    """
+    """Strip only unambiguous provider metadata and reference wrappers."""
     if not isinstance(p, dict) or p.get("action") not in ("OPEN", "PREVIEW"):
         return
+    # Some providers echo their JSON response format as top-level metadata.
+    # Never ignore a different type or an extra order field.
+    if p.get("type") == "json_object":
+        del p["type"]
     for name in ("anchor", "opposite_anchor"):
         wrapper = p.get(name)
         if isinstance(wrapper, dict) and set(wrapper) == {"ref"} and type(wrapper["ref"]) is str:
             p[name] = wrapper["ref"]
-    trigger = p.get("trigger")
-    if not isinstance(trigger, dict):
-        return
-    if type(trigger.get("value")) is int:
-        trigger["value"] = str(trigger["value"])
-    for name in ("zone", "then"):
-        if isinstance(trigger.get(name), list):
-            trigger[name] = [str(px) if type(px) is int else px for px in trigger[name]]
 
 
 def _quote_issue(trial):
@@ -320,7 +313,7 @@ class Planning:
                 check(frame["market_hash"] == digest(current.market), "PLANNING_CONTEXT_CHANGED")
             check(type(text) is str and len(text.encode()) <= MODEL_REQUEST_BYTES, "INVALID_ENVELOPE")
             try:
-                proposed = load_json(text)
+                proposed = proposal_json(text)
                 canonical(proposed).encode()
             except (ValueError, RecursionError):
                 raise ValueError("INVALID_JSON") from None
