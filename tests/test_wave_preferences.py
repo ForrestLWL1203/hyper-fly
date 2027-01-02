@@ -108,13 +108,14 @@ class WavePreferenceTests(IsolatedAsyncioTestCase):
             self.save(0, "ASSIST")
             await actor.settings.refresh_preferences()
             self.assertEqual(actor.plan_run.clock.next_due_ms, due)
-            for ms in (500, HOUR - 1, HOUR):
+            self.assertEqual(due, T + HOUR // 2)
+            for ms in (500, HOUR // 2 - 1, HOUR // 2):
                 for row in _quote(ms, 49499):
                     actor.add(row)
                 actor.pulse(T + ms + 1)
-                self.assertEqual(len(actor.worker.requests), 1 if ms < HOUR else 2)
+                self.assertEqual(len(actor.worker.requests), 1 if ms < HOUR // 2 else 2)
             self.assertEqual(actor.worker.requests[-1]["wave"]["mode"], "ASSIST")
-            actor.close(T + HOUR + 3)
+            actor.close(T + HOUR // 2 + 3)
             self.assertTrue(store.verify())
 
     def test_enabling_before_hold_does_not_reinterpret_an_unassisted_entry(self):

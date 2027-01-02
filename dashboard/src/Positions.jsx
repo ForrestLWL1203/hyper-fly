@@ -5,7 +5,7 @@ import {actionColors, labels, money, orderType, price, quantity, stamp} from "./
 import {fillProgress, orderRows, orderStatus, positionStatus} from "./positionData.js";
 import "./positions.css";
 
-const statusColors = {held:"green", pending:"amber", closed:"gray", exiting:"orange"};
+const statusColors = {held:"green", pending:"amber", closed:"gray", cancelled:"gray", exiting:"orange"};
 
 function Columns({widths, phone}) {
   return <colgroup>{widths.map((width, i) => <col key={i}
@@ -39,7 +39,7 @@ function Amount({p}) {
 }
 
 function Protection({p}) {
-  if (p.status === "closed") return null;
+  if (p.status === "closed" || p.status === "cancelled") return null;
   const pending = p.status === "pending";
   const status = pending ? "首笔成交后生效" : p.status === "exiting" ? "退出中" :
     p.stop == null ? "待确认" : "待触发 · 覆盖 " + quantity(p.qty) + " " + p.symbol;
@@ -64,8 +64,8 @@ function OrderQuantity({order, fill}) {
 function OrderLine({p, order, fill, ask, locked, showDecision}) {
   const status = orderStatus(order, fill);
   const cancel = order?.cancelable && !order.cancelling;
-  const decision = fill?.decisionId;
-  return <tr className={order ? "working" : undefined}>
+  const decision = fill?.decisionId ?? order?.decisionId;
+  return <tr className={order && !order.ended ? "working" : undefined}>
     <td><Tag action={fill?.action ?? order.action} resting={!!order}/></td>
     <td><span className="pos-state">{status}</span></td>
     <td><div className="pos-pair">
@@ -74,7 +74,7 @@ function OrderLine({p, order, fill, ask, locked, showDecision}) {
     </div></td>
     <td><OrderQuantity order={order} fill={fill}/></td>
     <td><div className="pos-pair">
-      {order && <span>{order.condition ? "触发后 IOC" : order.execution}</span>}
+      {order && <span>{order.condition && !order.ended ? "触发后 IOC" : order.execution}</span>}
       {fill && <span>{orderType(fill.role)}</span>}
     </div></td>
     <td className="pos-fee">{money(fill?.fee)}</td>
@@ -106,6 +106,8 @@ function OrderTable({p, detail, ...props}) {
     </div>
     {detail.orders.filter(o => o.condition).map(o =>
       <div key={o.id} className="pos-condition">触发条件 · HL 成交价{o.condition} · {stamp(o.expires,"full")} 到期</div>)}
+    {detail.ended?.map((o,i) =>
+      <div key={i} className="pos-condition">{o.reason} · {o.condition} · 原定到期 {stamp(o.expires,"full")}</div>)}
     <table className="pos-lines" aria-label="订单明细">
       <Columns widths={[8,9,13,16,11,9,11,14,9]} phone={[6.6,6.4,9.3,12.2,15,14,11,15,10.5]}/>
       <thead><tr>
@@ -114,7 +116,7 @@ function OrderTable({p, detail, ...props}) {
         <th>手续费</th><th>净盈亏变动</th><th>委托 / 成交时间</th><th>操作</th>
       </tr></thead>
       <tbody>{rows.map(({order, fill}, i) =>
-        <OrderLine key={order?.id ?? fill.id ?? i} {...{p,order,fill,...props}}/>)}</tbody>
+        <OrderLine key={order?.id ?? fill?.id ?? i} {...{p,order,fill,...props}}/>)}</tbody>
     </table>
   </>;
 }
@@ -124,7 +126,7 @@ function Details({detail, detailError, retryDetail, ...props}) {
     {detailError}{retryDetail && <button className="link" onClick={retryDetail}>重试</button>}
   </div>;
   if (!detail) return <div className="pos-info" role="status">正在读取明细…</div>;
-  if (!detail.orders.length && !detail.fills.length) return <div className="pos-info">暂无委托或成交明细</div>;
+  if (!detail.orders.length && !detail.fills.length && !detail.ended?.length) return <div className="pos-info">暂无委托或成交明细</div>;
   return <OrderTable detail={detail} {...props}/>;
 }
 
@@ -136,7 +138,7 @@ function RowAction({p, show, shown, ask, locked}) {
 
 function Position({p, shown, toggle, ...props}) {
   const show = () => toggle(p.id);
-  const closed = p.status === "closed", pending = p.status === "pending";
+  const ended = p.status === "cancelled", closed = p.status === "closed" || ended, pending = p.status === "pending";
   return <Fragment>
     <tr className={"main-row position-row" + (shown ? " expanded" : "")}
       onClick={e => {if (!e.target.closest("button")) show()} }>
@@ -149,7 +151,7 @@ function Position({p, shown, toggle, ...props}) {
       <td className="pos-status"><Chip color={statusColors[p.status]}>{positionStatus(p)}</Chip></td>
       <td className="pos-qty"><Amount p={p}/></td>
       <td className="pos-entry">
-        {pending ? <><span className="muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
+        {pending || ended ? <><span className="muted">委 </span>{price(p.entry)}</> : <b>{price(p.entry)}</b>}
       </td>
       <td className="pos-price"><b>{price(p.price)}</b></td>
       <td className="pos-notional">{closed ? <span className="muted">—</span> : <b>{money(p.notional)}</b>}</td>
@@ -162,7 +164,7 @@ function Position({p, shown, toggle, ...props}) {
       <td className="pos-pnl"><Pnl v={p.pnl}/></td>
       <td className="pos-times">
         <span className="stack">
-          <span><small>{p.awaiting ? "登记" : pending ? "挂" : "开"}</small>{stamp(p.opened)}</span>
+          <span><small>{p.awaiting || ended ? "登记" : pending ? "挂" : "开"}</small>{stamp(p.opened)}</span>
           {p.closed != null && <span className="muted"><small>平</small>{stamp(p.closed)}</span>}
         </span>
       </td>

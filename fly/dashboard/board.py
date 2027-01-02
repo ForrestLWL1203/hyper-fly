@@ -150,7 +150,7 @@ class Board:
                     and state.config.strategy in STRATEGIES,
                     "MISMATCHED_ACCOUNT",
                 )
-                self.index.refresh(db, cp, out)
+                self.index.refresh(db, cp, out, orders=state.orders)
             if fresh:
                 self.mutation += 1
             self.files, self.cp, self.identity = files, cp, identity
@@ -207,7 +207,7 @@ class Board:
         status["versions"] = dict(
             positions=f"{self.epoch}.{self.pages}",
             inventory=f"{self.epoch}.{self.mutation}",
-            decisions=f"{self.epoch}.{self.index.version}.{day}",
+            decisions=f"{self.epoch}.{self.index.version}.{self.mutation}.{day}",
         )
         inv = self.inventory
         # No historical rows cross the stream. Price changes on the current
@@ -276,7 +276,7 @@ class Board:
             )
         if path == "decisions":
             until = int(query["until"]) if "until" in query else None
-            return mapper.decisions(self.index.page(kind, page, since, until), self.index)
+            return mapper.decisions(self.index.page(kind, page, since, until, orders=self.state.orders), self.index)
         if path == "position":
             return mapper.position(
                 inv.detail(query["id"], self.state), self.index, self.status["versions"]["inventory"]

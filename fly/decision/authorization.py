@@ -5,6 +5,7 @@ envelope. Its checksum detects inconsistent copies, it is not a credential.
 """
 from copy import deepcopy
 from dataclasses import asdict, replace
+from decimal import Decimal
 
 from fly.market.model import canonical, digest
 from fly.model import check, integer, keys, validate_command
@@ -121,7 +122,9 @@ def deliver(session, original, state, market, *, at_ms, command_id):
     f.update(trade_ms=state.trade_ms, last_trade=str(last_px) if last_px is not None else None)
     if hl.get("health", {}).get("funding", {}).get("status") == "ok":
         rate = hl.get("context", {}).get("funding")
-        f["funding_rate"] = str(rate) if rate is not None else None
+        # Keep the same fixed-point wire representation as the planning frame.
+        # str(Decimal("0.000000761")) would fail the strict decimal parser.
+        f["funding_rate"] = format(rate, "f") if isinstance(rate, Decimal) else rate
     trial = quote(state, p, funding_rate=f["funding_rate"])
     check(trial["approved"], trial["reason"])
     proof.update(cut_hash=_cut(state, state.seq), quote_hash=digest(trial), delivery_id=command_id)
@@ -147,7 +150,10 @@ def admit(s, command, previous_seq):
     frame = dict(f, actions=["OPEN"], evidence=dict(anchors=proof["references"]))
     try:
         resolved = validate(p, frame, s, dict(venues=dict(hl=hl)))
-        check(conditions(p, resolved) == proof["conditions"], "INVALID_MANDATE")
+        # Existing sealed paths retain their original hard gap policy.
+        legacy = ("pause_before_first_close" not in proof["conditions"]["entry"]
+                  and not p.get("trigger", {}).get("on_close"))
+        check(conditions(p, resolved, legacy_close=legacy) == proof["conditions"], "INVALID_MANDATE")
     except (TypeError, KeyError, AttributeError, ArithmeticError):
         raise ValueError("INVALID_MANDATE") from None
     result = quote(s, p, funding_rate=f["funding_rate"])

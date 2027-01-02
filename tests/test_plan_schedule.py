@@ -1,5 +1,6 @@
 """Isolated plan-mode actor. Real paper reducer, receipt journal and controlled model."""
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -100,17 +101,97 @@ class OnlineDeadlineTests(_PlanSession):
 
 
 class PlanSessionTests(_PlanSession):
-    def test_hourly_wait_and_restart_do_not_replan(self):
+    def test_tiny_funding_rate_stays_fixed_point_through_delivery(self):
+        original = self.actor.market.snapshot
+
+        def snapshot(now):
+            data = original(now)
+            hl = data["venues"]["hl"]
+            hl["health"]["funding"] = {"status": "ok"}
+            hl["context"]["funding"] = Decimal("0.000000761")
+            data["snapshot_id"] = digest({k: v for k, v in data.items() if k != "snapshot_id"})
+            return data
+
+        with patch.object(self.actor.market, "snapshot", snapshot):
+            self.answer(10, **breakout())
+        self.assertEqual(self.actor.state.plan.mandate["context"]["funding_rate"], "0.000000761")
+        self.actor.close(T + 25)
+        self.assertTrue(self.db.verify())
+
+    def test_due_scan_overlapping_unfilled_trigger_waits_only_until_expiry(self):
+        self.answer(10, **breakout(trigger=dict(operator="<=", value="49420", ttl_ms=60000)))
+        self.actor.plan_run.clock.scan = T + MINUTE - 500
+        for ms in range(2000, MINUTE, 2000):
+            self.tick(ms)
+        self.tick(MINUTE - 500)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.actor.plan_run.clock.scan, T + MINUTE - 500)
+        self.assertEqual(self.actor.plan_run.clock.next_due_ms, T + MINUTE + 10)
+        self.tick(MINUTE + 12)
+        self.tick(MINUTE + 20)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("TRIGGER_EXPIRED", self.calls[-1]["messages"][-1]["content"])
+        self.actor.close(T + MINUTE + 25)
+        self.assertTrue(self.db.verify())
+
+    def test_bad_trigger_explains_the_invalid_step_without_arming(self):
+        self.answer(10, **breakout(trigger=dict(operator="<=", value=49420, then=[49410], ttl_ms=60000)))
+        log = self.actor.log
+        self.assertEqual(log["result"]["reason"], "INVALID_ENTRY_TRIGGER")
+        self.assertIn("严格反向", log["result"]["notes"]["why"])
+        self.assertFalse(self.actor.state.plan)
+        self.assertEqual(len(self.calls), 1)
+        self.actor.close(T + 25)
+
+    def test_next_scheduled_plan_sees_expired_authorization_and_actual_steps(self):
+        self.answer(10, **breakout(trigger=dict(operator="<=", value=49420, then=[49490], ttl_ms=60000)))
+        self.tick(100, 49415)
+        self.tick(61000)
+        self.assertFalse(self.actor.state.plan)
+        self.assertEqual(len(self.calls), 1)
+        self.tick(HOUR)
+        self.assertEqual(len(self.calls), 2)
+        facts = self.calls[-1]["messages"][-1]["content"]
+        self.assertIn("原授权≤$49420→≥$49490，已达1/2", facts)
+        self.assertIn("未成交，授权已结束", facts)
+        self.actor.close(T + HOUR + 5)
+        self.assertTrue(self.db.verify())
+
+    def test_short_better_fill_fits_cap_without_a_second_decision(self):
+        self.answer(10, **pullback(
+            direction="SHORT", anchor="1h.high", invalidation=dict(ref="1h.high", confirm="MARK"),
+            qty="0.10101", limit_px="49500", stop_mark_px="50300", adds=[], no_add_reason="不摊平",
+            targets=[dict(execution="GTC", limit_px="48600", share_bps=10000)],
+            trigger=dict(operator=">=", value="49530", ttl_ms=600000)))
+        state = self.actor.state
+        self.assertTrue(state.plan)
+        self.assertEqual(state.plan.mandate["proposal"]["qty"], "0.09940")
+        report = next(log["planning"] for _, log in self.db.decision_log() if "planning" in log)
+        self.assertEqual(report["sizing"]["reason"], "SHORT_PRICE_RESERVE")
+        self.tick(100, 49540)
+        self.tick(170, 49541)
+        self.actor.pulse(T + 201)
+        state = self.actor.state
+        self.assertEqual(state.account.qty, Decimal("-0.09940"))
+        self.assertLessEqual(state.plan.opening_notional, 5000)
+        self.assertEqual(state.plan.stop, 50300)
+        self.assertEqual(len(self.calls), 1)
+        self.actor.pulse(T + 1500)
+        self.assertEqual([c["attribution"]["purpose"] for c in self.calls], ["PLAN", "HOLD"])
+        self.actor.close(T + 1501)
+        self.assertTrue(self.db.verify())
+
+    def test_half_hour_wait_and_restart_do_not_replan(self):
         self.answer(10, action="WAIT", intent="NO_SETUP", why="无新增依据")
         self.actor.close(T + 20)
         self.start(100)
         self.tick(200)
-        self.tick(HOUR - 1)
+        self.tick(HOUR // 2 - 1)
         self.assertEqual(len(self.calls), 0)
-        self.tick(HOUR)
+        self.tick(HOUR // 2)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.calls[0]["attribution"]["purpose"], "PLAN")
-        self.actor.close(T + HOUR + 2)
+        self.actor.close(T + HOUR // 2 + 2)
         self.assertTrue(self.db.verify())
 
     def test_supplement_and_entry_are_each_one_call(self):

@@ -211,36 +211,41 @@ def validate_management(p, *, range_validator=None, position_targets=False):
             check(field == "stop_mark_px" or "add" in p, "ADD_REQUIRED")
 
 
-def validate_entry_trigger(trigger, *, mandate=False):
+def validate_entry_trigger(trigger, *, mandate=False, diagnostics=False):
     """An explicit order mandate. A watch or a free text note is never one."""
+    def invalid(key):
+        return "INVALID_ENTRY_TRIGGER" + (":" + key if diagnostics else "")
+
     zone = isinstance(trigger, dict) and "zone" in trigger
     if zone:
         keys(trigger, "zone ttl_ms", "min_flow_pct")
     else:
-        keys(trigger, "operator value ttl_ms", "then min_flow_pct" + (" close_tf" if mandate else ""))
-        if "close_tf" in trigger:
-            check(trigger["close_tf"] in ("5m", "15m", "1h") and "then" in trigger,
+        keys(trigger, "operator value ttl_ms", "then min_flow_pct" + (" close_tf on_close" if mandate else ""))
+        if "close_tf" in trigger or "on_close" in trigger:
+            check(trigger.get("close_tf") in ("5m", "15m", "1h") and (
+                  ("then" in trigger and "on_close" not in trigger) or
+                  ("then" not in trigger and trigger.get("on_close") is True)),
                   "INVALID_ENTRY_TRIGGER:close_tf")
     if "min_flow_pct" in trigger:
         pct = trigger["min_flow_pct"]
-        check(type(pct) is int and 1 <= pct <= 100, "INVALID_ENTRY_TRIGGER")
+        check(type(pct) is int and 1 <= pct <= 100, invalid("min_flow_pct"))
     check(60_000 <= integer(trigger["ttl_ms"]) <= 3_600_000, "INVALID_TRIGGER_WINDOW")
     if zone:
         bounds = trigger["zone"]
         check(type(bounds) is list and len(bounds) == 2 and all(type(x) is str for x in bounds)
-              and positive(bounds[0]) < positive(bounds[1]), "INVALID_ENTRY_TRIGGER")
+              and positive(bounds[0]) < positive(bounds[1]), invalid("zone"))
         return
-    check(trigger["operator"] in (">=", "<="), "INVALID_ENTRY_TRIGGER")
-    check(type(trigger["value"]) is str, "INVALID_ENTRY_TRIGGER")
+    check(trigger["operator"] in (">=", "<="), invalid("operator"))
+    check(type(trigger["value"]) is str, invalid("value"))
     previous = positive(trigger["value"])
     if "then" in trigger:
         steps = trigger["then"]
-        check(type(steps) is list and 1 <= len(steps) <= 2, "INVALID_ENTRY_TRIGGER")
+        check(type(steps) is list and 1 <= len(steps) <= 2, invalid("then"))
         down = trigger["operator"] == ">="
         for raw in steps:
-            check(type(raw) is str, "INVALID_ENTRY_TRIGGER")
+            check(type(raw) is str, invalid("then"))
             level = positive(raw)
-            check(level < previous if down else level > previous, "INVALID_ENTRY_TRIGGER")
+            check(level < previous if down else level > previous, invalid("then"))
             previous, down = level, not down
 
 
@@ -461,7 +466,12 @@ class Event:
             positive(p["oracle_px"])
             decimal(p["rate"])
         elif kind == "Gap":
-            keys(p, "stream active", "conflict")
+            keys(p, "stream active", "conflict transport")
+            if "transport" in p:
+                check(p["active"] and "conflict" not in p and (
+                    p["transport"] in ("CONNECTIONCLOSEDOK", "CONNECTIONCLOSEDERROR") or
+                    (p["stream"] == "Trade" and p["transport"] == "PRECONNECT_TRADES")
+                ), "INVALID_STREAM")
             check(
                 (
                     p["stream"] in ("Mark", "Book", "Trade")

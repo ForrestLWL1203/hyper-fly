@@ -7,7 +7,7 @@ import re
 _ACTIONS = frozenset("WAIT OPEN ADD REDUCE CLOSE CANCEL PROTECT MANAGE".split())
 _NAMES = frozenset("""
     id action why review next_min watch style_use review_vote plan_state ttl_ms
-    direction plan invalid_if basis_tf horizon_min trigger operator value then zone close_tf min_flow_pct setup change cancel_other metric check venue
+    direction plan invalid_if basis_tf horizon_min trigger operator value then zone close_tf on_close min_flow_pct setup change cancel_other metric check venue
     legs qty limit_px execution rest_ttl_ms on_expiry until_ms replaces_order_id
     allow_adverse_add max_added_qty take_profit take_profits stop_mark_px risk_usd min_profit_usd
     lo hi count mode targets order_id review_after_cancel cancel replace add reduce trim

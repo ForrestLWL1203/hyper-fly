@@ -52,7 +52,7 @@ def filters(route, raw, controlled):
     kinds = (
         ("all", "active", "closed")
         if route == "positions"
-        else ("all", "trades", "WAIT", "REVIEW", "issues", "PLAN", "HOLD", "CLOSE", "SKIP")
+        else ("all", "trades", "WAIT", "REVIEW", "issues", "PLAN", "HOLD", "CLOSE", "PROGRAM", "SKIP")
     )
     if fields.get("kind", "all") not in kinds:
         raise ValueError

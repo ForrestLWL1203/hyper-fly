@@ -4,8 +4,32 @@ import {simulateManual} from "./fixtureActions.mjs";
 import {createDemo} from "../scripts/fixtures.mjs";
 import {demoPosition} from "../scripts/fixtures.mjs";
 import {fillProgress, orderRows, orderStatus, positionStatus} from "../src/positionData.js";
+import {decisionOutcome} from "../src/data.js";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
+
+test("program receipts report the execution outcome independently of the original authorization", () => {
+  const event = {stage:"PROGRAM",action:"CANCEL",orderState:"EXPIRED"};
+  assert.deepEqual(decisionOutcome(true,event),{label:"未成交",color:"muted"});
+  assert.equal(decisionOutcome(true,{...event,orderState:"PARTIAL"}).label,"余量已撤");
+});
+
+test("conditional authority and execution remain separate, ended orders never offer cancellation", () => {
+  const receipt = {action:"OPEN", stage:"PLAN", conditional:true};
+  assert.equal(decisionOutcome(true,receipt).label, "已授权");
+  for (const [orderState,label] of Object.entries({EXPIRED:"已过期",REVOKED:"已撤销",UNFILLED:"未成交"})) {
+    const item = {...receipt,orderState};
+    assert.equal(decisionOutcome(true,item).label,label);
+    assert.equal(decisionOutcome(false,item).label,"失败");
+    assert.equal(positionStatus({status:"cancelled",orderState}),label);
+    const [{order,fill}] = orderRows({orders:[],fills:[],ended:[{orderState,condition:"test",cancelable:true}]});
+    assert.equal(fill,undefined);
+    assert.equal(order.cancelable,false);
+    assert.equal(orderStatus(order,fill),label);
+  }
+  assert.equal(decisionOutcome(true,{...receipt,orderState:"ARMED"}).label,"待触发");
+  assert.equal(decisionOutcome(true,{...receipt,orderState:"FILLED"}).label,"已成交");
+});
 
 test("conditional entries distinguish waiting for a price from waiting for a fill", () => {
   assert.equal(positionStatus({status:"pending", awaiting:true}), "待触发");

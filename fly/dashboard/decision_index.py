@@ -1,4 +1,4 @@
-"""One dashboard account, one compact in-memory index of completed decisions.
+"""One dashboard account, one compact index of decisions and program receipts.
 
 The immutable paper log is the source of truth. A cold start verifies it once,
 including archived frames. No prompt, model envelope or trading object survives
@@ -17,6 +17,7 @@ import sqlite3
 from threading import RLock
 
 from fly.decision import history_scope
+from fly.decision.ledger import trigger_path
 from fly.decision.proposal import BASIS_TFS
 from fly.model import check
 from fly.models import token_totals
@@ -27,6 +28,7 @@ from fly.review.retention import _read as review_totals
 from fly.runtime.accounting import billing_fields
 from fly.runtime.log_archive import expand_record
 from fly.store import _digest, _json, _unpack
+from .inventory import entry_end, entry_status
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
     _config_leverage, _empty_reply, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
@@ -51,7 +53,9 @@ _RESULTS = {
 _REVIEW_ID = re.compile(r"review-[0-9a-f]{64}")
 _DECISION_ID = re.compile(r"d-[0-9a-f]{64}")
 _PROPOSAL_ID = re.compile(r"proposal-[0-9a-f]{24}")
-_PLAN_GROUPS = ("PLAN", "HOLD", "CLOSE", "SKIP")
+_PLAN_GROUPS = ("PLAN", "HOLD", "CLOSE", "PROGRAM", "SKIP")
+_ORDER_ENDS = ("SELECT batch,ordinal,payload FROM events INDEXED BY order_end_receipts "
+               "WHERE kind='ORDER_END' AND batch>? ORDER BY batch,ordinal")
 _METHODS = {"PULLBACK": "趋势回撤", "BREAKOUT": "突破延续", "RANGE": "区间交易"}
 _PASSIVE = ("WAIT", "SKIP", "PREVIEW", "REVISE", "ACK", "ERROR")
 _PLAN_FIELDS = {
@@ -113,6 +117,8 @@ class _Row:
     stage: str | None = None
     approach: tuple | None = None
     conditional: bool = False
+    original: str | None = None
+    order_state: str | None = None
 
     @property
     def tokens(self):
@@ -132,6 +138,9 @@ class _Row:
 
     def groups(self):
         yield "all"
+        if self.stage == "PROGRAM":
+            yield self.stage
+            return
         if self.stage in ("PLAN", "HOLD", "CLOSE"):
             yield self.stage
         if self.action == "SKIP":
@@ -166,6 +175,8 @@ class _Row:
                 result.update(basis=self.approach[1], horizonMin=self.approach[2])
         if self.conditional:
             result["conditional"] = True
+        if self.order_state:
+            result["orderState"] = self.order_state
         if detail:
             result.update(
                 reason=self.reason,
@@ -248,6 +259,9 @@ class DecisionIndex:
         # Keep their time keys separate to avoid inserting every old review
         # into the middle of the full call history during cold start.
         self._calls, self._review_times = [], []
+        self._program_times = []
+        self._orders_through = 0
+        self._order_index = False
         self._keys = None
         self._months = defaultdict(int)
         self._totals = self._totals_stamp = None
@@ -268,13 +282,16 @@ class DecisionIndex:
             self._months[_month(row.at)[0]] += sign * row.tokens
 
     def _timeline(self, row):
+        if row.stage == "PROGRAM":
+            return self._program_times
         return self._review_times if row.action == "REVIEW" else self._calls
 
     def _recent(self):
         if self._keys is None:
             # Either source may own the entire window. A late review or a
             # corrected timestamp can displace or restore its oldest member.
-            latest = sorted(self._calls[-_RECENT_LIMIT:] + self._review_times[-_RECENT_LIMIT:])
+            latest = sorted(self._calls[-_RECENT_LIMIT:] + self._review_times[-_RECENT_LIMIT:]
+                            + self._program_times[-_RECENT_LIMIT:])
             keys = {name: [] for name in ("all", "trades", "WAIT", "REVIEW", "issues", *_PLAN_GROUPS)}
             for key in latest[-_RECENT_LIMIT:]:
                 for name in self._rows[key[1]].groups():
@@ -320,7 +337,7 @@ class DecisionIndex:
         self._account(row, 1)
         self.version += 1
 
-    def page(self, kind="all", page=1, since=0, until=None):
+    def page(self, kind="all", page=1, since=0, until=None, *, orders=None):
         with self._lock:
             recent = self._recent()
             check(kind in recent and type(page) is int and page >= 1, "INVALID_PAGE")
@@ -337,6 +354,10 @@ class DecisionIndex:
             stop -= (page - 1) * _PAGE
             items = recent[kind][max(start, stop - _PAGE) : stop]
             rows = [self._rows[cid].render() for _, cid in reversed(items)]
+            if orders:
+                for row in rows:
+                    if row.get("conditional") and (o := orders.get(row["id"])) and o.trigger:
+                        row["orderState"] = entry_status(o)
             result = dict(rows=rows, counts=counts, page=page, total=total)
             if page == 1 and total > _PAGE and until is None:
                 result["until"] = recent["all"][-1][0] + 1
@@ -353,15 +374,18 @@ class DecisionIndex:
             row = self._rows.get(self._links.get(cid, cid))
             if isinstance(row, _Row):
                 item = row.render(detail=True)
+                if row.original:
+                    item["originalId"] = self.link(row.original)
                 if orders and row.action == "OPEN" and row.success:
                     # A conditional entry is a single IOC keyed by its command ID.
-                    # Zero-fill cancellations have no position page to link to.
                     o = orders.get(row.id)
-                    if o and o.trigger and not o.active:
+                    if o and o.trigger:
+                        item["orderState"] = entry_status(o)
+                        item["result"] += f"已达 {o.trigger_step}/{1 + len(o.trigger.get('then', ()))} 步。"
                         if o.filled:
                             item["result"] += "已全部成交。" if o.filled == o.qty else "部分成交，余量已撤。"
-                        else:
-                            item["result"] += _REASON.get(o.reason, "委托已结束") + "，未成交。"
+                        elif not o.active:
+                            item["result"] += entry_end(o) + "，未成交。"
                 return item
 
     def usage(self, now):
@@ -370,16 +394,18 @@ class DecisionIndex:
             tokens = months.get(_month(now)[0], 0)
             reviews = len(self._review_times) + self._empty_reviews
             return dict(
-                count=len(self._rows) - reviews,
+                count=len(self._rows) - reviews - len(self._program_times),
                 reviews=reviews,
                 **_month_usage(tokens, self._started or now, now),
             )
 
-    def refresh(self, db, cp, out):
+    def refresh(self, db, cp, out, *, orders=None):
         """A broken batch must never leave a partially usable index."""
         with self._lock:
             try:
                 self._sync(db, cp, Path(out))
+                if self._plan_mode and orders is not None:
+                    self._order_ends(db, orders)
             except Exception:
                 self._reset()
                 self.version += 1
@@ -456,6 +482,57 @@ class DecisionIndex:
         self._receipts(out, cp)
         if budget_id:
             self._monthly(out, cp)
+
+    def _order_ends(self, db, orders):
+        """One terminal receipt per automatic entry cancellation, never a billable call."""
+        if not self._order_index:
+            # Dashboard may upgrade before the writer installs the partial index.
+            # Never fall back to a scan of the entire market event journal.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                              "AND name='order_end_receipts'").fetchone():
+                return
+            self._order_index = True
+        through = db.execute("SELECT MAX(id) FROM batches").fetchone()[0]
+        start = max(self._orders_through, self._first_batch - 1)
+        for batch, ordinal, body in db.execute(_ORDER_ENDS, (start,)):
+            event = _unpack(body)
+            if not event["canceled"] or event["reason"] in ("MANUAL_CANCEL", "USER", "MANUAL", "REPLAN"):
+                continue
+            o = orders.get(event["order_id"])
+            if not o or o.active or o.action != "OPEN":
+                continue
+            parent = self._rows.get(o.command_id)
+            if not isinstance(parent, _Row) or parent.action != "OPEN" or not parent.success:
+                continue
+            reason = entry_end(o)
+            if o.reason == "PLAN_UNKNOWN":
+                # Seek only the same atomic batch to distinguish a lost feed
+                # from an unknown close. Do not infer a gap from the status.
+                for kind, raw in db.execute("SELECT kind,payload FROM events WHERE batch=? "
+                                            "AND kind IN ('GAP','MANDATE_BOUNDARY')", (batch,)):
+                    fact = _unpack(raw)
+                    if kind == "GAP":
+                        stream = {"Trade": "逐笔成交", "Book": "盘口", "Mark": "标记价"}.get(fact["stream"], "行情")
+                        reason = f"HL {stream}中断，已撤销授权"
+                        break
+                    if fact["reason"] == "RECONNECT_TIMEOUT":
+                        reason = "重连未在期限或收盘前补齐行情，撤销授权"
+                    elif fact["reason"] == "CLOSE_UNAVAILABLE":
+                        reason = "无法核实失效条件所需的收盘价"
+            elif o.reason == "PLAN_INVALID":
+                reason = "已触及计划失效条件"
+            progress = ""
+            if o.trigger:
+                progress = f" · 已达 {o.trigger_step}/{1+len(o.trigger.get('then', ()))} 步"
+            detail = (f"原条件 {trigger_path(o.trigger)}。" if o.trigger else "")
+            detail += (f"限价 ${o.limit_px:f}，成交 {o.filled:f} / {o.qty:f} BTC，"
+                       f"撤销 {event['canceled']:f} BTC。")
+            receipt_id = "program-" + _digest(f"{parent.id}/{batch}/{ordinal}")
+            self._put(_Row(receipt_id, event["time_ms"], "开仓委托结束",
+                           "CANCEL", True, reason + progress, detail, parent.position, parent.side,
+                           parent.leverage, stage="PROGRAM", approach=parent.approach,
+                           original=parent.id, order_state=entry_status(o)))
+        self._orders_through = through
 
     def _monthly(self, out, cp):
         try:

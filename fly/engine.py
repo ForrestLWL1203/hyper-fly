@@ -23,7 +23,8 @@ from .risk import assess, closes_at_loss, exposure_band
 from .state import State
 
 PRIORITY = {"CANCEL": 0, "STALE": 1, "EXPIRY": 2, "GUARD": 3, "ARRIVE": 4, "REPLAN": 5,
-            "MANDATE_ADD": 6, "MANDATE_BAR": 2, "MANDATE_EXIT": 2, "MANDATE_HORIZON": 6}
+            "MANDATE_ADD": 6, "MANDATE_BAR": 2, "MANDATE_EXIT": 2, "MANDATE_HORIZON": 6,
+            "MANDATE_GAP": 1}
 MARK_GAP_MIN_BOOKS = 3
 MARK_GAP_CONFIRM_MS = 2000
 
@@ -225,7 +226,7 @@ class Reducer:
                 if p.get("conflict"):
                     self.conflict(f"market/{p['stream']}/{event.seq}")
                 if p["stream"] != "FundingSettled":
-                    self.gap(p["stream"])
+                    self.gap(p["stream"], transport=p.get("transport"))
             elif p["stream"] == "Trade":
                 s.gaps.discard("Trade")
             return
@@ -264,7 +265,7 @@ class Reducer:
         s.gaps.discard(kind)
         self.schedule("STALE", kind, at + s.config.stale_ms + 1)
 
-    def gap(self, stream):
+    def gap(self, stream, *, transport=None):
         s = self.s
         if s.plan and s.plan.position_policy >= 8:
             if stream == "Mark" and stream not in s.gaps and s.account.qty and not s.plan.exit_reason:
@@ -284,6 +285,9 @@ class Reducer:
             for slots in s.queues.values():
                 for slot in slots:
                     slot["uncertain"] = True
+        if transport and conditional.pause_close(self, transport):
+            self.record("GAP", stream=stream)
+            return
         if s.plan and s.plan.mandate:
             self.freeze_plan(dict(plan_state="unknown", command_id=s.plan.mandate["proposal"]["id"]))
         self.invalidate_authorizations(preserve_targets=True)

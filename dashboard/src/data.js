@@ -8,11 +8,17 @@ export const price = v => v == null ? "—" : "$" + number(v, 2, 0);
 export const quantity = v => number(v, 5, 0);
 export const percent = v => v == null ? "—" : number(v, 2) + "%";
 export const seconds = ms => ms == null ? "—" : number(ms / 1000, 2) + " s";
-export const stages = {PLAN:"交易规划", HOLD:"持仓管理", CLOSE:"平仓反馈", REVIEW:"策略复盘"};
+export const stages = {PLAN:"交易规划", HOLD:"持仓管理", CLOSE:"平仓反馈", REVIEW:"策略复盘", PROGRAM:"程序判定"};
+export const entryLabels = {ARMED:"待触发", SUBMITTING:"提交中", FILLED:"已成交", PARTIAL:"部分成交",
+  EXPIRED:"已过期", REVOKED:"已撤销", UNFILLED:"未成交"};
 export function decisionOutcome(success, row) {
   if (success === null) return {label:"未执行", color:"muted"};
   if (!success) return {label:"失败", color:"negative"};
+  if (row?.stage === "PROGRAM") return {label:row.orderState === "PARTIAL" ? "余量已撤" : "未成交",color:"muted"};
   if (!row?.stage) return {label:"成功", color:"positive"};
+  if (row.action === "OPEN" && row.conditional && entryLabels[row.orderState]) {
+    return {label:entryLabels[row.orderState], color:["FILLED","PARTIAL"].includes(row.orderState) ? "positive" : "muted"};
+  }
   if (["PREVIEW","REVISE"].includes(row.action)) return {label:"未授权", color:"muted"};
   const label = row.action === "OPEN" ? "已授权" :
     ["REDUCE","CLOSE","ADD","CANCEL","MANAGE"].includes(row.action) ? "已受理" : "已完成";

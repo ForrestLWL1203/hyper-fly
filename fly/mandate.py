@@ -4,7 +4,7 @@ from .model import check, integer
 from .precision import decimal
 
 
-TIMERS = ("MANDATE_BAR", "MANDATE_HORIZON", "MANDATE_EXIT", "MANDATE_ADD")
+TIMERS = ("MANDATE_BAR", "MANDATE_HORIZON", "MANDATE_EXIT", "MANDATE_ADD", "MANDATE_GAP")
 
 
 def _boundary(r, reason, *, invalid=True, **facts):
@@ -101,7 +101,9 @@ def guard(r):
 def timer(r, kind, owner):
     s, plan = r.s, r.s.plan
     check(plan and plan.mandate and plan.plan_id == owner, "ORPHAN_MANDATE_TIMER")
-    if kind == "MANDATE_BAR":
+    if kind == "MANDATE_GAP":
+        _boundary(r, "RECONNECT_TIMEOUT", invalid=False)
+    elif kind == "MANDATE_BAR":
         _bar(r)
     elif kind in ("MANDATE_HORIZON", "MANDATE_EXIT") and s.account.qty and not plan.exit_reason:
         m = plan.mandate

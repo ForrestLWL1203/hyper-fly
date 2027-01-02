@@ -19,6 +19,16 @@ from .preferences import WAVE_MODES
 from .wave_input import WaveInput
 
 
+_TRIGGER_ERRORS = {
+    "trigger.then": "回测路径须有一至两步，每步相对上一价位严格反向",
+    "trigger.zone": "触发区间须按低价、高价排列且不能相等",
+    "trigger.value": "首个触发价须为正数",
+    "trigger.operator": "首步触发方向须为大于等于或小于等于",
+    "trigger.min_flow_pct": "同向主动成交比例须为1至100的整数",
+    "trigger.close_tf": "收盘确认须选5m、15m或1h，指定直接执行或后续回测路径，二选一",
+}
+
+
 @dataclass(frozen=True)
 class Cut:
     frame: dict
@@ -183,10 +193,20 @@ class PlanRun:
             d.notes["planning_status"] = status
             if status == "REJECTED":
                 d.reason = result["issue"]["reason"]
+                path = result["issue"]["path"]
+                if d.reason == "INVALID_ENTRY_TRIGGER" and path in _TRIGGER_ERRORS:
+                    d.notes["why"] = _TRIGGER_ERRORS[path]
+                elif d.reason == "ENTRY_CLOSE_CONFLICT":
+                    d.notes["why"] = "入场所需的收盘价同时会让交易计划失效"
+                elif d.reason == "PRICE_PRECISION" and path.startswith("trigger."):
+                    d.notes["why"] = f"条件价精度不符合合约要求（{path}）"
                 return
             p = result["proposal"]
             if status != "SUPPLEMENT":
                 d.notes["why"] = decision_reason(p, result["intent"])
+                if sizing := result.get("sizing"):
+                    prefix = f"首仓缩量 {sizing['requested_qty']}→{sizing['qty']} BTC｜"
+                    d.notes["why"] = (prefix + d.notes["why"])[:240]
                 for key in ("review_window", "review_vote"):
                     if key in result:
                         d.notes[key] = result[key]
@@ -201,8 +221,6 @@ class PlanRun:
                 check(not d.market_gap and not actor._recheck.causes, "STALE_EXECUTION")
                 d.notes["why"] = "仅试算或补充字段，未授权交易"
                 self.supplement = result
-            elif "await_close" in p:
-                self.clock.wait_for(p["await_close"], self.cut.frame["now"], now, actor.log)
             d.command.update(action="WAIT", valid_until_ms=d.deadline)
             d.outcome = "SUBMITTED"
         except (ValueError, DecimalException) as exc:
@@ -210,6 +228,12 @@ class PlanRun:
 
     def finish(self, actor, d):
         request = self.question
+        if request and request["purpose"] != "HOLD" and not (
+                d.outcome == "ACCEPTED" and self.supplement):
+            final = actor.log.get("planning", {}) if d.outcome == "ACCEPTED" and self.cut else {}
+            self.clock.settled(self.cut.market if final else None, final.get("intent"), actor.state.now, actor.log)
+            if tf := final.get("proposal", {}).get("await_close"):
+                self.clock.wait_for(tf, self.cut.frame["now"], actor.state.now, actor.log)
         if d.outcome == "ACCEPTED" and not self.supplement:
             self.clock.carry = None
         if request and request["management"] == "HORIZON":

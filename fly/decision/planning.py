@@ -13,7 +13,7 @@ from fly.wake.scheduler import idle_account
 from .context import Texts, freeze
 from .field_issue import FieldError
 from .ledger import _first_size
-from .plan_cost import entry_capacity, quote
+from .plan_cost import entry_capacity, fit_first, quote
 from .plan_evidence import compact, evidence
 from .plan_prompt import messages
 from .plan_wait import lines as wait_lines
@@ -217,6 +217,24 @@ def _narrowed(previous, final, issue):
         check(canonical(new) == canonical(old), "MANDATE_CHANGED")
 
 
+def _normalize_trigger(p):
+    """Only translate exact JSON integers in explicit plan price slots.
+
+    Never infer missing levels, change their order or round to a price tick.
+    The engine and its sealed commands continue to use decimal strings.
+    """
+    if not isinstance(p, dict) or p.get("action") not in ("OPEN", "PREVIEW"):
+        return
+    trigger = p.get("trigger")
+    if not isinstance(trigger, dict):
+        return
+    if type(trigger.get("value")) is int:
+        trigger["value"] = str(trigger["value"])
+    for name in ("zone", "then"):
+        if isinstance(trigger.get(name), list):
+            trigger[name] = [str(px) if type(px) is int else px for px in trigger[name]]
+
+
 def _quote_issue(trial):
     index = trial.get("failed_leg")
     if index is not None:
@@ -233,6 +251,8 @@ def _quote_issue(trial):
 def _feedback(result):
     """The full cost table stays in the audit. Send at most three distinct prefixes."""
     data = dict(previous=result["proposal"])
+    if "sizing" in result:
+        data["sizing"] = result["sizing"]
     if "issue" in result:
         data["issue"] = result["issue"]
     if "quote" in result:
@@ -305,6 +325,7 @@ class Planning:
                 result["review_window"] = frame["review_gate"]
                 if vote in ("SKIP", "REVIEW"):
                     result["review_vote"] = vote
+            _normalize_trigger(proposed)
             resolved = validate(proposed, frame, state, current.market)
             if proposed["action"] == "WAIT":
                 if previous:
@@ -322,6 +343,9 @@ class Planning:
                     _narrowed(previous["proposal"], proposed, previous.get("issue", {}))
                 check(now + state.config.order_latency_ms < frame["now"] + proposed["ttl_ms"],
                       "PROPOSAL_EXPIRED")
+                proposed, sizing = fit_first(state, proposed)
+                if sizing:
+                    result["sizing"] = sizing
                 trial = quote(state, proposed, funding_rate=frame["funding_rate"])
                 result.update(proposal=proposed, references=resolved,
                               conditions=conditions(proposed, resolved), quote=trial)

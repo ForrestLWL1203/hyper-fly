@@ -571,7 +571,8 @@ class LiveSession(Session):
         due = super()._timer()
         if self.plan_run:
             clock = self.plan_run.clock
-            return min((t for t in (due, clock.next_due_ms, clock.freeze_at) if t is not None), default=None)
+            return min((t for t in (due, clock.next_due_ms, clock.cadence.probe, clock.freeze_at)
+                        if t is not None), default=None)
         return due
 
     def _ready(self, now):
@@ -743,7 +744,7 @@ class LiveSession(Session):
             or self.scheduler.idle_watch_changed(self.market, now, self.feed.stale_ms)
             or priority(group.hits, state=self.state) != "context"
             or now == self.scheduler.next_due_ms
-            or (self.plan_run and now == self.plan_run.clock.next_due_ms)
+            or (self.plan_run and now in (self.plan_run.clock.next_due_ms, self.plan_run.clock.cadence.probe))
             or due
             or self._change
             or (self.stopping and self.pending)

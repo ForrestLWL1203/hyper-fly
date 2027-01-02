@@ -228,6 +228,7 @@ def _watch_note(rows, *, hit):
 _PLAN_EVENTS = {
     "STARTUP": "启动后首次规划", "SCHEDULED": "空仓定时规划",
     "PLAN_EVIDENCE": "指定周期已收盘", "PLAN_SUPPLEMENT": "补充同一份计划",
+    "PLAN_STRUCTURE": "15 分钟放量收盘突破原小时区间", "PLAN_REASSESS": "原开仓条件失效后重新规划",
     "PLAN_ENTRY": "首笔成交", "PLAN_HOURLY": "预设管理条件满足",
     "PLAN_BOUNDARY": "触及计划失效边界", "PLAN_HORIZON": "到达持仓期限",
     "CALENDAR_APPROACHING": "重要日历事件临近", "CALENDAR_RELEASE": "经济数据公布",

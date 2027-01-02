@@ -250,11 +250,50 @@ def _fresh_state(state, proposal):
     return State(cfg, Account(state.account.cash), state.now, mark=state.mark, mark_ms=state.mark_ms, plan=plan)
 
 
+def _first_ceiling(state, direction, limit, stop):
+    # A better sell fill can increase the notional. assess() excludes
+    # every price at or beyond the stop, including at a delayed trigger.
+    bound = limit if direction == "LONG" else max(limit, stop)
+    cap = state.account.cash * state.config.first_multiple
+    step = lot(state.config.sz_decimals)
+    return cap, bound, (cap // (bound * step)) * step
+
+
+def fit_first(state, proposal):
+    """Fit a validated draft once, before quoting or sealing any mandate."""
+    cfg = state.config
+    if not cfg.strategy:
+        return proposal, None
+    with localcontext(CONTEXT):
+        requested = positive(proposal["qty"])
+        limit = positive(proposal["limit_px"])
+        cap, bound, qty = _first_ceiling(state, proposal["direction"], limit, positive(proposal["stop_mark_px"]))
+        if requested <= qty:
+            return proposal, None
+        step = lot(cfg.sz_decimals)
+        if qty * limit < cfg.min_notional:
+            raise FieldError("MIN_NOTIONAL", "range", "qty")
+        adds = []
+        for i, leg in enumerate(proposal["adds"]):
+            size = (positive(leg["qty"]) * qty // (requested * step)) * step
+            if size * positive(leg["limit_px"]) < cfg.min_notional:
+                raise FieldError("MIN_NOTIONAL", "range", f"adds.{i}.qty")
+            adds.append(leg | dict(qty=format(size, "f")))
+        effective = proposal | dict(qty=format(qty, "f"), adds=adds)
+        sizing = dict(reason="FIRST_LIMIT" if requested * limit > cap else "SHORT_PRICE_RESERVE",
+                      requested_qty=proposal["qty"], qty=effective["qty"], price_bound=bound,
+                      notional_cap_usd=cap, requested_add_qty=[leg["qty"] for leg in proposal["adds"]])
+        return effective, _wire(sizing)
+
+
 def entry_capacity(state, *, direction, price, size, stop, leverage):
     """Cap an indicative single IOC at the visible best price with no assumed profit."""
     with localcontext(CONTEXT):
         try:
             s = _fresh_state(state, dict(direction=direction, leverage=leverage, stop_mark_px=stop))
+            if s.config.strategy:
+                _, _, ceiling = _first_ceiling(state, direction, positive(price), positive(stop))
+                size = min(size, ceiling)
             order, = _orders(s, [dict(limit_px=price, qty=size, execution="IOC")], None)
             if assess(s.account, s.config, s.plan, s.mark, [order]).approved:
                 return order.qty

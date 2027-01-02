@@ -103,7 +103,7 @@ export function App({auth}){
     !canRequest(data?.control,"close") || page?.inventory!==data?.versions.inventory);
   const ask=(position,order)=>{if(!locked)setManual({position,order,key:confirmationKey(data)})};
   const planning=page?.counts.PLAN!=null;
-  const tabs=current?posTabs:planning||!page?decTabs:legacyTabs;
+  const tabs=current?posTabs:planning||!page?decTabs.filter(([k])=>k!=="PROGRAM"||page?.counts.PROGRAM!=null):legacyTabs;
   const reset=useCallback((next=initial,expand=null)=>{
     setFilters(next);setExpansion(expand);setManual(null);setDialog(null);
     setAnchor(null);body.current?.scrollTo(0,0);
@@ -194,7 +194,7 @@ export function App({auth}){
       </div>
       <Pager count={page?.counts[filters.kind]||0} page={page?.page||1} size={size} go={jump}/>
     </main>
-    {dialog&&<DecisionDialog id={dialog} close={()=>setDialog(null)} goTo={current?null:goTo}/>}
+    {dialog&&<DecisionDialog id={dialog} version={version} show={setDialog} close={()=>setDialog(null)} goTo={current?null:goTo}/>}
     {manual&&<ManualDialog intent={manual} account={account} close={()=>setManual(null)} locked={locked}/>}
   </div>
 }

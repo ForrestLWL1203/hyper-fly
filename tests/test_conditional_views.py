@@ -113,7 +113,10 @@ class ConditionalViews(_EntrySession):
     def assert_unfilled(self, reason, now):
         state = self.actor.state
         inv = inventory(state)
-        self.assertFalse(inv.rows)
+        history, = inv.rows.values()
+        self.assertEqual(history["status"], "cancelled")
+        self.assertFalse(history["qty"] or history["pending"] or inv.current)
+        self.assertFalse(inv.stats["holding"] or inv.stats["closed"])
         self.assertFalse(inv.stats["opens"])
         cp = self.db.decision_checkpoint()
         out = Path(self.db.db.execute("PRAGMA database_list").fetchone()[2]).parent
@@ -123,7 +126,7 @@ class ConditionalViews(_EntrySession):
         detail = mapper.decision(index.detail(row["id"], orders=state.orders), inv.rows)
         self.assertTrue(detail["success"])
         self.assertIn(reason + "，未成交", detail["result"])
-        self.assertNotIn("positionId", detail)
+        self.assertEqual(detail["positionId"], history["id"])
         self.assertNotIn("已成交", detail["result"])
         self.assertNotIn(reason, index.detail(row["id"])["result"])
         self.actor.close(now)

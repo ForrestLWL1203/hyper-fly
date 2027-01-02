@@ -122,6 +122,8 @@ def positions(page, usage, seq, inventory):
     rows = []
     for source in page["rows"]:
         row = pick(source, "id symbol side leverage status qty entry price pnl opened closed pending")
+        if "orderState" in source:
+            row["orderState"] = source["orderState"]
         if source["status"] != "closed":
             row.update(pick(source, "accountVersion stop tp notional"))
             if source.get("awaiting") is True:
@@ -167,12 +169,19 @@ def position(detail, index, inventory):
             row["decisionId"] = cid
         fills.append(row)
     result = dict(orders=orders, fills=fills, inventory=inventory)
+    if detail.get("ended"):
+        result["ended"] = []
+        for o in detail["ended"]:
+            row = pick(o, "condition expires action at price qty filled execution orderState reason")
+            if cid := index.link(o.get("decisionId")):
+                row["decisionId"] = cid
+            result["ended"].append(row)
     if fills:
         result.update(pick(detail, "realized fees funding"))
     return result
 
 
-_DECISION = "at trigger stage action symbol side leverage method conditional tokens latency"
+_DECISION = "at trigger stage action symbol side leverage method conditional orderState tokens latency"
 
 
 def _decision_fields(source, fields):
@@ -189,7 +198,7 @@ def decisions(page, index):
         for source in page["rows"]
     ]
     result = dict(
-        rows=rows, page=page["page"], counts=pick(page["counts"], "all trades WAIT REVIEW issues PLAN HOLD CLOSE SKIP")
+        rows=rows, page=page["page"], counts=pick(page["counts"], "all trades WAIT REVIEW issues PLAN HOLD CLOSE PROGRAM SKIP")
     )
     if page.get("until"):
         result["until"] = page["until"]
@@ -200,6 +209,8 @@ def decision(item, positions):
     if not item:
         return None
     result = _decision_fields(item, " reason result model inputTokens outputTokens basis horizonMin")
+    if item.get("stage") == "PROGRAM" and item.get("originalId"):
+        result["originalId"] = item["originalId"]
     if item.get("positionId") in positions:
         result["positionId"] = item["positionId"]
     return result

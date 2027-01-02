@@ -51,6 +51,8 @@ TRIGGERS = {
     "PLAN_MANUAL": "人工操作结果",
     "PLAN_CLOSE": "回合已平仓",
     "PLAN_EVIDENCE": "候选证据已收盘",
+    "PLAN_STRUCTURE": "15m放量收盘越过原小时区间",
+    "PLAN_REASSESS": "原开仓条件已失效",
     "PLAN_SUPPLEMENT": "同一规划补充",
     "PLAN_MISS": "上次授权零成交",
     "mid_10s_bps": "10秒中价异动",

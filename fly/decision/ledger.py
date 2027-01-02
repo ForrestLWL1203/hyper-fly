@@ -47,6 +47,7 @@ _REASONS = {
     "LEVERAGE_LIMIT": "杠杆超过合约分档上限",
     "LEVERAGE_MISMATCH": "撤换首仓须沿用本回合杠杆",
     "INVALID_ENTRY_TRIGGER": "条件开仓参数无效",
+    "INVALID_FUNDING_RATE": "资金费率格式无效，未登记委托",
     "INVALID_TRIGGER_WINDOW": "条件开仓有效期无效",
     "TRIGGER_LIMIT": "限价未覆盖最终触发价",
     "TRIGGER_ALREADY_MET": "首个开仓条件已满足，未登记",
@@ -67,6 +68,7 @@ _REASONS = {
     "ADD_NOT_ALLOWED": "加仓未授权",
     "PLAN_INVALID": "计划失效",
     "PLAN_UNKNOWN": "计划依据待确认，已冻结增仓",
+    "ENTRY_CLOSE_CONFLICT": "入场收盘条件与计划失效条件冲突",
     "MISSING_PLAN_STATE": "缺少明确的计划有效性判断",
     "EXPOSURE_LIMIT": "敞口超限",
     "MARGIN_SHORTFALL": "保证金不足",
@@ -310,7 +312,9 @@ def trigger_path(trigger):
         if "close_tf" in trigger:
             path = trigger["close_tf"] + "收盘" + path.replace("→", "→逐笔", 1)
     pct = trigger.get("min_flow_pct")
-    return path + (f" 且5m同向主动成交≥{pct}%" if type(pct) is int else "")
+    if type(pct) is int:
+        path += f" 且5m同向主动成交≥{pct}%"
+    return path + ("，确认后提交" if trigger.get("on_close") else "")
 
 
 def _pending_terms(state, o):
@@ -638,12 +642,22 @@ def _changes(state, records, refs):
             text = f"原计划边界触发 {code}" + (f" 观察价{_n(row['px'])}" if "px" in row else "")
         elif kind == "MANDATE_REVOKED":
             text = f"原计划增量已撤权 {code}"
+        elif kind == "ENTRY_UNCONFIRMED":
+            cause = {"FLOW_BELOW_MIN": "同向主动成交不足", "FLOW_UNAVAILABLE": "主动成交缺测",
+                     "CLOSE_UNAVAILABLE": "缺少有效收盘", "ZONE_SKIPPED": "跳过区间"}.get(code)
+            if cause:
+                text = f"{ref} 条件途中{cause}，当时成交价{_n(row['observed'])}"
         elif kind == "PLAN_ABORTED":
             text = f"调仓后续未下单({reason})，已撤及已收紧有效"
         elif kind == "PLAN_APPLIED":
             text = "调仓已受理，按实际委托与成交复核"
         elif kind == "ORDER_END" and row["canceled"]:
-            text = f"{ref} {_use(state.orders[oid])}已撤{_n(row['canceled'])}({reason})"
+            order = state.orders[oid]
+            text = f"{ref} {_use(order)}已撤{_n(row['canceled'])}({reason})"
+            if order.trigger and not order.filled:
+                steps = 1 + len(order.trigger.get("then", ()))
+                text += (f" 原授权{trigger_path(order.trigger)}，已达{order.trigger_step}/{steps}，"
+                         f"限价{_n(order.limit_px)}，未成交，授权已结束")
         elif kind == "CANCEL_REQUEST":
             text = f"{ref} 申请撤单({reason})"
         elif kind == "CLOSE_RESIZED":

@@ -3,12 +3,35 @@
 from bisect import bisect_left
 from collections import defaultdict
 
-from fly.decision.ledger import trigger_path
+from fly.decision.ledger import _REASONS, trigger_path
 from fly.precision import ZERO
 from .positions import TP_ORIGINS, _average, _entry_decision, _fill, _round, valuation
 
 SIZE = 8
 _FIELDS = "id symbol side leverage status qty entry price notional pnl opened closed stop tp".split()
+
+
+def entry_status(order):
+    """Execution of this authorization only, independent of later orders in the round."""
+    if order.filled:
+        return "FILLED" if order.filled == order.qty else "PARTIAL"
+    if order.active:
+        return "ARMED" if order.awaiting_trigger else "SUBMITTING"
+    if order.reason == "TRIGGER_EXPIRED":
+        return "EXPIRED"
+    return "UNFILLED" if order.triggered_ms is not None else "REVOKED"
+
+
+def entry_end(order):
+    if order.reason == "PLAN_UNKNOWN":
+        return "计划依据无法确认，已撤销授权"
+    return _REASONS.get(order.reason, "委托已结束")
+
+
+def _condition(o):
+    t = o.trigger
+    return dict(condition=f"{trigger_path(t)} · 已达 {o.trigger_step}/{1 + len(t.get('then', ()))}",
+                expires=o.created_ms + t["ttl_ms"])
 
 
 def _summary(item, orders, version):
@@ -47,9 +70,7 @@ def _order(o, exiting):
         and o.origin != "GUARD",
     )
     if o.awaiting_trigger:
-        t = o.trigger
-        row["condition"] = f"{trigger_path(t)} · 已达 {o.trigger_step}/{1 + len(t.get('then', ()))}"
-        row["expires"] = o.created_ms + t["ttl_ms"]
+        row.update(_condition(o))
     elif o.status == "PENDING":
         row["submitting"] = True
     elif o.status == "CANCEL_PENDING":
@@ -93,6 +114,7 @@ class Inventory:
         closed = {r["plan_id"]: r for r in state.rounds}
         self.rows = {}
         self.details = {}
+        self.ended = {}
         self.active = state.live()
         self.current = None
         self.index = defaultdict(list)
@@ -111,7 +133,19 @@ class Inventory:
                     continue
             live = [o for o in orders if o.active]
             if not fills.get(pid) and not live:
-                continue
+                # Keep zero-fill conditional entries in All, never in active
+                # orders, position statistics or the quote/control projection.
+                ended = [o for o in orders if o.action == "OPEN" and o.trigger]
+                if not ended:
+                    continue
+                self.ended[pid] = ended
+                # A later attempt can reuse the plan ID. Only reuse immutable
+                # summaries when the last attempt is still the same order.
+                if (previous and pid in previous.ended
+                        and previous.ended[pid][-1].order_id == ended[-1].order_id):
+                    self.rows[pid] = previous.rows[pid]
+                    self.details[pid] = previous.details[pid]
+                    continue
             item = _round(
                 state,
                 orders,
@@ -124,19 +158,25 @@ class Inventory:
                 None,
             )
             self.rows[pid] = row = _summary(item, live, state.version)
+            if pid in self.ended:
+                last = self.ended[pid][-1]
+                row.update(status="cancelled", orderState=entry_status(last), entry=last.limit_px,
+                           opened=last.created_ms, qty=ZERO, notional=None,
+                           progress=dict(qty=last.qty, filled=ZERO))
+                row.pop("accountVersion", None)
             self.details[pid] = (
                 live,
                 fills.get(pid, []),
                 {k: item[k] for k in ("realized", "fees", "funding")},
             )
-            if row["status"] != "closed":
+            if row["status"] not in ("closed", "cancelled"):
                 self.current = pid
         for pid in sorted(self.rows, key=lambda key: self.rows[key]["opened"], reverse=True):
             row = self.rows[pid]
             self.location[pid] = len(self.index["", "all"]) // SIZE + 1
-            kind = "closed" if row["status"] == "closed" else "active"
+            tabs = ("all",) if pid in self.ended else ("all", "closed" if row["status"] == "closed" else "active")
             for side in ("", row["side"]):
-                for tab in ("all", kind):
+                for tab in tabs:
                     self.index[side, tab].append(pid)
         self.times = {key: [-self.rows[pid]["opened"] for pid in ids] for key, ids in self.index.items()}
         longs = sum(self.rows[pid]["side"] == "LONG" for pid in fills if fills[pid])
@@ -188,8 +228,16 @@ class Inventory:
         exiting = self.rows[pid]["status"] == "exiting"
         entry_id = _entry_decision(state, fills)
         executions = [_execution(state.orders[oid], details, entry_id) for oid, details in grouped.items()]
-        return dict(
+        result = dict(
             orders=[_order(o, exiting) for o in reversed(live)],
             fills=sorted(executions, key=lambda f: f["at"], reverse=True),
             **totals,
         )
+        if pid in self.ended:
+            result["ended"] = [
+                dict(_condition(o), action="OPEN", at=o.created_ms, price=o.limit_px,
+                     qty=o.qty, filled=ZERO, execution=o.execution, decisionId=o.decision_id,
+                     orderState=entry_status(o), reason=entry_end(o))
+                for o in reversed(self.ended[pid])
+            ]
+        return result

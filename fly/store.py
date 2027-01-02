@@ -544,6 +544,10 @@ class Store:
                 "CREATE INDEX IF NOT EXISTS plan_receipts ON events(batch,ordinal) "
                 "WHERE kind IN ('PLAN_APPLIED','PLAN_ABORTED')"
             )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS order_end_receipts ON events(batch,ordinal) "
+                "WHERE kind='ORDER_END'"
+            )
 
     def close(self):
         if self.db is not None:

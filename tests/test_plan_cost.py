@@ -3,7 +3,7 @@ from copy import deepcopy
 from decimal import Decimal as D, localcontext
 from unittest import TestCase
 
-from fly.decision.plan_cost import quote
+from fly.decision.plan_cost import fit_first, quote
 from fly.ledger import Account
 from fly.matching import make_book
 from fly.model import Config
@@ -34,6 +34,27 @@ def proposal(short=False):
 
 
 class PlanCostTests(TestCase):
+    def test_fit_uses_current_flat_equity_and_preserves_limits_and_proportions(self):
+        s = flat(first_multiple="2")
+        p = proposal(short=True) | dict(qty="0.30", limit_px="47110", stop_mark_px="47320",
+                                        leverage=20, adds=[])
+        fitted, audit = fit_first(s, p)
+        self.assertEqual(audit["reason"], "FIRST_LIMIT")
+        self.assertEqual(fitted, p | dict(qty="0.21132"))
+        self.assertEqual(p["qty"], "0.30")
+        self.assertEqual(fit_first(s, fitted), (fitted, None))
+        self.assertLessEqual(D(fitted["qty"]) * D(47320), 10000)
+        self.assertGreater((D(fitted["qty"]) + D("0.00001")) * D(47320), 10000)
+        s.account.cash = D("4950")
+        p = proposal() | dict(qty="0.3")
+        before = deepcopy(p)
+        fitted, audit = fit_first(s, p)
+        self.assertEqual(fitted["qty"], "0.20000")
+        self.assertEqual(audit["requested_add_qty"], ["0.006"] * 3)
+        self.assertEqual(fitted["adds"], [a | dict(qty="0.00400") for a in p["adds"]])
+        self.assertEqual(p, before)
+        self.assertEqual(fit_first(s, fitted), (fitted, None))
+
     def test_entry_alone_passes_but_adds_together_exceed_budget(self):
         s = flat(risk_target=dict(mode="equity_fraction", value="0.012"))
         p = proposal()

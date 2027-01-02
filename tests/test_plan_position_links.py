@@ -5,7 +5,7 @@ from unittest import TestCase
 
 from fly.dashboard import mapper
 from fly.dashboard.board import Board
-from fly.dashboard.decision_index import DecisionIndex
+from fly.dashboard.decision_index import DecisionIndex, _ORDER_ENDS
 from fly.dashboard.decisions import collect, _plan_trigger
 from fly.dashboard.routes import filters
 from fly.dashboard.inventory import Inventory
@@ -75,12 +75,60 @@ class PlanPositionLinks(TestCase):
         self.assertIn("仅反馈结果", self.detail(receipt)["trigger"])
         self.assertNotIn("side", receipt)
 
+    def test_conditional_order_survives_expiry_as_zero_fill_history_only(self):
+        app = self.app
+        app.answer(10, **breakout(trigger=dict(operator="<=", value="49420", ttl_ms=60000)))
+        row, = self.page()["rows"]
+        self.assertEqual(row["orderState"], "ARMED")
+        initial = self.board.get("positions")
+        self.assertEqual(initial["counts"]["active"], 1)
+        for ms in range(2000, 60000, 2000):
+            app.tick(ms)
+        app.tick(60012)
+        rows = self.board.get("positions", force=True)
+        self.assertEqual(rows["counts"], dict(all=1, active=0, closed=0))
+        for k in ("opens", "holding", "pending", "closed"):
+            self.assertEqual(rows["summary"][k], 0)
+        self.assertIsNone(self.board.inventory.current)
+        entry, = rows["rows"]
+        self.assertEqual(entry["status"], "cancelled")
+        self.assertEqual(entry["orderState"], "EXPIRED")
+        self.assertEqual(entry["id"], initial["rows"][0]["id"])
+        self.assertEqual(self.board.get("positions", {"kind":"active"})["rows"], [])
+        receipt, row = self.page()["rows"]
+        self.assertEqual((receipt["stage"], receipt["action"]), ("PROGRAM", "CANCEL"))
+        self.assertEqual(receipt["at"], T + 60010)
+        self.assertIn("已达 0/1", receipt["summary"])
+        self.assertEqual(self.page("PROGRAM")["rows"], [receipt])
+        self.assertEqual(self.page("PLAN")["rows"], [row])
+        self.assertFalse(self.page("issues")["rows"])
+        self.assertIsNone(receipt.get("tokens"))
+        self.assertEqual(rows["usage"]["count"], 1)
+        self.assertEqual(self.detail(receipt)["originalId"], row["id"])
+        self.assertIn("成交 0 /", self.detail(receipt)["result"])
+        self.assertEqual(self.detail(receipt)["positionId"], entry["id"])
+        self.assertEqual(self.board.get("decisions", force=True)["rows"], [receipt, row])
+        plan = app.db.db.execute("EXPLAIN QUERY PLAN " + _ORDER_ENDS, (0,)).fetchall()
+        self.assertIn("SEARCH events USING INDEX order_end_receipts", str(plan))
+        self.assertEqual(row["orderState"], "EXPIRED")
+        self.assertEqual(self.detail(row)["positionId"], entry["id"])
+        detail = self.board.get("position", {"id":entry["id"]})
+        self.assertFalse(detail["orders"] or detail["fills"])
+        item, = detail["ended"]
+        self.assertEqual(item["decisionId"], row["id"])
+        self.assertIn("已达 0/1", item["condition"])
+        self.assertNotIn("cancelable", item)
+        self.assertNotIn("id", item)
+
     def test_expiring_conditional_order_does_not_invent_a_second_decision(self):
         app = self.app
         app.answer(10, **breakout(trigger=dict(operator="<=", value="49420", ttl_ms=600000)))
         app.tick(25 * 60000)
         self.assertFalse(app.actor.state.plan)
-        row, = self.page()["rows"]
+        receipt, row = self.page()["rows"]
+        self.assertEqual(receipt["stage"], "PROGRAM")
+        self.assertIn("中断", receipt["summary"])
+        self.assertEqual(self.board.get("positions")["usage"]["count"], 1)
         self.assertTrue(row["success"] and row["conditional"])
         self.assertEqual(row["method"], "突破延续")
         self.assertIn("未成交", self.detail(row)["result"])
@@ -111,6 +159,10 @@ class PlanPositionLinks(TestCase):
         self.assertFalse(self.page("issues")["rows"])
 
     def test_carry_and_miss_are_not_triggers_and_details_are_allowlisted(self):
+        self.assertEqual(_plan_trigger(dict(
+            purpose="PLAN", reasons=["PLAN_STRUCTURE", "PLAN_MISS"])), "15 分钟放量收盘突破原小时区间")
+        self.assertEqual(_plan_trigger(dict(
+            purpose="PLAN", reasons=["PLAN_REASSESS", "PLAN_MISS"])), "原开仓条件失效后重新规划")
         self.assertEqual(_plan_trigger(dict(
             purpose="PLAN", reasons=["SCHEDULED","PLAN_CLOSE","PLAN_MISS"],
             observations=[{"detail": "NEVER_SEND"}])), "空仓定时规划")

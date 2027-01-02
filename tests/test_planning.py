@@ -61,6 +61,25 @@ class PlanningTests(_EntrySession):
         session = session or self.inputs.start()
         return session.submit(canonical(dict(id=session.id, **plan)), current or self.inputs)
 
+    def test_oversized_open_is_quoted_once_but_preview_still_needs_explicit_open(self):
+        plan = breakout(qty="0.3")
+        result = self.send(plan)
+        self.assertEqual(result["status"], "PROPOSED")
+        self.assertEqual(result["proposal"]["qty"], "0.10101")
+        self.assertEqual(result["sizing"]["requested_qty"], "0.3")
+        self.assertTrue(result["quote"]["approved"])
+        session = self.inputs.start()
+        draft = self.send(plan | dict(action="PREVIEW"), session)
+        self.assertEqual(draft["status"], "SUPPLEMENT")
+        self.assertEqual(self.send(plan, session)["issue"]["reason"], "SIZE_INCREASED")
+
+    def test_fit_does_not_drop_an_untradable_add_or_fix_bad_precision(self):
+        result = self.send(pullback(qty="20"))
+        self.assertEqual(result["status"], "REJECTED")
+        self.assertEqual(result["issue"]["path"], "adds.0.qty")
+        self.assertEqual(result["issue"]["reason"], "MIN_NOTIONAL")
+        self.assertEqual(self.send(breakout(qty="0.300001"))["issue"]["path"], "qty")
+
     def test_hourly_plan_cannot_explain_invalidation_with_atr_only(self):
         plan = pullback(horizon_min=180, invalidation=dict(ref="15m.atr14", confirm="CLOSE"))
         rejected = self.send(plan)
@@ -274,6 +293,27 @@ class PlanningTests(_EntrySession):
                                 (dict(operator=">=", value="49400", ttl_ms=60000), "TRIGGER_ALREADY_MET"),
                                 (dict(operator="<=", value="49400", ttl_ms=5), "INVALID_TRIGGER_WINDOW")):
             self.assertEqual(self.send(breakout(trigger=trigger))["issue"]["reason"], reason)
+
+    def test_only_integer_trigger_prices_are_translated_without_changing_the_path(self):
+        for trigger in (dict(operator="<=", value=49420, then=[49490]),
+                        dict(zone=[49400, 49450])):
+            with self.subTest(trigger=trigger):
+                reply = self.send(breakout(trigger=trigger | dict(ttl_ms=60000)))
+                self.assertEqual(reply["status"], "PROPOSED")
+                path = reply["proposal"]["trigger"]
+                self.assertEqual(path, (dict(operator="<=", value="49420", then=["49490"])
+                                        if "value" in trigger else dict(zone=["49400", "49450"]))
+                                 | dict(ttl_ms=60000))
+        base = dict(operator="<=", value="49420", ttl_ms=60000)
+        for trigger, field in ((base | dict(value=True), "value"),
+                               (base | dict(then=["49420"]), "then"),
+                               (base | dict(then=["49421.5"]), "then.0"),
+                               (base | dict(min_flow_pct=101), "min_flow_pct"),
+                               (dict(zone=[49450, 49400], ttl_ms=60000), "zone")):
+            with self.subTest(trigger=trigger):
+                reply = self.send(breakout(trigger=trigger))
+                self.assertEqual(reply["status"], "REJECTED")
+                self.assertEqual(reply["issue"]["path"], "trigger." + field)
         self.assertEqual(self.send(pullback(execution="GTC", rest_ttl_ms=60000))["status"], "PROPOSED")
         alo = pullback(execution="ALO", rest_ttl_ms=60000)
         self.assertEqual(self.send(alo)["issue"]["reason"], "POST_ONLY_WOULD_TAKE")
@@ -322,6 +362,7 @@ class PlanningTests(_EntrySession):
         self.assertLess(Decimal(examples["1h.low"]["qty"]), Decimal(examples["15m.low"]["qty"]))
         self.assertEqual(examples["1h.low"]["direction"], "LONG")
         self.assertEqual(examples["1h.high"]["direction"], "SHORT")
+        self.assertLessEqual(Decimal(examples["1h.high"]["qty"]) * 50300, 5000)
         self.assertIn("1h.low≤", s.request()[-1]["content"])
         self.assertEqual(self.send(pullback(leverage=7), s)["proposal"]["leverage"], 7)
 

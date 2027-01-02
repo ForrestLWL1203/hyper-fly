@@ -551,6 +551,13 @@ class PaperFeed:
                     self.settlements.add(payload["settlement_ms"])
                     if "index_observed_ms" in row["payload"]:
                         self.diagnostics["proxy_settlement_count"] += 1
+                if (kind == "Gap" and payload["active"] and row["kind"] == "gap"
+                        and state and state.plan and state.plan.mandate
+                        and row["payload"]["reason"] in ("CONNECTIONCLOSEDOK", "CONNECTIONCLOSEDERROR",
+                                                        "PRECONNECT_TRADES")):
+                    # Persist provenance. Old journal gaps, recovery fences and
+                    # rejected market data remain hard failures on replay.
+                    payload["transport"] = row["payload"]["reason"]
                 if kind == "Gap" and payload["stream"] == "Trade":
                     if self.market is None and row["kind"] == "gap":
                         self._disconnected = payload["active"]

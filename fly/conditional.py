@@ -133,7 +133,61 @@ def _miss(r, order, reason, px):
              trade_ms=r.s.trade_ms, observed=px, reason=reason)
 
 
-def _close_step(r, order, px):
+def pause_close(r, transport):
+    """Only an unstarted, future close can survive a brief WS reconnect."""
+    s, plan = r.s, r.s.plan
+    o = _pending(s)
+    if (not o or not o.awaiting_trigger or o.trigger_step or "close_tf" not in o.trigger
+            or not plan.mandate or plan.validity != "valid" or plan.exit_reason
+            or plan.mandate["conditions"]["entry"].get("pause_before_first_close") != "WS_RECONNECT"
+            or plan.mandate["revoked"] or s.frozen or s.mode != "RUNNING"
+            or len(s.live()) != 1):
+        return False
+    m = plan.mandate
+    if "entry_pause" in m:
+        return s.now < m["entry_pause"]["until"]
+    if transport == "PRECONNECT_TRADES":
+        return False
+    # Never bridge a required entry or invalidation close. The outage
+    # budget is shared by all streams and cannot restart on each retry.
+    width = WINDOW_MS[o.trigger["close_tf"]]
+    last = m.get("entry_close", {}).get("ms", o.created_ms)
+    end = (last // width + 1) * width
+    until = min(end, m.get("close_ms", end), s.now + s.config.stale_ms)
+    if until <= s.now:
+        return False
+    m["entry_pause"] = dict(start=s.now, until=until)
+    m.pop("entry_close", None)
+    m.pop("close_px", None)
+    r.schedule("MANDATE_GAP", plan.plan_id, until)
+    r.record("ENTRY_PAUSED", order_id=o.order_id, until_ms=until, reason=transport)
+    r.dirty = True
+    return True
+
+
+def _flow(r, o, px, flow5, evidence):
+    if "min_flow_pct" not in o.trigger:
+        return True
+    if flow5 is None:
+        _miss(r, o, "FLOW_UNAVAILABLE", px)
+        return False
+    buy, sell = map(decimal, flow5)
+    same = buy if o.side > 0 else sell
+    pct = o.trigger["min_flow_pct"]
+    if buy + sell <= 0 or same * 100 < pct * (buy + sell):
+        _miss(r, o, "FLOW_BELOW_MIN", px)
+        return False
+    evidence.update(flow5=flow5, min_flow_pct=pct)
+    return True
+
+
+def _trigger(r, order):
+    order.triggered_ms = r.s.now
+    r.schedule("ARRIVE", order.order_id, r.s.now + r.s.config.order_latency_ms)
+    r.record("ENTRY_TRIGGERED", order_id=order.order_id)
+
+
+def _close_step(r, order, px, flow5):
     """Use distinct sequenced HL prints on opposite sides of a UTC boundary.
 
     The first print of the next bar seals the last print of the prior one.
@@ -147,8 +201,7 @@ def _close_step(r, order, px):
     last_ms = previous["ms"] if previous else order.created_ms
     end = (last_ms // width + 1) * width
     if s.trade_ms >= end:
-        # A quiet tape is not a disconnect. Real feed gaps revoke pending
-        # entries in the reducer. Never carry a close across an empty bar.
+        # Never carry a close across an empty bar.
         if not previous or s.trade_ms >= end + width:
             _miss(r, order, "CLOSE_UNAVAILABLE", px)
             r.cancel(order, "DATA_GAP")
@@ -158,12 +211,17 @@ def _close_step(r, order, px):
         r.record("ENTRY_CLOSE_CHECK", order_id=order.order_id, decision_id=order.decision_id,
                  tf=path["close_tf"], end_ms=end, trade_ms=last_ms, observed=close,
                  threshold=threshold, matched=hit)
-        if hit:
+        evidence = {}
+        direct = path.get("on_close")
+        if hit and (not direct or _flow(r, order, px, flow5, evidence)):
             del m["entry_close"]
             order.trigger_step = 1
             r.trigger_dirty = True
             r.record("ENTRY_TRIGGER_STEP", order_id=order.order_id, step=1, trade_ms=last_ms,
-                     observed=close, threshold=threshold, close_tf=path["close_tf"], end_ms=end)
+                     observed=close, threshold=threshold, close_tf=path["close_tf"], end_ms=end, **evidence)
+            if direct:
+                _trigger(r, order)
+                return False
             return True
     m["entry_close"] = dict(ms=s.trade_ms, px=format(px, "f"))
     return False
@@ -186,7 +244,19 @@ def on_trade(r, px, flow5=None):
         r.cancel(o, "TRIGGER_EXPIRED")
         return
     path = o.trigger
-    if "close_tf" in path and not o.trigger_step and not _close_step(r, o, px):
+    m = s.plan.mandate
+    if m and "entry_pause" in m:
+        pause = m["entry_pause"]
+        if (s.gaps or s.now >= pause["until"] or not s.fresh("Mark") or not s.fresh("Book")
+                or min(s.trade_ms, s.book_ms, s.mark_ms) <= pause["start"]):
+            return
+        del m["entry_pause"]
+        s.timers.pop("MANDATE_GAP/" + s.plan.plan_id)
+        m["entry_close"] = dict(ms=s.trade_ms, px=format(px, "f"))
+        r.record("ENTRY_RESUMED", order_id=o.order_id, elapsed_ms=s.now - pause["start"])
+        r.dirty = True
+        return
+    if "close_tf" in path and not o.trigger_step and not _close_step(r, o, px, flow5):
         return
     remaining = path.get("then", [])
     evidence = {}
@@ -207,26 +277,15 @@ def on_trade(r, px, flow5=None):
         if (px < threshold if above else px > threshold):
             return
         evidence["threshold"] = threshold
-    if o.trigger_step == len(remaining) and "min_flow_pct" in path:
-        # No rounding, interpolation or reuse of an earlier qualifying print.
-        if flow5 is None:
-            _miss(r, o, "FLOW_UNAVAILABLE", px)
-            return
-        buy, sell = map(decimal, flow5)
-        same = buy if o.side > 0 else sell
-        if buy + sell <= 0 or same * 100 < path["min_flow_pct"] * (buy + sell):
-            _miss(r, o, "FLOW_BELOW_MIN", px)
-            return
-        evidence.update(flow5=flow5, min_flow_pct=path["min_flow_pct"])
+    if o.trigger_step == len(remaining) and not _flow(r, o, px, flow5, evidence):
+        return
     # One distinct, sequenced print per step. No interpolation between ticks.
     o.trigger_step += 1
     r.trigger_dirty = True
     r.record("ENTRY_TRIGGER_STEP", order_id=o.order_id, step=o.trigger_step,
              trade_ms=s.trade_ms, observed=px, **evidence)
     if o.trigger_step > len(remaining):
-        o.triggered_ms = s.now
-        r.schedule("ARRIVE", o.order_id, s.now + s.config.order_latency_ms)
-        r.record("ENTRY_TRIGGERED", order_id=o.order_id)
+        _trigger(r, o)
 
 
 def on_book(r):

@@ -1,13 +1,14 @@
-import {statuses} from "./data.js";
+import {entryLabels, statuses} from "./data.js";
 
 export function positionStatus(p) {
+  if (p.status === "cancelled") return entryLabels[p.orderState] || statuses.cancelled;
   if (p.status !== "pending") return statuses[p.status];
   return p.awaiting ? "待触发" : "待成交";
 }
 
 // Both arrays belong to the same inventory revision. A resting remainder
 // and its aggregated fills share one order ID, even across multiple matches.
-export function orderRows({orders, fills}) {
+export function orderRows({orders, fills, ended=[]}) {
   const live = new Map(orders.map(order => [order.id, {order}]));
   const history = [];
   for (const fill of fills) {
@@ -17,10 +18,11 @@ export function orderRows({orders, fills}) {
     else history.push({fill});
   }
   const active = [...live.values()].sort((a, b) => b.order.at - a.order.at);
-  return active.concat(history);
+  return active.concat(history, ended.map(o => ({order:{...o, ended:true, cancelable:false}})));
 }
 
 export function orderStatus(order, fill) {
+  if (order?.ended) return entryLabels[order.orderState] || "未成交";
   if (order?.cancelling) return "撤单中";
   if (order?.condition) return "待触发";
   if (order?.submitting) return "提交中";

@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from "react";
+import {useEffect,useMemo,useRef,useState} from "react";
 import {canRequest,sendCommand,validSnapshot} from "./control";
 import {applyFrame,reader,getJSON} from "./resources";
 import {sessionEvents} from "./session";
@@ -8,21 +8,24 @@ const base=preview?"/demo-api/":"/api/";
 
 export function useResource(path,version){
   const [result,set]=useState({});
+  // A → B → A must not paint the first visit's orders while the new
+  // request is pending. Keep data during same-view quote refreshes.
+  const visit=useMemo(()=>({path}),[path]);
   const handle=useRef(null);
   useEffect(()=>{
     if(!path)return;
     const request=reader(
       signal=>getJSON(base+path,signal),
-      data=>set({path,data}),
-      e=>set(old=>({path,data:old.path===path?old.data:null,
+      data=>set({visit,data}),
+      e=>set(old=>({visit,data:old.visit===visit?old.data:null,
         retry:e.retry!==false,error:e.constructor===Error?e.message:"请求超时或连接中断。"}))
     );
     handle.current=request;
     return ()=>{request.dispose();handle.current=null};
-  },[path]);
-  useEffect(()=>{handle.current?.refresh()},[path,version]);
+  },[visit]);
+  useEffect(()=>{handle.current?.refresh()},[visit,version]);
   useEffect(()=>{
-    if(!result.retry || path!==result.path)return;
+    if(!result.retry || visit!==result.visit)return;
     let timer;
     const schedule=()=>{
       clearTimeout(timer);
@@ -31,8 +34,8 @@ export function useResource(path,version){
     schedule();
     document.addEventListener("visibilitychange",schedule);
     return ()=>{clearTimeout(timer);document.removeEventListener("visibilitychange",schedule)};
-  },[path,result]);
-  return {data:path && path===result.path?result.data:null,error:path===result.path?result.error:null,
+  },[visit,result]);
+  return {data:path && visit===result.visit?result.data:null,error:visit===result.visit?result.error:null,
     refresh:()=>handle.current?.refresh()};
 }
 

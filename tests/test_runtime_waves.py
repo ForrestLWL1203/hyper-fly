@@ -155,12 +155,12 @@ class RuntimeWaveTests(TestCase):
         self.start(resume=700)
         self.assertEqual(self.actor.plan_run.clock.wave_mode, "ASSIST")
         self.tick(800, 49418)
-        self.tick(HOUR - 1)
+        self.tick(HOUR // 2 - 1)
         self.assertFalse(self.worker.requests)
-        self.tick(HOUR)
+        self.tick(HOUR // 2)
         self.assertEqual(len(self.worker.requests), 1)
         self.assertEqual(self.worker.requests[0]["wave"]["status"], "UNKNOWN")
-        self.finish(HOUR + 3)
+        self.finish(HOUR // 2 + 3)
 
     def test_turn_off_during_preview_keeps_one_evidence_cut_and_original_trade(self):
         item = self.start("ASSIST")

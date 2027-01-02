@@ -327,7 +327,8 @@ class ActorReviewTests(TestCase):
         self.assertFalse(any(e.kind == "Command" for group in app.db.history() for e in group))
         self.assertNotIn("plan_cases", brief)
         counts = body["stats"]["planning"]
-        self.assertEqual(counts["draft_issues"], {"FIRST_LIMIT": 1})
+        # Auto-fitting the first notional must not bypass the full-plan loss check.
+        self.assertEqual(counts["draft_issues"], {"RISK_BUDGET": 1})
         self.assertEqual(counts["declined_after_trial"], 1)
         self.assertEqual(counts["intents"], {"PASS": 1})
         self.assertEqual(counts["blockers"], {"RISK": 1})

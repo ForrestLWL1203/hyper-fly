@@ -166,12 +166,18 @@ def _entry(p, frame, state, market):
         _require(frame["trigger"], "trigger", "TRIGGER_UNAVAILABLE")
         _require(p["execution"] == "IOC", "execution", "TRIGGER_REQUIRES_IOC")
         try:
-            validate_entry_trigger(p["trigger"], mandate=True)
+            validate_entry_trigger(p["trigger"], mandate=True, diagnostics=True)
             _check_start(state, market, p["trigger"])
         except ValueError as exc:
             reason, _, key = str(exc).partition(":")
             path = "trigger" + ("." + field_name(key) if key else "")
             raise FieldError(reason, "invalid", path) from None
+        trigger = p["trigger"]
+        if "value" in trigger:
+            _number(trigger["value"], "trigger.value", cfg)
+        for name in ("zone", "then"):
+            for i, px in enumerate(trigger.get(name, ())):
+                _number(px, f"trigger.{name}.{i}", cfg)
 
 
 def _increments(p, frame, cfg, side, price, stop, boundary):
@@ -338,7 +344,7 @@ def validate(p, frame, state, market):
     return resolved
 
 
-def conditions(p, resolved):
+def conditions(p, resolved, *, legacy_close=False):
     """Spell out the proposal.1 dependencies for auditing, never as a command."""
     long = p["direction"] == "LONG"
     against = "<=" if long else ">="
@@ -351,6 +357,16 @@ def conditions(p, resolved):
     if "trigger" in p:
         mode = "CLOSE_THEN_TRADE" if "close_tf" in p["trigger"] else "TRADE"
         entry.update(mode=mode, path=p["trigger"], cancel_on=["GAP", "EXPIRY", "INVALID"])
+        if mode == "CLOSE_THEN_TRADE" and not legacy_close:
+            path = p["trigger"]
+            if path.get("on_close"):
+                entry["mode"] = "CLOSE"
+            entry["pause_before_first_close"] = "WS_RECONNECT"
+            if (rule["confirm"] == "CLOSE" and path["close_tf"] == invalidation["tf"]
+                    and path["operator"] == against):
+                first, boundary = positive(path["value"]), positive(invalidation["value"])
+                _require(first > boundary if long else first < boundary,
+                         "trigger.close_tf", "ENTRY_CLOSE_CONFLICT")
     adds = []
     for index, leg in enumerate(p["adds"]):
         gate = dict(leg=index + 1, after="ENTRY_COMPLETE_WITH_FILLS", protection="CURRENT",

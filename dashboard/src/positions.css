@@ -19,7 +19,7 @@
 }
 .pos-protection { display:flex; align-items:center; gap:6px; color:#466456; font-size:12px }
 .pos-totals { display:flex; gap:16px; margin-left:auto; color:var(--sub); font-size:12px }
-.pos-condition { padding:0 7px 8px; font-size:12px; text-align:left; color:var(--sub) }
+.pos-condition { padding:0 7px 8px; font-size:12px; text-align:left; color:var(--sub); white-space:normal; overflow-wrap:anywhere }
 .inventory .pos-lines th { height:34px; background:#efeeeb; padding:4px 1px }
 .inventory .pos-lines td {
   height:41px; padding:4px 1px; background:white; border-bottom:1px solid #eeedea; font-size:13px
