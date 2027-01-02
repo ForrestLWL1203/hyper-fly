@@ -122,8 +122,6 @@ def positions(page, usage, seq, inventory):
     rows = []
     for source in page["rows"]:
         row = pick(source, "id symbol side leverage status qty entry price pnl opened closed pending")
-        if "orderState" in source:
-            row["orderState"] = source["orderState"]
         if source["status"] != "closed":
             row.update(pick(source, "accountVersion stop tp notional"))
             if source.get("awaiting") is True:
@@ -169,13 +167,6 @@ def position(detail, index, inventory):
             row["decisionId"] = cid
         fills.append(row)
     result = dict(orders=orders, fills=fills, inventory=inventory)
-    if detail.get("ended"):
-        result["ended"] = []
-        for o in detail["ended"]:
-            row = pick(o, "condition expires action at price qty filled execution orderState reason")
-            if cid := index.link(o.get("decisionId")):
-                row["decisionId"] = cid
-            result["ended"].append(row)
     if fills:
         result.update(pick(detail, "realized fees funding"))
     return result

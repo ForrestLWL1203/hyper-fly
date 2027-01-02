@@ -17,12 +17,14 @@ def entry_status(order):
         return "FILLED" if order.filled == order.qty else "PARTIAL"
     if order.active:
         return "ARMED" if order.awaiting_trigger else "SUBMITTING"
-    if order.reason == "TRIGGER_EXPIRED":
+    if order.reason in ("TRIGGER_EXPIRED", "EXPIRY"):
         return "EXPIRED"
     return "UNFILLED" if order.triggered_ms is not None else "REVOKED"
 
 
 def entry_end(order):
+    if order.reason == "QUEUE_UNCERTAIN":
+        return "逐笔成交中断，无法确认排队位置"
     if order.reason == "PLAN_UNKNOWN":
         return "计划依据无法确认，已撤销授权"
     return _REASONS.get(order.reason, "委托已结束")
@@ -114,7 +116,6 @@ class Inventory:
         closed = {r["plan_id"]: r for r in state.rounds}
         self.rows = {}
         self.details = {}
-        self.ended = {}
         self.active = state.live()
         self.current = None
         self.index = defaultdict(list)
@@ -133,19 +134,9 @@ class Inventory:
                     continue
             live = [o for o in orders if o.active]
             if not fills.get(pid) and not live:
-                # Keep zero-fill conditional entries in All, never in active
-                # orders, position statistics or the quote/control projection.
-                ended = [o for o in orders if o.action == "OPEN" and o.trigger]
-                if not ended:
-                    continue
-                self.ended[pid] = ended
-                # A later attempt can reuse the plan ID. Only reuse immutable
-                # summaries when the last attempt is still the same order.
-                if (previous and pid in previous.ended
-                        and previous.ended[pid][-1].order_id == ended[-1].order_id):
-                    self.rows[pid] = previous.rows[pid]
-                    self.details[pid] = previous.details[pid]
-                    continue
+                # Terminal zero-fill attempts belong to decision receipts.
+                # Filter before indexing so counts, pages and links agree.
+                continue
             item = _round(
                 state,
                 orders,
@@ -158,23 +149,17 @@ class Inventory:
                 None,
             )
             self.rows[pid] = row = _summary(item, live, state.version)
-            if pid in self.ended:
-                last = self.ended[pid][-1]
-                row.update(status="cancelled", orderState=entry_status(last), entry=last.limit_px,
-                           opened=last.created_ms, qty=ZERO, notional=None,
-                           progress=dict(qty=last.qty, filled=ZERO))
-                row.pop("accountVersion", None)
             self.details[pid] = (
                 live,
                 fills.get(pid, []),
                 {k: item[k] for k in ("realized", "fees", "funding")},
             )
-            if row["status"] not in ("closed", "cancelled"):
+            if row["status"] != "closed":
                 self.current = pid
         for pid in sorted(self.rows, key=lambda key: self.rows[key]["opened"], reverse=True):
             row = self.rows[pid]
             self.location[pid] = len(self.index["", "all"]) // SIZE + 1
-            tabs = ("all",) if pid in self.ended else ("all", "closed" if row["status"] == "closed" else "active")
+            tabs = ("all", "closed" if row["status"] == "closed" else "active")
             for side in ("", row["side"]):
                 for tab in tabs:
                     self.index[side, tab].append(pid)
@@ -228,16 +213,8 @@ class Inventory:
         exiting = self.rows[pid]["status"] == "exiting"
         entry_id = _entry_decision(state, fills)
         executions = [_execution(state.orders[oid], details, entry_id) for oid, details in grouped.items()]
-        result = dict(
+        return dict(
             orders=[_order(o, exiting) for o in reversed(live)],
             fills=sorted(executions, key=lambda f: f["at"], reverse=True),
             **totals,
         )
-        if pid in self.ended:
-            result["ended"] = [
-                dict(_condition(o), action="OPEN", at=o.created_ms, price=o.limit_px,
-                     qty=o.qty, filled=ZERO, execution=o.execution, decisionId=o.decision_id,
-                     orderState=entry_status(o), reason=entry_end(o))
-                for o in reversed(self.ended[pid])
-            ]
-        return result

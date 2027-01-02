@@ -602,11 +602,14 @@ def _management(cmd):
     return "、".join(parts)
 
 
+def _duration(ttl):
+    return f"{ttl // 60000} 分钟" if ttl % 60000 == 0 else f"{_amount(Decimal(ttl) / 1000)} 秒"
+
+
 def _entry_condition(trigger):
     # A successful decision registers an instruction. Its eventual fills belong
     # to the inventory view and must not be inferred from this receipt.
-    ttl = trigger["ttl_ms"]
-    duration = f"{ttl // 60000} 分钟" if ttl % 60000 == 0 else f"{_amount(Decimal(ttl) / 1000)} 秒"
+    duration = _duration(trigger["ttl_ms"])
     return (
         f"已登记条件开仓，HL 成交价{trigger_path(trigger)}，有效期 {duration}。"
         "满足条件且通过风控后提交 IOC，成交以持仓记录为准"

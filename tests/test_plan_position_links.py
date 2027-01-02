@@ -11,7 +11,7 @@ from fly.dashboard.routes import filters
 from fly.dashboard.inventory import Inventory
 from fly.decision import history_scope
 from tests import test_plan_schedule as schedule
-from tests.market.test_paper import T, stream, trade
+from tests.market.test_paper import T, gap, stream, trade
 from tests.test_planning import breakout, decline, pullback
 
 
@@ -75,50 +75,79 @@ class PlanPositionLinks(TestCase):
         self.assertIn("仅反馈结果", self.detail(receipt)["trigger"])
         self.assertNotIn("side", receipt)
 
-    def test_conditional_order_survives_expiry_as_zero_fill_history_only(self):
+    def assert_no_position(self, pid):
+        page = self.board.get("positions", force=True)
+        self.assertEqual(page["counts"], dict(all=0, active=0, closed=0))
+        self.assertEqual(page["rows"], [])
+        self.assertFalse(any(page["summary"][k] for k in ("opens", "holding", "pending", "closed")))
+        self.assertIsNone(self.board.inventory.current)
+        self.assertIsNone(self.board.get("position", {"id": pid}))
+        for row in self.page()["rows"]:
+            self.assertNotIn("positionId", self.detail(row))
+        return page
+
+    def test_rested_gtc_disappears_but_trade_gap_receipt_links_to_authorization(self):
+        app = self.app
+        app.answer(10, **pullback(execution="GTC", rest_ttl_ms=120000, limit_px="49495"))
+        app.tick(200)
+        initial, = self.board.get("positions")["rows"]
+        self.assertEqual(initial["status"], "pending")
+        for row in stream(gap(400, "trade")):
+            app.actor.add(row)
+        app.actor.pulse(T + 600)
+        self.assert_no_position(initial["id"])
+        receipt, original = self.page()["rows"]
+        self.assertIn("逐笔成交中断", receipt["summary"])
+        detail = self.detail(receipt)
+        self.assertEqual(detail["originalId"], original["id"])
+        self.assertIn("GTC 限价挂单，有效期 2 分钟", detail["result"])
+        self.assertIn("限价 $49495，成交 0 /", detail["result"])
+
+    def test_alo_expiry_keeps_original_quote_only_in_decisions(self):
+        app = self.app
+        app.answer(10, **pullback(execution="ALO", rest_ttl_ms=60000, limit_px="49495"))
+        app.tick(200)
+        initial, = self.board.get("positions")["rows"]
+        for ms in range(2000, 62000, 2000):
+            app.tick(ms)
+        app.tick(60500)
+        self.assert_no_position(initial["id"])
+        receipt, = self.page("PROGRAM")["rows"]
+        self.assertEqual((receipt["summary"], receipt["orderState"]), ("限价挂单到期", "EXPIRED"))
+        self.assertIn("ALO 限价挂单，有效期 1 分钟", self.detail(receipt)["result"])
+
+    def test_expired_entry_leaves_inventory_without_losing_its_receipt(self):
         app = self.app
         app.answer(10, **breakout(trigger=dict(operator="<=", value="49420", ttl_ms=60000)))
         row, = self.page()["rows"]
         self.assertEqual(row["orderState"], "ARMED")
         initial = self.board.get("positions")
         self.assertEqual(initial["counts"]["active"], 1)
+        pid = initial["rows"][0]["id"]
+        self.assertEqual(self.detail(row)["positionId"], pid)
         for ms in range(2000, 60000, 2000):
             app.tick(ms)
         app.tick(60012)
-        rows = self.board.get("positions", force=True)
-        self.assertEqual(rows["counts"], dict(all=1, active=0, closed=0))
-        for k in ("opens", "holding", "pending", "closed"):
-            self.assertEqual(rows["summary"][k], 0)
-        self.assertIsNone(self.board.inventory.current)
-        entry, = rows["rows"]
-        self.assertEqual(entry["status"], "cancelled")
-        self.assertEqual(entry["orderState"], "EXPIRED")
-        self.assertEqual(entry["id"], initial["rows"][0]["id"])
+        rows = self.assert_no_position(pid)
         self.assertEqual(self.board.get("positions", {"kind":"active"})["rows"], [])
         receipt, row = self.page()["rows"]
         self.assertEqual((receipt["stage"], receipt["action"]), ("PROGRAM", "CANCEL"))
         self.assertEqual(receipt["at"], T + 60010)
+        self.assertIn("未满足全部条件，授权到期", receipt["summary"])
         self.assertIn("已达 0/1", receipt["summary"])
         self.assertEqual(self.page("PROGRAM")["rows"], [receipt])
         self.assertEqual(self.page("PLAN")["rows"], [row])
         self.assertFalse(self.page("issues")["rows"])
         self.assertIsNone(receipt.get("tokens"))
         self.assertEqual(rows["usage"]["count"], 1)
-        self.assertEqual(self.detail(receipt)["originalId"], row["id"])
-        self.assertIn("成交 0 /", self.detail(receipt)["result"])
-        self.assertEqual(self.detail(receipt)["positionId"], entry["id"])
+        detail = self.detail(receipt)
+        self.assertEqual(detail["originalId"], row["id"])
+        self.assertIn("原条件 ≤$49420，有效期 1 分钟", detail["result"])
+        self.assertIn("成交 0 /", detail["result"])
         self.assertEqual(self.board.get("decisions", force=True)["rows"], [receipt, row])
         plan = app.db.db.execute("EXPLAIN QUERY PLAN " + _ORDER_ENDS, (0,)).fetchall()
         self.assertIn("SEARCH events USING INDEX order_end_receipts", str(plan))
         self.assertEqual(row["orderState"], "EXPIRED")
-        self.assertEqual(self.detail(row)["positionId"], entry["id"])
-        detail = self.board.get("position", {"id":entry["id"]})
-        self.assertFalse(detail["orders"] or detail["fills"])
-        item, = detail["ended"]
-        self.assertEqual(item["decisionId"], row["id"])
-        self.assertIn("已达 0/1", item["condition"])
-        self.assertNotIn("cancelable", item)
-        self.assertNotIn("id", item)
 
     def test_expiring_conditional_order_does_not_invent_a_second_decision(self):
         app = self.app

@@ -31,7 +31,7 @@ from fly.store import _digest, _json, _unpack
 from .inventory import entry_end, entry_status
 from .decisions import (
     _ACTIONS, _REASON, _bill, _costs, _deferred_wake, _display_result, _display_wake, _management,
-    _config_leverage, _empty_reply, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
+    _config_leverage, _duration, _empty_reply, _entry_condition, _month, _month_usage, _opening_leverage, _reply_error,
     _neutral_result, _text, _wake_detail, _REVIEW_COLUMNS, _review_reason,
 )
 
@@ -521,10 +521,16 @@ class DecisionIndex:
                         reason = "无法核实失效条件所需的收盘价"
             elif o.reason == "PLAN_INVALID":
                 reason = "已触及计划失效条件"
-            progress = ""
+            progress = detail = ""
             if o.trigger:
                 progress = f" · 已达 {o.trigger_step}/{1+len(o.trigger.get('then', ()))} 步"
-            detail = (f"原条件 {trigger_path(o.trigger)}。" if o.trigger else "")
+                if o.reason == "TRIGGER_EXPIRED":
+                    reason = "未满足全部条件，授权到期"
+                detail = f"原条件 {trigger_path(o.trigger)}，有效期 {_duration(o.trigger['ttl_ms'])}。"
+            elif o.can_rest and o.accepted_ms is not None and o.ttl:
+                detail = f"{o.execution} 限价挂单，有效期 {_duration(o.ttl)}。"
+                if o.reason == "EXPIRY":
+                    reason = "限价挂单到期"
             detail += (f"限价 ${o.limit_px:f}，成交 {o.filled:f} / {o.qty:f} BTC，"
                        f"撤销 {event['canceled']:f} BTC。")
             receipt_id = "program-" + _digest(f"{parent.id}/{batch}/{ordinal}")
